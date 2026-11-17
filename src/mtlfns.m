@@ -101,14 +101,15 @@ FRAME must be a live graphical NS frame.  */)
      The NS terminal still handles events, menus, and scrollbars. */
   mtl_patch_terminal_rif (f);
 
-  /* Warm the glyph atlas with printable ASCII for the default face so the
-     first big redraw (e.g. first tab switch) doesn't rasterize everything at
-     once, which showed as a visible blink. */
-  mtl_warm_glyph_cache (f);
-
   /* Begin Metal rendering for this frame */
   [fd beginFrame];
   [fd endFrame];
+
+  /* Warm the glyph atlas with printable ASCII for the default face so the
+     first big redraw (e.g. first tab switch) doesn't rasterize everything at
+     once, which showed as a visible blink.  This follows the first
+     beginFrame, which sets the scale the glyphs are rasterized at.  */
+  mtl_warm_glyph_cache (f);
 
   /* Trigger full redisplay so the new rif is used immediately */
   SET_FRAME_GARBAGED (f);
@@ -123,8 +124,10 @@ the intermediate texture, before cursor/animation overlay.  */)
   (Lisp_Object path, Lisp_Object frame)
 {
   CHECK_STRING (path);
-  struct frame *f = NILP (frame) ? XFRAME (selected_frame) : XFRAME (frame);
-  if (!f) return Qnil;
+  if (NILP (frame))
+    frame = selected_frame;
+  CHECK_LIVE_FRAME (frame);
+  struct frame *f = XFRAME (frame);
 
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (!fd || !fd.staticTexture) return Qnil;
@@ -184,9 +187,14 @@ the intermediate texture, before cursor/animation overlay.  */)
   NSURL *url = [NSURL fileURLWithPath:nspath];
   CGImageDestinationRef dst = CGImageDestinationCreateWithURL(
     (__bridge CFURLRef)url, kUTTypePNG, 1, NULL);
-  CGImageDestinationAddImage(dst, img, NULL);
-  bool ok = CGImageDestinationFinalize(dst);
-  CFRelease(dst); CGImageRelease(img); free(px);
+  bool ok = false;
+  if (dst)
+    {
+      CGImageDestinationAddImage(dst, img, NULL);
+      ok = CGImageDestinationFinalize(dst);
+      CFRelease(dst);
+    }
+  CGImageRelease(img); free(px);
 
   return ok ? Qt : Qnil;
 }

@@ -50,9 +50,11 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
    - Glyphs: get_glyph rasterizes (and caches) GLYPH-ID -- a font-backend
      glyph index, NOT a character -- of FONT into the driver's atlas and
      returns its metrics; draw_glyph paints it with the top-left of the
-     glyph box at (x, ybase - bearing_y).  Fonts arrive as the engine's
-     `struct font *'; the driver extracts its native handle (CTFont on
-     macOS, FT_Face/cairo on the future GL driver).
+     glyph box at (x, ybase - bearing_y).  Both get the color of the
+     text, because the raster can depend on it (font smoothing).  Fonts
+     arrive as the engine's `struct font *'; the driver extracts its
+     native handle (CTFont on macOS, FT_Face/cairo on the future GL
+     driver).
 
    - Textures (images, video frames): opaque `void *' handles owned by
      the driver, drawn as quads with a UV subrect (slices) and alpha.
@@ -75,16 +77,13 @@ struct draw_fringe_bitmap_params;
 struct run;
 
 /* One rasterized glyph in the driver's atlas.  bearing_y is the distance
-   from the glyph box top to the baseline; advance_x the natural pen
-   advance (used by composition runs; grid text advances by the engine's
-   integer pixel_width instead).  */
+   from the glyph box top to the baseline.  */
 struct gfx_glyph
 {
   unsigned long long cache_key;
   int  atlas_x, atlas_y;
   int  width, height;
   int  bearing_x, bearing_y;
-  float advance_x;
   bool valid;
 };
 
@@ -123,6 +122,9 @@ struct gfx_driver
      get_glyph_string_clip_rect result; kept driver-side so the policy
      never touches NativeRectangle).  */
   void (*clip_to_glyph_string) (struct glyph_string *s);
+  /* Narrow the clip that clip_to_glyph_string set to the columns from
+     X up to X + W.  */
+  void (*clip_to_columns) (struct frame *f, int x, int w);
   void (*clear_clip) (struct frame *f);
 
   /* --- Primitives --- */
@@ -136,14 +138,14 @@ struct gfx_driver
 
   /* --- Glyphs --- */
   bool (*font_ready_p) (struct font *font);
-  struct gfx_glyph *(*get_glyph) (struct font *font, unsigned int glyph_id);
+  struct gfx_glyph *(*get_glyph) (struct font *font, unsigned int glyph_id,
+				  unsigned long color);
   void (*draw_glyph) (struct frame *f, struct gfx_glyph *g,
                       float x, float ybase, unsigned long color);
   /* Color fonts (e.g. Apple Color Emoji) bypass the coverage atlas.  */
   bool (*color_font_p) (struct font *font);
-  /* Draw a color glyph; returns its advance (0 if missing/unsupported).  */
-  float (*draw_color_glyph) (struct frame *f, struct font *font,
-                             unsigned int glyph_id, float x, float ybase);
+  void (*draw_color_glyph) (struct frame *f, struct font *font,
+                            unsigned int glyph_id, float x, float ybase);
   /* Pre-rasterize the printable ASCII of F's default face.  */
   void (*warm_glyph_cache) (struct frame *f);
 
@@ -167,6 +169,13 @@ struct gfx_driver
   void (*draw_bitmap) (struct frame *f, unsigned short *bits, int dh,
                        int bw, int wd, int h, int x, int y,
                        unsigned long color);
+
+  /* --- Face stipples --- */
+  /* Paint the set bits of STIPPLE, the bitmap id of a face's `:stipple'
+     on F's display, in COLOR over (X, Y, W, H), leaving the other pixels
+     alone.  The pattern is tiled from F's origin, one bit per pixel.  */
+  void (*draw_stipple) (struct frame *f, ptrdiff_t stipple,
+                        int x, int y, int w, int h, unsigned long color);
 
   /* --- Colors --- */
   /* Relief light/dark for S's face: platform-appearance aware (on macOS

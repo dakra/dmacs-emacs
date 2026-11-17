@@ -4217,6 +4217,49 @@ macfont_get_nsctfont (struct font *font)
   return (void *) macfont;
 }
 
+/* Return whether macfont_draw draws the glyphs of FONT antialiased.  */
+
+bool
+macfont_antialias_p (struct font *font)
+{
+  struct macfont_info *macfont_info = (struct macfont_info *) font;
+
+  return !(NILP (ns_antialias_text)
+	   || macfont_info->antialias == MACFONT_ANTIALIAS_OFF
+	   || (macfont_info->antialias == MACFONT_ANTIALIAS_DEFAULT
+	       && (CTFontGetSize (macfont_info->macfont)
+		   <= macfont_antialias_threshold)));
+}
+
+/* Store in *SLANT the horizontal shear and in *STROKE the stroke
+   width with which macfont_draw synthesizes an italic or a bold for
+   FONT; 0 where it synthesizes none.  The stroke width is a fraction
+   of the font size, before the backing scale factor that macfont_draw
+   multiplies it by.  */
+
+void
+macfont_get_synthetic (struct font *font, CGFloat *slant, CGFloat *stroke)
+{
+  struct macfont_info *macfont_info = (struct macfont_info *) font;
+
+  *slant = macfont_info->synthetic_italic_p ? synthetic_italic_atfm.c : 0;
+  *stroke = (macfont_info->synthetic_bold_p && macfont_antialias_p (font)
+	     ? synthetic_bold_factor : 0);
+}
+
+/* The distance from the pen position to the origin of GLYPH that
+   macfont_draw leaves, because the advance of the pen is an integer.  */
+
+CGFloat
+macfont_get_advance_delta (struct font *font, CGGlyph glyph)
+{
+  CGFloat advance_delta = 0;
+
+  macfont_glyph_extents (font, glyph, NULL, &advance_delta,
+			 !macfont_antialias_p (font));
+  return advance_delta;
+}
+
 void
 mac_register_font_driver (struct frame *f)
 {

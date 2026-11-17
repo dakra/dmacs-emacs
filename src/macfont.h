@@ -81,6 +81,10 @@ typedef const struct _EmacsScreenFont *ScreenFontRef; /* opaque */
 
 extern void mac_register_font_driver (struct frame *f);
 extern void *macfont_get_nsctfont (struct font *font);
+extern void macfont_get_synthetic (struct font *font, CGFloat *slant,
+				   CGFloat *stroke);
+extern CGFloat macfont_get_advance_delta (struct font *, CGGlyph);
+extern bool macfont_antialias_p (struct font *);
 extern void macfont_update_antialias_threshold (void);
 
 /* This is an undocumented function. */
