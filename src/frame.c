@@ -4176,6 +4176,8 @@ static const struct frame_parm_table frame_parms[] =
   {"ns-appearance",		SYMBOL_INDEX (Qns_appearance)},
   {"ns-transparent-titlebar",	SYMBOL_INDEX (Qns_transparent_titlebar)},
   {"undecorated-round",		SYMBOL_INDEX (Qundecorated_round)},
+  {"ns-alpha-elements",		SYMBOL_INDEX (Qns_alpha_elements)},
+  {"ns-background-blur",	SYMBOL_INDEX (Qns_background_blur)},
 #endif
 
   {"display",			SYMBOL_INDEX (Qdisplay)},
@@ -4254,6 +4256,8 @@ enum x_frame_parameter
   NS_APPEARANCE,
   NS_TRANSPARENT_TITLEBAR,
   UNDECORATED_ROUND,
+  NS_ALPHA_ELEMENTS,
+  NS_BACKGROUND_BLUR,
 #endif
   DISPLAY,
   LEFT,
