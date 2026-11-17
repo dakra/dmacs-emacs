@@ -128,11 +128,6 @@ fragment GlyphFragOut glyph_fragment(GlyphOut in [[stage_in]],
                                 texture2d<float> atlas [[texture(0)]],
                                 sampler smp           [[sampler(0)]]) {
   float coverage = atlas.sample(smp, in.texCoord).r;
-  // F3: the NS (CoreGraphics) backend renders on-screen text slightly heavier
-  // (more ink at every level) thanks to its coverage gamma / stem darkening.
-  // Plain linear coverage leaves Metal text a touch lighter than NS. Apply a
-  // mild gamma (<1) to lift coverage uniformly and match NS's weight.
-  coverage = pow(coverage, 0.82);
   float a = in.color.a * coverage;
   GlyphFragOut out;
   out.color  = float4(in.color.rgb * a, a);
@@ -263,6 +258,7 @@ static id<MTLRenderPipelineState> g_glyph_pipeline = nil;
 static id<MTLRenderPipelineState> g_rect_pipeline  = nil;
 static id<MTLSamplerState>        g_sampler        = nil; /* linear: glyph atlas */
 static id<MTLSamplerState>        g_nearest_sampler = nil; /* nearest: blit */
+static id<MTLSamplerState>        g_repeat_sampler = nil;  /* nearest, tiled: stipples */
 
 /* Glyph atlas */
 static id<MTLTexture>    g_atlas         = nil;
@@ -282,10 +278,10 @@ static struct gfx_driver mtl_gfx_driver;
 /* Unified glyph+rect batch.  Glyph quads and
    solid rects accumulate in one CPU vertex array, in submission order,
    and flush as a single draw call; the rects sample a white block
-   reserved in the atlas (coverage 1.0 passes the gamma curve unchanged),
-   so no pipeline switch ever splits the batch.  Each quad is clipped on
-   the CPU at queue time against the recording frame's clip rect, so the
-   batch also survives clip changes and crosses glyph strings.  Flushed
+   reserved in the atlas, so no pipeline switch ever splits the batch.
+   Each quad is clipped on the CPU at queue time against the recording
+   frame's clip rect, so the batch also survives clip changes and crosses
+   glyph strings.  Flushed
    by: a different target frame, any non-batched primitive (image,
    fringe, color glyph), a blit (scroll/shift), the end of the cycle, a
    capture, and an atlas repack.  */
@@ -506,15 +502,7 @@ mtl_global_setup (void)
       return NO;
     }
 
-  /* Glyph atlas — 2048×2048 R8Unorm (grayscale coverage) */
-  MTLTextureDescriptor *td =
-    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                       width:MTL_ATLAS_WIDTH
-                                                      height:MTL_ATLAS_HEIGHT
-                                                   mipmapped:NO];
-  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-  g_atlas = [g_device newTextureWithDescriptor:td];
-  mtl_atlas_reset ();           /* reserve the white block for rect quads */
+  mtl_atlas_reset ();           /* create the glyph atlas */
 
   /* Linear sampler: for glyph atlas (sub-pixel accuracy) */
   MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
@@ -527,6 +515,15 @@ mtl_global_setup (void)
   nsd.minFilter = MTLSamplerMinMagFilterNearest;
   nsd.magFilter = MTLSamplerMinMagFilterNearest;
   g_nearest_sampler = [g_device newSamplerStateWithDescriptor:nsd];
+
+  /* Nearest and repeating: face stipples, tiled across a quad.  */
+  MTLSamplerDescriptor *rsd = [[MTLSamplerDescriptor alloc] init];
+  rsd.minFilter = MTLSamplerMinMagFilterNearest;
+  rsd.magFilter = MTLSamplerMinMagFilterNearest;
+  rsd.sAddressMode = MTLSamplerAddressModeRepeat;
+  rsd.tAddressMode = MTLSamplerAddressModeRepeat;
+  g_repeat_sampler = [g_device newSamplerStateWithDescriptor:rsd];
+  [rsd release];
 
   /* Build glyph pipeline */
   {
@@ -697,16 +694,52 @@ glyph_cache_init (void)
   g_atlas_row_h   = 0;
 }
 
-/* Reset the atlas packing and the glyph table, then re-reserve the 4x4
-   white block at (0,0) that batched solid rects sample (see g_batch).
-   Queued quads still reference the old layout, so they are flushed
-   first.  Used at atlas creation, on overflow repack, and on a backing
-   scale change.  */
+/* Fonts with entries in the glyph caches.  The caches key on the CTFont
+   address, so each font stays retained while its entries exist; a freed
+   font's address could otherwise be reused by a different font, which
+   would then hit the old font's glyphs.  Members are compared by
+   address: two CTFonts opened with the same name and size are distinct
+   objects that are CFEqual.  */
+static CFMutableSetRef g_glyph_fonts;
+
+static void
+mtl_glyph_font_retain (CTFontRef font)
+{
+  if (!g_glyph_fonts)
+    {
+      CFSetCallBacks callbacks = kCFTypeSetCallBacks;
+      callbacks.equal = NULL;
+      callbacks.hash = NULL;
+      g_glyph_fonts = CFSetCreateMutable (kCFAllocatorDefault, 0, &callbacks);
+    }
+  CFSetAddValue (g_glyph_fonts, font);
+}
+
+/* Start a fresh glyph atlas (2048x2048 R8Unorm, grayscale coverage) and
+   empty the glyph caches, then reserve the 4x4 white block at (0,0) that
+   batched solid rects sample (see g_batch).  Queued quads still reference
+   the old layout, so they are flushed first.  The atlas is a new texture
+   rather than the old one overwritten: draws already encoded but not yet
+   executed keep the old texture alive and must still sample its
+   contents.  Used at startup, on overflow, and on a backing scale
+   change.  */
 static void
 mtl_atlas_reset (void)
 {
   mtl_flush_batch ();
   glyph_cache_init ();
+  mtl_color_glyph_cache_clear ();
+  if (g_glyph_fonts)
+    CFSetRemoveAllValues (g_glyph_fonts);
+
+  MTLTextureDescriptor *td =
+    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                       width:MTL_ATLAS_WIDTH
+                                                      height:MTL_ATLAS_HEIGHT
+                                                   mipmapped:NO];
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  [g_atlas release];
+  g_atlas = [g_device newTextureWithDescriptor:td];
   if (g_atlas)
     {
       static const uint8_t white[16] = {
@@ -769,42 +802,87 @@ glyph_cache_insert (uint64_t key)
    Glyph rasterization — CoreText → R8Unorm atlas patch
    ----------------------------------------------------------------------- */
 
+/* Core Graphics smooths glyphs in five levels of boldness, which depend
+   on the luminance of the color.  This is a gray of each level.  */
+static const CGFloat mtl_smoothing_gray[] = { 0, 0.54, 0.74, 0.88, 1 };
+
+/* The linear value of the sRGB component C.  */
+static float
+mtl_srgb_to_linear (float c)
+{
+  return c <= 0.04045f ? c / 12.92f : powf ((c + 0.055f) / 1.055f, 2.4f);
+}
+
+/* The smoothing level of COLOR, its luminance in quarters.  */
+static int
+mtl_smoothing_level (unsigned long color)
+{
+  static unsigned long last_color;
+  static int last_level;
+
+  if (color != last_color)
+    {
+      float r, g, b;
+      unpack_color (color, &r, &g, &b);
+      float luminance = (0.2126f * mtl_srgb_to_linear (r)
+			 + 0.7152f * mtl_srgb_to_linear (g)
+			 + 0.0722f * mtl_srgb_to_linear (b));
+      last_color = color;
+      last_level = luminance * 4 + 0.5f;
+    }
+  return last_level;
+}
+
 /* Rasterize a glyph into the atlas and return its cache entry for KEY.
    For the macfont backend, glyph_string.char2b holds glyph IDs, not
    character codes.  */
 static MtlGlyphCacheEntry *
-mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key)
+mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key,
+                        CGFloat slant, CGFloat stroke, CGFloat delta,
+                        bool antialias, int smoothing)
 {
   if (!g_atlas) return NULL;
 
   MtlGlyphCacheEntry *entry;
   CGFloat s = g_atlas_scale;
 
-  /* Rasterize at physical resolution: bake the glyph from a copy of the font
-     scaled by the backing factor.  Bbox/advance then come out in physical
-     pixels; draw sites divide the stored metrics by g_atlas_scale to get back to
-     logical pixels.  On a 1x display this is a no-op (s == 1). */
-  CTFontRef rfont = (s != 1.0)
-    ? CTFontCreateCopyWithAttributes (font, CTFontGetSize (font) * s, NULL, NULL)
-    : (CTFontRef) CFRetain (font);
-
-  CGRect bbox = CTFontGetBoundingRectsForGlyphs (rfont,
+  /* Rasterize at physical resolution, with the font at its own size in a
+     scaled context: a font with optical sizes has other shapes at twice
+     the size.  BBOX is in physical pixels; draw sites divide the stored
+     metrics by g_atlas_scale to get back to logical pixels.  */
+  CGRect bbox = CTFontGetBoundingRectsForGlyphs (font,
                    kCTFontOrientationDefault, &cgGlyph, NULL, 1);
+  bbox = CGRectApplyAffineTransform (bbox, CGAffineTransformMakeScale (s, s));
 
-  /* Glyph advance (physical → store logical) */
-  CGSize adv;
-  CTFontGetAdvancesForGlyphs (rfont, kCTFontOrientationDefault,
-                               &cgGlyph, &adv, 1);
+  /* Synthetic italic and bold (see macfont_get_synthetic): shear the
+     glyph around its origin and stroke its outline, like macfont_draw,
+     and grow the box by what that adds.  macfont_draw multiplies the
+     stroke width by the backing scale factor and draws into a context
+     with that scale, so the factor counts twice in device pixels.  */
+  CGFloat line_width = stroke * CTFontGetSize (font) * s * s;
+  if (slant != 0)
+    {
+      bbox.origin.x += slant * bbox.origin.y;
+      bbox.size.width += slant * bbox.size.height;
+    }
+  /* The tips of sharp corners reach further than half the stroke.  */
+  if (line_width > 0)
+    bbox = CGRectInset (bbox, -1.5 * line_width, -1.5 * line_width);
+
+  delta *= s;
+  bbox.origin.x += delta;
+
+  bool empty = CGRectIsEmpty (bbox);
+  /* Font smoothing reaches up to two pixels beyond the outline.  */
+  bbox = CGRectInset (bbox, -2, -2);
 
   int bw = (int)ceil (bbox.size.width)  + 2;
   int bh = (int)ceil (bbox.size.height) + 2;
-  if (bw <= 0 || bh <= 0)
+  if (empty)
     {
-      /* Space or zero-size glyph: cache as empty with correct advance */
+      /* Space or zero-size glyph: cache as empty.  */
       entry = glyph_cache_insert (key);
-      CFRelease (rfont);
       if (!entry) return NULL;
-      entry->advance_x = (float)(adv.width / s);
       entry->width = entry->height = 0;
       return entry;
     }
@@ -818,33 +896,38 @@ mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key)
     }
   if (g_atlas_next_y + bh > MTL_ATLAS_HEIGHT)
     {
-      /* Atlas full: repack from the top (mtl_atlas_reset flushes the
-         queued quads that still reference the old layout).  */
+      /* Atlas full: start a fresh one.  */
       mtl_atlas_reset ();
-      entry = glyph_cache_insert (key);
     }
 
-  /* Rasterize glyph to grayscale CGContext */
-  CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray ();
+  /* Rasterize the coverage of the glyph.  */
   size_t bpr  = (size_t)bw;
   uint8_t *px = (uint8_t *)calloc (1, bpr * (size_t)bh);
   CGContextRef ctx = CGBitmapContextCreate (px, (size_t)bw, (size_t)bh,
-                                             8, bpr, cs,
-                                             (CGBitmapInfo)kCGImageAlphaNone);
-  CGColorSpaceRelease (cs);
+                                             8, bpr, NULL,
+                                             (CGBitmapInfo)kCGImageAlphaOnly);
 
-  /* White glyph on black background — alpha-mask style (neomacs approach).
-     Disable font smoothing (stem-darkening): it bolds the white-on-black mask
-     and makes the final text heavier than the NS backend.  We want the plain
-     geometric grayscale coverage. */
-  CGContextSetShouldAntialias (ctx, true);
-  CGContextSetShouldSmoothFonts (ctx, false);
-  CGContextSetGrayFillColor (ctx, 1.0, 1.0);
+  /* Core Graphics makes smoothed glyphs bolder the lighter their color
+     is, also in a context without colors.  */
+  CGFloat gray = mtl_smoothing_gray[smoothing];
+  CGContextSetShouldAntialias (ctx, antialias);
+  CGContextSetShouldSmoothFonts (ctx, true);
+  CGContextSetGrayFillColor (ctx, gray, 1.0);
   CGPoint origin = CGPointMake (floor (-bbox.origin.x) + 1,
                                  floor (-bbox.origin.y) + 1);
-  CTFontDrawGlyphs (rfont, &cgGlyph, &origin, 1, ctx);
+  if (line_width > 0)
+    {
+      CGContextSetTextDrawingMode (ctx, kCGTextFillStroke);
+      CGContextSetGrayStrokeColor (ctx, gray, 1.0);
+      CGContextSetLineWidth (ctx, line_width / s);
+    }
+  origin.x += delta;
+  CGContextScaleCTM (ctx, s, s);
+  /* The text matrix slants the glyph, but not the pen of the stroke.  */
+  CGContextSetTextMatrix (ctx, CGAffineTransformMake (1, 0, slant, 1, 0, 0));
+  CGContextSetTextPosition (ctx, origin.x / s, origin.y / s);
+  CTFontDrawGlyphs (font, &cgGlyph, &CGPointZero, 1, ctx);
   CGContextRelease (ctx);
-  CFRelease (rfont);
 
   /* Upload to atlas */
   MTLRegion region = MTLRegionMake2D ((NSUInteger)g_atlas_next_x,
@@ -872,7 +955,6 @@ mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key)
   entry->height    = bh;
   entry->bearing_x = (int)(floor (-bbox.origin.x) + 1);
   entry->bearing_y = bh - raster_oy;
-  entry->advance_x = (float)(adv.width / s);
 
   g_atlas_next_x += bw + 1;
   if (bh > g_atlas_row_h) g_atlas_row_h = bh;
@@ -882,45 +964,41 @@ mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key)
 
 /* The atlas entry of a glyph, rasterized if it has none.
    char2b[i] in glyph_string is a GLYPH ID (CGGlyph), not a Unicode codepoint.
-   We use it directly with CoreText APIs that accept CGGlyph. */
+   We use it directly with CoreText APIs that accept CGGlyph.
+   SLANT and STROKE are the font's synthetic italic and bold, see
+   macfont_get_synthetic, and DELTA is the glyph's offset from the pen
+   position, see macfont_get_advance_delta.  ANTIALIAS says whether to
+   antialias the glyph, see macfont_antialias_p.  COLOR is the color that the
+   glyph is going to be drawn in. */
 static MtlGlyphCacheEntry *
-mtl_cache_glyph_id (CTFontRef font, CGGlyph glyphId)
+mtl_cache_glyph_id (CTFontRef font, CGGlyph glyphId, CGFloat slant,
+                    CGFloat stroke, CGFloat delta, bool antialias,
+                    unsigned long color)
 {
-  if (!font || glyphId == 0) return NULL;
+  if (!font) return NULL;
 
-  /* Cache key = (font_ptr × large_prime) XOR glyphId */
+  /* Cache key = (font_ptr × large_prime) XOR glyphId, with the top two
+     bits flipped for a synthetic italic and bold, the next three for
+     the font smoothing and one for no antialiasing.  All but the
+     smoothing are properties of the Emacs font and not of its CTFont,
+     like DELTA.  */
   uint64_t key = ((uint64_t)(uintptr_t)font * 6364136223846793005ULL) ^ (uint64_t)glyphId;
+  if (slant != 0) key ^= 1ULL << 62;
+  if (stroke != 0) key ^= 1ULL << 63;
+  int smoothing = mtl_smoothing_level (color);
+  key ^= (uint64_t) smoothing << 59;
+  if (!antialias) key ^= 1ULL << 58;
+  key ^= (uint64_t) lround (delta * 1024) * 0x9E3779B97F4A7C15ULL;
 
   MtlGlyphCacheEntry *e = glyph_cache_lookup (key);
   if (e) return e;
   if (!g_atlas) return NULL;
 
-  return mtl_rasterize_glyph_id (font, glyphId, key);
-}
-
-/* The atlas entry of the character CODEPOINT in FONT.  */
-static MtlGlyphCacheEntry *
-mtl_cache_glyph (CTFontRef font, uint32_t codepoint)
-{
-  if (!font) return NULL;
-
-  UniChar chars[2];
-  int nc = 1;
-  if (codepoint >= 0x10000)
-    {
-      codepoint -= 0x10000;
-      chars[0] = 0xD800 | (codepoint >> 10);
-      chars[1] = 0xDC00 | (codepoint & 0x3FF);
-      nc = 2;
-    }
-  else
-    chars[0] = (UniChar)codepoint;
-
-  CGGlyph cgGlyph = 0;
-  if (!CTFontGetGlyphsForCharacters (font, chars, &cgGlyph, nc) || cgGlyph == 0)
-    return NULL;
-
-  return mtl_cache_glyph_id (font, cgGlyph);
+  e = mtl_rasterize_glyph_id (font, glyphId, key, slant, stroke, delta,
+                              antialias, smoothing);
+  if (e)
+    mtl_glyph_font_retain (font);
+  return e;
 }
 
 /* -----------------------------------------------------------------------
@@ -932,6 +1010,7 @@ static const char mtl_frame_key;
 MtlFrameData *
 mtl_get_frame_data (struct frame *f)
 {
+  if (!FRAME_NS_P (f)) return NULL;
   NSView *view = FRAME_NS_VIEW (f);
   if (!view) return NULL;
   return (__bridge MtlFrameData *)objc_getAssociatedObject (
@@ -969,8 +1048,9 @@ mtl_setup_frame (struct frame *f)
   layer.drawableSize  = CGSizeMake (view.bounds.size.width  * scale,
                                      view.bounds.size.height * scale);
 
-  /* Add as sublayer on top of view's backing layer */
-  [view.layer addSublayer:layer];
+  /* Put it below the layers of the subviews: scroll bars and xwidgets
+     show above what Metal draws.  */
+  [view.layer insertSublayer:layer atIndex:0];
 
   /* Uniform buffer */
   id<MTLBuffer> ubuf = [g_device newBufferWithLength:sizeof (MtlUniforms)
@@ -1240,6 +1320,7 @@ mtl_video_present_due (MtlFrameData *fd)
    never animate.  Same medicine as video playback (mtl-video-tick). */
 - (void)tickWithDt:(float)dt
 {
+  if (!self.emacsFrame) return;   /* frame deleted */
   MtlFrameData *fd = mtl_get_frame_data (self.emacsFrame);
   if (!fd || !fd.metalLayer) return;
 
@@ -1500,6 +1581,8 @@ mtl_video_present_due (MtlFrameData *fd)
 - (void)drawFringeBits:(unsigned short *)bits dh:(int)dh bw:(int)bw
                     wd:(int)wd h:(int)h
                    atX:(int)x y:(int)y color:(unsigned long)color;
+- (void)drawStipple:(id<MTLTexture>)tex rect:(NSRect)rect
+              color:(unsigned long)color;
 - (void)applyClipRect:(NSRect)r;
 - (void)clearClipRect;
 - (void)applyScissorNow;
@@ -1730,7 +1813,6 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
     {
       g_atlas_scale  = scale;
       mtl_atlas_reset ();
-      mtl_color_glyph_cache_clear ();   /* color glyphs are scale-baked too */
     }
 
   /* Ensure staticTexture exists and matches drawable size.
@@ -1858,9 +1940,8 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
 - (void)fillRect:(NSRect)rect color:(unsigned long)color
 {
   if (!self.encoder || !g_glyph_pipeline) return;
-  /* A solid rect is a quad sampling the atlas' white block: coverage 1.0
-     passes the gamma curve unchanged, so it joins the glyph batch with
-     no pipeline switch and no flush.  */
+  /* A solid rect is a quad sampling the atlas' white block, so it joins
+     the glyph batch with no pipeline switch and no flush.  */
   float r, g, b;
   unpack_color (color, &r, &g, &b);
   mtl_batch_append (self,
@@ -1980,6 +2061,40 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   [self.encoder setVertexBuffer:self.uniformBuffer offset:0 atIndex:1];
   [self.encoder setFragmentTexture:tex atIndex:0];
   [self.encoder setFragmentSamplerState:g_nearest_sampler atIndex:0];
+  [self.encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+}
+
+/* Tile TEX, the R8 coverage of a face stipple (mtl_stipple_texture),
+   over RECT in COLOR.  The texture coordinates are frame pixels divided
+   by the tile size, so with the repeating nearest sampler each bit
+   covers one logical pixel with sharp edges (NS smooths them at a
+   backing scale above 1), and the pattern is anchored to the frame's
+   origin, as on X and NS.  */
+- (void)drawStipple:(id<MTLTexture>)tex rect:(NSRect)rect
+              color:(unsigned long)color
+{
+  if (!self.encoder || !g_glyph_pipeline || !tex
+      || NSWidth (rect) <= 0 || NSHeight (rect) <= 0)
+    return;
+
+  mtl_flush_batch ();          /* keep it above the queued background */
+  [self applyScissorNow];      /* non-batched: needs the real scissor */
+
+  float tw = (float) tex.width, th = (float) tex.height;
+  float x0 = (float) NSMinX (rect), y0 = (float) NSMinY (rect);
+  float x1 = (float) NSMaxX (rect), y1 = (float) NSMaxY (rect);
+  float u0 = x0 / tw, v0 = y0 / th, u1 = x1 / tw, v1 = y1 / th;
+  float fr, fg, fb;
+  unpack_color (color, &fr, &fg, &fb);
+  MtlGlyphVertex v[6] = {
+    {x0,y0, u0,v0, fr,fg,fb,1}, {x1,y0, u1,v0, fr,fg,fb,1}, {x0,y1, u0,v1, fr,fg,fb,1},
+    {x1,y0, u1,v0, fr,fg,fb,1}, {x1,y1, u1,v1, fr,fg,fb,1}, {x0,y1, u0,v1, fr,fg,fb,1},
+  };
+  [self.encoder setRenderPipelineState:g_glyph_pipeline];
+  [self.encoder setVertexBytes:v length:sizeof(v) atIndex:0];
+  [self.encoder setVertexBuffer:self.uniformBuffer offset:0 atIndex:1];
+  [self.encoder setFragmentTexture:tex atIndex:0];
+  [self.encoder setFragmentSamplerState:g_repeat_sampler atIndex:0];
   [self.encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 }
 
@@ -2390,35 +2505,6 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
 @end
 
 /* -----------------------------------------------------------------------
-   Helper: get CTFont from Emacs font object
-   macfont_get_nsctfont returns (CTFontRef) as void*
-   ----------------------------------------------------------------------- */
-
-static CTFontRef
-mtl_ctfont_for_face (struct face *face)
-{
-  if (!face || !face->font) return NULL;
-  void *ptr = macfont_get_nsctfont (face->font);
-  return (CTFontRef)ptr;
-}
-
-/* Pre-rasterize the printable ASCII range for FRAME's default face into the
-   glyph atlas.  Called from gpu-enable-for-frame so the first full redraw of
-   new content (e.g. the first tab switch) does not pay the whole rasterization
-   cost at once, which showed up as a visible blink. */
-/* Driver op: pre-rasterize printable ASCII of F's default face (atlas
-   warm-up; kills the rasterization burst on the first full redraw).  */
-void
-mtl_warm_glyph_cache (struct frame *f)
-{
-  struct face *face = FACE_FROM_ID_OR_NULL (f, DEFAULT_FACE_ID);
-  CTFontRef ctfont = mtl_ctfont_for_face (face);
-  if (!ctfont) return;
-  for (uint32_t c = 32; c < 127; c++)
-    mtl_cache_glyph (ctfont, c);
-}
-
-/* -----------------------------------------------------------------------
    Inline image support — NSImage (EmacsImage) → MTLTexture
    ----------------------------------------------------------------------- */
 
@@ -2656,7 +2742,6 @@ mtl_draw_image_texture (MtlFrameData *fd, id<MTLTexture> tex,
 @property (nonatomic, strong) id<MTLTexture> tex;
 @property (nonatomic, assign) int w, h;          /* physical pixels */
 @property (nonatomic, assign) int bearing_x, bearing_y;
-@property (nonatomic, assign) float advance_x;   /* logical pixels */
 @end
 @implementation MtlColorGlyph
 - (void)dealloc
@@ -2668,40 +2753,45 @@ mtl_draw_image_texture (MtlFrameData *fd, id<MTLTexture> tex,
 
 static NSMutableDictionary<NSNumber *, MtlColorGlyph *> *g_color_glyph_cache;
 
-/* Called when g_atlas_scale changes: color glyphs are baked at physical
-   resolution too, so they must re-rasterize at the new scale. */
+/* Called from mtl_atlas_reset: color glyphs are baked at physical
+   resolution and keyed on the font address like the atlas entries.  */
 static void
 mtl_color_glyph_cache_clear (void)
 {
   [g_color_glyph_cache removeAllObjects];
 }
 
+/* The cached texture of color glyph G of FONT.  SLANT is the font's
+   synthetic italic, see macfont_get_synthetic.  */
 static MtlColorGlyph *
-mtl_color_glyph (CTFontRef font, CGGlyph g)
+mtl_color_glyph (CTFontRef font, CGGlyph g, CGFloat slant)
 {
   if (!g_device || !font || g == 0) return nil;
   uint64_t key = ((uint64_t)(uintptr_t)font * 6364136223846793005ULL) ^ (uint64_t)g;
+  if (slant != 0) key ^= 1ULL << 62;
   if (!g_color_glyph_cache)
     g_color_glyph_cache = [NSMutableDictionary new];
   NSNumber *k = @(key);
   MtlColorGlyph *cg = g_color_glyph_cache[k];
   if (cg) return cg;
 
-  /* Same conventions as mtl_rasterize_glyph_id: physical resolution via a
-     scaled font copy, +2px padding, origin at floor(-bbox)+1, bearing_y =
-     bh - raster_oy. */
+  /* Same conventions as mtl_rasterize_glyph_id: origin at
+     floor(-bbox)+1, bearing_y = bh - raster_oy, and the font at its own
+     size in a scaled context.  Apple Color Emoji does not scale linearly
+     with its size, and redisplay lays the glyph out with the metrics of
+     FONT.  */
   CGFloat s = g_atlas_scale;
-  CTFontRef rfont = (s != 1.0)
-    ? CTFontCreateCopyWithAttributes (font, CTFontGetSize (font) * s, NULL, NULL)
-    : (CTFontRef) CFRetain (font);
-
-  CGRect bbox = CTFontGetBoundingRectsForGlyphs (rfont,
+  CGRect bbox = CTFontGetBoundingRectsForGlyphs (font,
                   kCTFontOrientationDefault, &g, NULL, 1);
-  CGSize adv;
-  CTFontGetAdvancesForGlyphs (rfont, kCTFontOrientationDefault, &g, &adv, 1);
+  if (slant != 0)
+    {
+      bbox.origin.x += slant * bbox.origin.y;
+      bbox.size.width += slant * bbox.size.height;
+    }
+  bbox = CGRectApplyAffineTransform (bbox, CGAffineTransformMakeScale (s, s));
   int bw = (int)ceil (bbox.size.width)  + 2;
   int bh = (int)ceil (bbox.size.height) + 2;
-  if (bw <= 2 || bh <= 2) { CFRelease (rfont); return nil; }
+  if (bw <= 2 || bh <= 2) return nil;
 
   CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB ();
   size_t bpr  = (size_t)bw * 4;
@@ -2709,13 +2799,16 @@ mtl_color_glyph (CTFontRef font, CGGlyph g)
   CGContextRef ctx = CGBitmapContextCreate (px, (size_t)bw, (size_t)bh, 8, bpr, cs,
     (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
   CGColorSpaceRelease (cs);
-  if (!ctx) { free (px); CFRelease (rfont); return nil; }
+  if (!ctx) { free (px); return nil; }
 
-  CGPoint origin = CGPointMake (floor (-bbox.origin.x) + 1,
-                                 floor (-bbox.origin.y) + 1);
-  CTFontDrawGlyphs (rfont, &g, &origin, 1, ctx);   /* renders color for sbix fonts */
+  CGPoint origin = CGPointZero;
+  CGContextTranslateCTM (ctx, floor (-bbox.origin.x) + 1,
+                         floor (-bbox.origin.y) + 1);
+  CGContextScaleCTM (ctx, s, s);
+  if (slant != 0)
+    CGContextConcatCTM (ctx, CGAffineTransformMake (1, 0, slant, 1, 0, 0));
+  CTFontDrawGlyphs (font, &g, &origin, 1, ctx);   /* renders color for sbix fonts */
   CGContextRelease (ctx);
-  CFRelease (rfont);
 
   MTLTextureDescriptor *td =
     [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -2737,9 +2830,9 @@ mtl_color_glyph (CTFontRef font, CGGlyph g)
   cg.h         = bh;
   cg.bearing_x = (int)(floor (-bbox.origin.x) + 1);
   cg.bearing_y = bh - raster_oy;
-  cg.advance_x = (float)(adv.width / s);
   g_color_glyph_cache[k] = cg;
   [cg release];
+  mtl_glyph_font_retain (font);
   return cg;
 }
 
@@ -2747,9 +2840,9 @@ mtl_color_glyph (CTFontRef font, CGGlyph g)
    exactly like drawGlyph: does for grayscale atlas entries. */
 static void
 mtl_draw_color_glyph (MtlFrameData *fd, CTFontRef font, CGGlyph g,
-                      float x, float y)
+                      CGFloat slant, float x, float y)
 {
-  MtlColorGlyph *cg = mtl_color_glyph (font, g);
+  MtlColorGlyph *cg = mtl_color_glyph (font, g, slant);
   if (!cg) return;
   CGFloat s = g_atlas_scale;
   mtl_draw_image_texture (fd, cg.tex,
@@ -2812,6 +2905,16 @@ mtl_drv_clip_to_glyph_string (struct glyph_string *s)
 }
 
 static void
+mtl_drv_clip_to_columns (struct frame *f, int x, int w)
+{
+  (void) f;
+  CGFloat x0 = max (NSMinX (g_clip_rect), x);
+  CGFloat x1 = min (NSMaxX (g_clip_rect), x + w);
+  g_clip_rect.origin.x = x0;
+  g_clip_rect.size.width = max (x1 - x0, 0);
+}
+
+static void
 mtl_drv_clear_clip (struct frame *f)
 {
   [mtl_get_frame_data (f) clearClipRect];
@@ -2853,11 +2956,31 @@ mtl_drv_font_ready_p (struct font *font)
 }
 
 static struct gfx_glyph *
-mtl_drv_get_glyph (struct font *font, unsigned int glyph_id)
+mtl_drv_get_glyph (struct font *font, unsigned int glyph_id,
+                   unsigned long color)
 {
   CTFontRef ct = mtl_drv_ctfont (font);
   if (!ct) return NULL;
-  return mtl_cache_glyph_id (ct, (CGGlyph) glyph_id);
+  CGFloat slant, stroke;
+  macfont_get_synthetic (font, &slant, &stroke);
+  return mtl_cache_glyph_id (ct, (CGGlyph) glyph_id, slant, stroke,
+                             macfont_get_advance_delta (font, glyph_id),
+                             macfont_antialias_p (font), color);
+}
+
+/* Driver op: pre-rasterize printable ASCII of F's default face (atlas
+   warm-up; kills the rasterization burst on the first full redraw).  */
+void
+mtl_warm_glyph_cache (struct frame *f)
+{
+  struct face *face = FACE_FROM_ID_OR_NULL (f, DEFAULT_FACE_ID);
+  if (!face || !face->font) return;
+  for (int c = 32; c < 127; c++)
+    {
+      unsigned int code = face->font->driver->encode_char (face->font, c);
+      if (code != FONT_INVALID_CODE)
+        mtl_drv_get_glyph (face->font, code, face->foreground);
+    }
 }
 
 static void
@@ -2876,17 +2999,16 @@ mtl_drv_color_font_p (struct font *font)
   return ct && (CTFontGetSymbolicTraits (ct) & kCTFontTraitColorGlyphs) != 0;
 }
 
-static float
+static void
 mtl_drv_draw_color_glyph (struct frame *f, struct font *font,
                           unsigned int glyph_id, float x, float ybase)
 {
   CTFontRef ct = mtl_drv_ctfont (font);
-  if (!ct) return 0.0f;
-  MtlColorGlyph *cg = mtl_color_glyph (ct, (CGGlyph) glyph_id);
-  if (!cg) return 0.0f;
+  if (!ct) return;
+  CGFloat slant, stroke;
+  macfont_get_synthetic (font, &slant, &stroke);
   mtl_draw_color_glyph (mtl_get_frame_data (f), ct, (CGGlyph) glyph_id,
-                        x, ybase);
-  return cg.advance_x;
+                        slant, x, ybase);
 }
 
 static void *
@@ -2912,6 +3034,74 @@ mtl_drv_draw_bitmap (struct frame *f, unsigned short *bits, int dh,
 {
   [mtl_get_frame_data (f) drawFringeBits:bits dh:dh bw:bw wd:wd h:h
                                      atX:x y:y color:color];
+}
+
+static const char mtl_stipple_texture_key;
+
+/* The R8 coverage texture of the face stipple STIPPLE on F's display,
+   0xFF where the foreground is painted, or nil.  It is kept as an
+   associated object of the bitmap's EmacsImage, so that it goes away
+   with the bitmap.  It is the mask that ns_maybe_dumpglyphs_background
+   tiles, painted once in white into a grey bitmap.  */
+static id<MTLTexture>
+mtl_stipple_texture (struct frame *f, ptrdiff_t stipple)
+{
+  struct ns_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  if (!g_device || stipple <= 0 || stipple > dpyinfo->bitmaps_last)
+    return nil;
+  EmacsImage *img = dpyinfo->bitmaps[stipple - 1].img;
+  if (!img)
+    return nil;
+  id<MTLTexture> tex = objc_getAssociatedObject (img, &mtl_stipple_texture_key);
+  if (tex)
+    return tex;
+
+  CGImageRef mask = [img stippleMask];
+  if (!mask)
+    return nil;
+  size_t w = CGImageGetWidth (mask), h = CGImageGetHeight (mask);
+  if (w == 0 || h == 0)
+    return nil;
+  uint8_t *buf = xzalloc (w * h);
+  CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray ();
+  CGContextRef ctx = CGBitmapContextCreate (buf, w, h, 8, w, gray,
+                                            (CGBitmapInfo) kCGImageAlphaNone);
+  CGColorSpaceRelease (gray);
+  if (!ctx)
+    {
+      xfree (buf);
+      return nil;
+    }
+  CGContextSetInterpolationQuality (ctx, kCGInterpolationNone);
+  CGContextSetGrayFillColor (ctx, 1.0, 1.0);
+  CGContextDrawImage (ctx, CGRectMake (0, 0, w, h), mask);
+  CGContextRelease (ctx);
+
+  MTLTextureDescriptor *td =
+    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                       width:w height:h
+                                                   mipmapped:NO];
+  td.usage = MTLTextureUsageShaderRead;
+  td.storageMode = MTLStorageModeShared;
+  tex = [g_device newTextureWithDescriptor:td];
+  [tex replaceRegion:MTLRegionMake2D (0, 0, w, h)
+         mipmapLevel:0 withBytes:buf bytesPerRow:w];
+  xfree (buf);
+
+  objc_setAssociatedObject (img, &mtl_stipple_texture_key, tex,
+                            OBJC_ASSOCIATION_RETAIN);
+  [tex release];
+  return tex;
+}
+
+static void
+mtl_drv_draw_stipple (struct frame *f, ptrdiff_t stipple,
+                      int x, int y, int w, int h, unsigned long color)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  if (fd)
+    [fd drawStipple:mtl_stipple_texture (f, stipple)
+               rect:NSMakeRect (x, y, w, h) color:color];
 }
 
 /* Fallback shade if NSColor refuses (grayscale-less colorspaces).  */
@@ -2985,7 +3175,9 @@ mtl_drv_note_cursor (struct frame *f, int x, int y, int w, int h,
       return true;
     }
   fd.animator.cursorHidden = NO;
-  fd.animator.cursorColor = color;
+  /* The top byte marks the color as set, so black (0) is not taken for
+     "no color yet" by the compositor.  */
+  fd.animator.cursorColor = color | 0xFF000000;
   [fd.animator setCursorX:x y:y width:w height:h];
   /* Cursor-only motion takes redisplay's fast path: no render cycle gets
      opened, so nothing would present the moved overlay (the display link
@@ -3013,6 +3205,7 @@ static struct gfx_driver mtl_gfx_driver =
   .in_cycle             = mtl_drv_in_cycle,
   .pending_present      = mtl_drv_pending_present,
   .clip_to_glyph_string = mtl_drv_clip_to_glyph_string,
+  .clip_to_columns      = mtl_drv_clip_to_columns,
   .clear_clip           = mtl_drv_clear_clip,
   .fill_rect            = mtl_drv_fill_rect,
   .copy_region          = mtl_drv_copy_region,
@@ -3025,6 +3218,7 @@ static struct gfx_driver mtl_gfx_driver =
   .image_texture        = mtl_drv_image_texture,
   .draw_texture         = mtl_drv_draw_texture,
   .draw_bitmap          = mtl_drv_draw_bitmap,
+  .draw_stipple         = mtl_drv_draw_stipple,
   .relief_colors        = mtl_drv_relief_colors,
   .frame_foreground     = mtl_drv_frame_foreground,
   .frame_background     = mtl_drv_frame_background,
@@ -3036,6 +3230,35 @@ static struct gfx_driver mtl_gfx_driver =
 /* -----------------------------------------------------------------------
    Terminal hooks
    ----------------------------------------------------------------------- */
+
+static void (*mtl_orig_delete_frame_hook) (struct frame *) = NULL;
+static void mtl_detach_resize_observer (NSView *view);
+
+/* Tear down F's Metal state before the platform destroys the frame: the
+   animator's display link and any scheduled present outlive the frame
+   otherwise and would touch it after it is freed.  */
+static void
+mtl_delete_frame (struct frame *f)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  if (fd)
+    {
+      [fd.animator stopAnimating];
+      fd.animator.emacsFrame = NULL;
+      if (fd.videoPlayer)
+        {
+          [fd.videoPlayer shutdown];
+          fd.videoPlayer = nil;
+        }
+      fd.emacsFrame = NULL;
+      mtl_detach_resize_observer (FRAME_NS_VIEW (f));
+      gfx_free_frame_state (f);
+      objc_setAssociatedObject (FRAME_NS_VIEW (f), &mtl_frame_key, nil,
+                                OBJC_ASSOCIATION_RETAIN);
+    }
+  if (mtl_orig_delete_frame_hook)
+    mtl_orig_delete_frame_hook (f);
+}
 
 /* The NS scroll bars are transparent NSScroller overlays, so the gutter
    behind them shows whatever is in the static texture.  ns_set_*_scroll_bar
@@ -3292,16 +3515,29 @@ mtl_video_tick (struct frame *f)
    ----------------------------------------------------------------------- */
 
 /* Resize handler: updates CAMetalLayer drawableSize when the
-   EmacsView is resized.  Stored as an associated object on the EmacsView. */
+   EmacsView is resized, or when its window comes to a display with
+   another scale factor.  Stored as an associated object on the
+   EmacsView. */
 
 static const char mtl_resize_obs_key;
 
 @interface MtlResizeObserver : NSObject
 @property (nonatomic, assign) CAMetalLayer *layer;   /* not weak: layer owned by MtlFrameData */
 @property (nonatomic, assign) struct frame *emacsFrame;
+@property (nonatomic, assign) NSView *view;   /* the observed EmacsView */
 @end
 
 @implementation MtlResizeObserver
+
+/* Some window's backing properties changed, among them its scale
+   factor.  A window that moves to another display keeps its size, so
+   the view's frame does not change.  */
+- (void)backingChanged:(NSNotification *)notification
+{
+  if (self.view && notification.object == self.view.window)
+    [self observeValueForKeyPath:@"frame" ofObject:self.view
+                          change:nil context:NULL];
+}
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
                       ofObject:(id)object
@@ -3312,7 +3548,7 @@ static const char mtl_resize_obs_key;
   NSView *view = (NSView *)object;
   NSSize sz = view.bounds.size;
 
-  /* Handle 'window' KVO (monitor/DPI change): re-read backing scale factor */
+  /* The view moved to another NSWindow: re-read backing scale factor */
   if ([keyPath isEqualToString:@"window"])
     {
       NSWindow *win = view.window;
@@ -3410,6 +3646,12 @@ mtl_patch_terminal_rif (struct frame *f)
   term->clear_frame_hook      = gfx_clear_frame;
   term->frame_up_to_date_hook = gfx_frame_up_to_date;
 
+  if (term->delete_frame_hook != mtl_delete_frame)
+    {
+      mtl_orig_delete_frame_hook = term->delete_frame_hook;
+      term->delete_frame_hook = mtl_delete_frame;
+    }
+
   /* Wrap the scroll bar hooks so the gutter is cleared in the Metal static
      texture (not just CoreGraphics) when windows are split or re-laid out. */
   if (term->set_vertical_scroll_bar_hook != mtl_set_vertical_scroll_bar)
@@ -3430,6 +3672,7 @@ mtl_patch_terminal_rif (struct frame *f)
   if (fd)
     {
       NSView *view = FRAME_NS_VIEW (f);
+      mtl_detach_resize_observer (view);
       MtlResizeObserver *obs = [[MtlResizeObserver alloc] init];
       obs.layer      = fd.metalLayer;
       obs.emacsFrame = f;
@@ -3444,18 +3687,37 @@ mtl_patch_terminal_rif (struct frame *f)
                                  obs, OBJC_ASSOCIATION_RETAIN);
       [obs release];
 
-      /* Multi-monitor support via KVO on 'window.screen'.
-         Bug fix: NSWindowDidChangeScreenNotification with usingBlock: returns an
-         observer TOKEN that MUST be stored; dropping it immediately removes the
-         observer and in macOS 26.5 the token (an OS_dispatch_source internally)
-         can corrupt adjacent static variables → crash.
-
-         Safe alternative: observe 'window' on the view.  When the view moves to a
-         new window (or the window's backing scale changes), update the Metal layer.
-         This uses the same KVO mechanism as the resize observer — stable and safe. */
+      /* The view moves to another NSWindow, as non-native fullscreen
+         does.  */
       [view addObserver:obs forKeyPath:@"window"
                  options:NSKeyValueObservingOptionNew context:NULL];
+
+      /* The backing properties of the view's window, whichever window
+         that is when the notification arrives.  The observer has a
+         selector: one with a block returns a token that must be kept,
+         and dropping it has crashed on macOS 26.5.  */
+      obs.view = view;
+      [[NSNotificationCenter defaultCenter]
+        addObserver:obs selector:@selector (backingChanged:)
+               name:NSWindowDidChangeBackingPropertiesNotification
+             object:nil];
     }
+}
+
+static void
+mtl_detach_resize_observer (NSView *view)
+{
+  MtlResizeObserver *obs = objc_getAssociatedObject (view, &mtl_resize_obs_key);
+  if (!obs)
+    return;
+  [view removeObserver:obs forKeyPath:@"frame"];
+  [view removeObserver:obs forKeyPath:@"window"];
+  [[NSNotificationCenter defaultCenter] removeObserver:obs];
+  obs.view = nil;
+  obs.layer = nil;
+  obs.emacsFrame = NULL;
+  objc_setAssociatedObject (view, &mtl_resize_obs_key, nil,
+                            OBJC_ASSOCIATION_RETAIN);
 }
 
 static void
