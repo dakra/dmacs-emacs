@@ -373,7 +373,8 @@ The NS backend still handles events, menus, and scrollbars."
                  (gpu-device-name)
                  (if (cdr (assq 'animations status)) "on" "off")
                  (nth (cdr (assq 'cursor-mode status))
-                      '(block spring torpedo sonicboom ripple pixiedust hollow beam))
+                      '(block spring torpedo sonicboom ripple pixiedust hollow beam
+                         smear))
                  (nth (cdr (assq 'scroll-easing status))
                       '(none linear ease-out-quad ease-out-cubic spring ease-in-out-cubic))
                  (cdr (assq 'scroll-duration status)))))))
