@@ -1053,6 +1053,16 @@ ns_icon (struct frame *f, Lisp_Object parms)
 }
 
 
+#ifdef NS_IMPL_COCOA
+/* Garbage F, because the Metal backend reads `ns-alpha-elements' and
+   `ns-background-blur' only when it draws.  */
+static void
+ns_set_translucency (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
+{
+  SET_FRAME_GARBAGED (f);
+}
+#endif
+
 /* Note: see frame.c for template, also where generic functions are
    implemented.  */
 frame_parm_handler ns_frame_parm_handlers[] =
@@ -1112,6 +1122,8 @@ frame_parm_handler ns_frame_parm_handlers[] =
   ns_set_appearance,
   ns_set_transparent_titlebar,
   ns_set_undecorated_round,
+  ns_set_translucency, /* ns-alpha-elements */
+  ns_set_translucency, /* ns-background-blur */
 #endif
   NULL,
   NULL,
