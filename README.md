@@ -366,6 +366,9 @@ In order, oldest first:
   update after `canvas-refresh`, a black cursor keeps its color,
   `ns-alpha-default` applies behind text, and faces with a `:stipple` (the
   bars of indent-bars) and xwidgets are drawn.
+- **Metal: draw a border around the selected window**:
+  the selected window of the focused frame is outlined, see
+  `gpu-window-border-width` and `gpu-window-border-color`.
 
 ## Building
 
@@ -444,7 +447,9 @@ below and in `M-x customize-group RET gpu`.  For example:
 ```elisp
 (with-eval-after-load 'gpu
   (setopt gpu-cursor-animation 'smear
-          gpu-cursor-effects-while-typing t))
+          gpu-cursor-effects-while-typing t
+          gpu-window-border-width 2       ; nil for no border
+          gpu-window-border-color 'link)) ; a face or a color name
 
 ;; Translucent, blurred background with opaque text.
 (add-to-list 'default-frame-alist '(alpha-background . 0.8))
@@ -484,8 +489,12 @@ Windows and frames:
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `gpu-window-border-width` | `2` | Width in pixels of the border around the selected window, nil for none. |
+| `gpu-window-border-color` | `link` | Color of that border: a color name, or a face whose foreground is used. |
 | `gpu-buffer-transitions` | `t` | Whether the old contents fade out when a window shows another buffer. |
 | `gpu-buffer-transition-duration` | `0.15` | Time that cross-fade takes. |
+
+The border appears only in the frame that has the input focus.
 
 Video files open in `gpu-video-mode`, which plays them in the buffer:
 
