@@ -415,7 +415,8 @@ DEFUN ("gpu-scroll-duration", Fmtl_scroll_duration, Smtl_scroll_duration,
 DEFUN ("gpu-smear-duration", Fmtl_smear_duration, Smtl_smear_duration,
        1, 1, 0,
        doc: /* Set the smear cursor's catch-up time in seconds (default 0.12).
-Zero disables the smear.  */)
+Moves shorter than 100 pixels take less, down to half the time.  Zero
+disables the smear.  */)
   (Lisp_Object secs)
 {
   CHECK_NUMBER (secs);

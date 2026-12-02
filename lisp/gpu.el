@@ -167,7 +167,8 @@ Lower values are snappier; higher values are more fluid."
 
 (defcustom gpu-cursor-smear-duration 0.12
   "Seconds the `smear' cursor takes to contract into its new cell.
-Zero disables the smear."
+Moves shorter than 100 pixels take less, down to half the time for
+moves of 10 pixels or less.  Zero disables the smear."
   :type 'number
   :set (lambda (sym val)
          (set-default sym val)

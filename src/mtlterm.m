@@ -304,7 +304,8 @@ MtlCursorMode   g_mtl_cursor_mode    = MTL_CURSOR_SONICBOOM;
 MtlScrollEasing g_mtl_scroll_easing  = MTL_EASE_OUT_QUAD;
 float           g_mtl_scroll_duration = 0.15f;
 NSUInteger      g_mtl_trail_len       = 20;
-/* Smear mode: seconds the trailing edge takes to (nearly) catch up.  */
+/* Smear mode: seconds the trailing edge takes to (nearly) catch up
+   after a move of 100 pixels or more.  */
 float           g_mtl_smear_duration  = 0.12f;
 
 /* When false, presents do not wait for the display refresh
@@ -1282,8 +1283,10 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
 
 /* Smear mode: retarget the four corners on the cell at (X, Y, W, H).
    Corners on the leading side of the motion jump there at once, the
-   trailing ones follow over g_mtl_smear_duration, so the cursor
-   stretches from where it was and then contracts into the new cell.  */
+   trailing ones follow, so the cursor stretches from where it was and
+   then contracts into the new cell.  That takes g_mtl_smear_duration
+   for a move of 100 pixels or more; below, it shrinks with the
+   logarithm of the distance, to half of it for 10 pixels or less.  */
 - (void)smearToX:(float)x y:(float)y width:(float)w height:(float)h
 {
   static const float ux[4] = { 0, 1, 1, 0 }, uy[4] = { 0, 0, 1, 1 };
@@ -1295,11 +1298,18 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
     }
   float dx = x + w / 2 - ocx, dy = y + h / 2 - ocy;
   float dist = sqrtf (dx * dx + dy * dy);
-  BOOL snap = (!self.smearActive && self.curTargetW == 0)
+  /* At rest, the corners are those of the cell last shown, unless the
+     cursor has not been in this mode since.  */
+  BOOL snap = (!self.smearActive
+               && (self.curTargetW == 0
+                   || smearX[0] != self.curTargetX
+                   || smearY[0] != self.curTargetY))
               || self.suppressEffects
               || g_mtl_smear_duration <= 0
               || dist < 0.5f;
-  float tau = g_mtl_smear_duration / 3;   /* ~95% settled after duration */
+  float duration = (g_mtl_smear_duration
+                    * log10f (MIN (MAX (dist, 10.0f), 100.0f)) / 2);
+  float tau = duration / 3;   /* ~95% settled after duration */
   for (int i = 0; i < 4; i++)
     {
       float tx = x + ux[i] * w, ty = y + uy[i] * h;

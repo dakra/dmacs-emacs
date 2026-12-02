@@ -45,6 +45,8 @@ In order, oldest first:
   a separate thread shows the frames and runs the cursor animations,
   cross-fades and inline video.  They keep running while Lisp is busy,
   and an idle Emacs no longer wakes up for them.
+- **Metal: shorten the smear for short cursor moves**:
+  the `smear` cursor takes less time for moves of less than 100 pixels.
 
 ## Building
 
