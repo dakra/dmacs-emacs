@@ -69,6 +69,9 @@ GNUstep port and post-20 update by Adrian Robert (arobert@cogsci.ucsd.edu)
 
 #ifdef NS_IMPL_COCOA
 #include "macfont.h"
+#ifdef HAVE_MTL
+#include "gfxdrv.h"
+#endif
 #include <Carbon/Carbon.h>
 #include <IOSurface/IOSurface.h>
 /* ApplicationServices provides the macOS accessibility Zoom API
@@ -1111,6 +1114,13 @@ ns_update_begin (struct frame *f)
 
   ns_update_auto_hide_menu_bar ();
 
+#ifdef HAVE_MTL
+  /* The Metal backend does not draw in the layer that lockFocus
+     prepares.  */
+  if (gfx_frame_gpu_p (f))
+    return;
+#endif
+
   ns_updating_frame = f;
   [view lockFocus];
 }
@@ -1252,7 +1262,10 @@ ns_update_end (struct frame *f)
 
   block_input ();
 
-  [view unlockFocus];
+#ifdef HAVE_MTL
+  if (!gfx_frame_gpu_p (f))
+#endif
+    [view unlockFocus];
 #if defined (NS_IMPL_GNUSTEP) || MAC_OS_X_VERSION_MIN_REQUIRED < 101400
   [[view window] flushWindow];
 #endif
