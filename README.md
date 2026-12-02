@@ -38,6 +38,9 @@ In order, oldest first:
 - **Metal: pace presents by the display refresh**:
   redisplay no longer waits for a free drawable, so code that calls
   `message` in a loop is not slowed down by the GPU.
+- **Metal: add a present latency log**:
+  `M-x gpu-latency-report` shows how long key presses and redisplay take
+  to reach the screen.
 
 ## Building
 
@@ -111,6 +114,10 @@ gpu` lists the options.  For example:
 (add-to-list 'default-frame-alist '(alpha-background . 0.8))
 (add-to-list 'default-frame-alist '(ns-background-blur . 20))
 ```
+
+`M-x gpu-latency-report` starts recording how long presents take to
+reach the screen; call it again to see the numbers since the last
+report.
 
 `ns-alpha-elements` is a list that selects which backgrounds become
 translucent: `ns-alpha-all`, `ns-alpha-default`, `ns-alpha-glyphs` and

@@ -42,6 +42,7 @@ Reference: neomacs glyph_atlas.rs, frame_glyphs.rs (Rust/wgpu equivalent).
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
+#include <os/lock.h>
 
 #include "lisp.h"
 #include "blockinput.h"
@@ -1073,6 +1074,101 @@ mtl_log_seq_p (void)
          fprintf (stderr, "[mtlseq %.3f] " fmt "\n",                    \
                   CACurrentMediaTime (), ##__VA_ARGS__); } while (0)
 
+/* -----------------------------------------------------------------------
+   Latency log (gpu-latency-log): when each present was asked for and
+   when it reached the screen.
+   ----------------------------------------------------------------------- */
+
+#define MTL_LATENCY_SAMPLES 4096
+
+/* An input event that no render cycle has shown after this many seconds
+   is dropped instead of being charged to a later one.  */
+#define MTL_LATENCY_STALE 1.0
+
+static os_unfair_lock mtl_latency_lock = OS_UNFAIR_LOCK_INIT;
+static struct mtl_latency_sample mtl_latency_ring[MTL_LATENCY_SAMPLES];
+static unsigned mtl_latency_count;      /* samples stored since the last read */
+static _Atomic bool mtl_latency_on;
+static id mtl_latency_monitor;
+
+/* Time of the oldest input event not yet charged to a render cycle, or
+   0.  Main thread only.  */
+static double mtl_latency_input;
+
+void
+mtl_latency_note_input (double t)
+{
+  if (atomic_load (&mtl_latency_on)
+      && (mtl_latency_input == 0
+          || t - mtl_latency_input > MTL_LATENCY_STALE))
+    mtl_latency_input = t;
+}
+
+/* Return the pending input time, or 0 if there is none, and forget it.  */
+static double
+mtl_latency_take_input (void)
+{
+  double t = mtl_latency_input;
+  mtl_latency_input = 0;
+  return CACurrentMediaTime () - t > MTL_LATENCY_STALE ? 0 : t;
+}
+
+/* Callable from any thread.  */
+static void
+mtl_latency_record (struct mtl_latency_sample s)
+{
+  os_unfair_lock_lock (&mtl_latency_lock);
+  if (atomic_load (&mtl_latency_on))
+    mtl_latency_ring[mtl_latency_count++ % MTL_LATENCY_SAMPLES] = s;
+  os_unfair_lock_unlock (&mtl_latency_lock);
+}
+
+bool
+mtl_latency_log (bool on)
+{
+  if (on == atomic_load (&mtl_latency_on))
+    return on;
+  if (on)
+    {
+      NSEventMask mask = NSEventMaskKeyDown | NSEventMaskScrollWheel;
+      mtl_latency_monitor
+        = [[NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                 handler:^(NSEvent *e) {
+            mtl_latency_note_input (e.timestamp);
+            return e;
+          }] retain];
+    }
+  else
+    {
+      [NSEvent removeMonitor:mtl_latency_monitor];
+      [mtl_latency_monitor release];
+      mtl_latency_monitor = nil;
+    }
+  mtl_latency_input = 0;
+  os_unfair_lock_lock (&mtl_latency_lock);
+  mtl_latency_count = 0;
+  atomic_store (&mtl_latency_on, on);
+  os_unfair_lock_unlock (&mtl_latency_lock);
+  return on;
+}
+
+/* Copy the recorded samples, oldest first, into a malloc'd array stored
+   in *OUT, clear the log and return their number.  */
+unsigned
+mtl_latency_take_samples (struct mtl_latency_sample **out)
+{
+  struct mtl_latency_sample *v = xmalloc (sizeof mtl_latency_ring);
+  os_unfair_lock_lock (&mtl_latency_lock);
+  unsigned n = MIN (mtl_latency_count, MTL_LATENCY_SAMPLES);
+  unsigned first = mtl_latency_count - n;
+  for (unsigned i = 0; i < n; i++)
+    v[i] = mtl_latency_ring[(first + i) % MTL_LATENCY_SAMPLES];
+  mtl_latency_count = 0;
+  os_unfair_lock_unlock (&mtl_latency_lock);
+  *out = v;
+  return n;
+}
+
 /* Minimum seconds between presents made for video playback.  With display
    sync on, presents beyond the refresh rate block the main thread, and
    several clocks drive playback (display link, Lisp timers).  */
@@ -1539,6 +1635,10 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
      thread).  */
   uint64_t presentSerial;
   _Atomic uint64_t presentedSerial;
+
+  /* Latency log: end of the oldest render cycle not presented yet, and
+     the input event charged to it.  */
+  double latencyDraw, latencyInput;
 }
 
 - (void)dealloc
@@ -2089,6 +2189,14 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   self.encoder = nil;
   self.drawable = nil;
 
+  if (atomic_load (&mtl_latency_on))
+    {
+      if (latencyDraw == 0)
+        latencyDraw = CACurrentMediaTime ();
+      if (latencyInput == 0)
+        latencyInput = mtl_latency_take_input ();
+    }
+
   if (present && ![self presentPending]
       && self.staticTexture && g_blit_pipeline)
     {
@@ -2144,9 +2252,18 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   self.needsPresent = NO;   /* about to present whatever is in the static texture */
   self.lastPresentTime = CACurrentMediaTime ();
   uint64_t serial = ++presentSerial;
+  struct mtl_latency_sample sample
+    = { latencyInput, latencyDraw, self.lastPresentTime, 0 };
+  latencyInput = latencyDraw = 0;
   if (@available (macOS 10.15.4, *))
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
       atomic_store (&presentedSerial, serial);
+      if (d.presentedTime > 0)
+        {
+          struct mtl_latency_sample s = sample;
+          s.presented = d.presentedTime;
+          mtl_latency_record (s);
+        }
       dispatch_async (dispatch_get_main_queue (), ^{
         [self flushDeferredPresent];
       });

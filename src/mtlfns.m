@@ -843,6 +843,61 @@ the screen.  */)
   return (fd && fd.transitionTexture) ? Qt : Qnil;
 }
 
+DEFUN ("gpu-latency-log", Fmtl_latency_log, Smtl_latency_log, 1, 1, 0,
+       doc: /* Start recording present latencies if ENABLE is non-nil, else stop.
+Starting or stopping clears the log; `gpu-latency-samples' reads it.
+Return ENABLE.  */)
+  (Lisp_Object enable)
+{
+  block_input ();
+  mtl_latency_log (!NILP (enable));
+  unblock_input ();
+  return enable;
+}
+
+DEFUN ("gpu-latency-mark", Fmtl_latency_mark, Smtl_latency_mark, 0, 0, 0,
+       doc: /* Take the current time as the time of an input event.
+The latency log treats it like a key press.  This is for measuring from
+Lisp.  */)
+  (void)
+{
+  mtl_latency_note_input (CACurrentMediaTime ());
+  return Qnil;
+}
+
+DEFUN ("gpu-latency-samples", Fmtl_latency_samples, Smtl_latency_samples,
+       0, 0, 0,
+       doc: /* Return the presents recorded by `gpu-latency-log' and clear the log.
+The value is a list with one element (INPUT DRAW QUEUED PRESENTED) per
+present of any frame, oldest first, of times in seconds on a common
+clock:
+
+INPUT is the oldest key press or scroll event that redisplay had not
+drawn anything after yet, or nil if there was none.  The first drawing
+within a second of the event counts, on any frame; after a second the
+event is dropped.
+DRAW is when redisplay finished drawing the oldest change the present
+shows, or nil for a present that shows only an animation step.
+QUEUED is when the present was handed to the display.
+PRESENTED is when it reached the screen.
+
+The log keeps the last 4096 presents and leaves out those that never
+reached the screen.  */)
+  (void)
+{
+  struct mtl_latency_sample *v;
+  unsigned n = mtl_latency_take_samples (&v);
+  Lisp_Object result = Qnil;
+  while (n-- > 0)
+    result = Fcons (list4 (v[n].input > 0 ? make_float (v[n].input) : Qnil,
+                           v[n].draw > 0 ? make_float (v[n].draw) : Qnil,
+                           make_float (v[n].queued),
+                           make_float (v[n].presented)),
+                    result);
+  xfree (v);
+  return result;
+}
+
 void
 syms_of_mtlfns (void)
 {
@@ -881,6 +936,9 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_vsync);
   defsubr (&Smtl_transition_start);
   defsubr (&Smtl_transition_active_p);
+  defsubr (&Smtl_latency_log);
+  defsubr (&Smtl_latency_mark);
+  defsubr (&Smtl_latency_samples);
 
   DEFSYM (Qns_alpha_elements, "ns-alpha-elements");
   DEFSYM (Qns_alpha_all, "ns-alpha-all");

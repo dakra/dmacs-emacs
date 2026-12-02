@@ -420,6 +420,49 @@ The NS backend still handles events, menus, and scrollbars."
   (setopt gpu-scroll-easing easing))
 
 ;; ---------------------------------------------------------------------------
+;; Latency log
+
+(declare-function gpu-latency-log "mtlfns.m" (enable))
+(declare-function gpu-latency-samples "mtlfns.m" ())
+
+(defun gpu--latency-line (label seconds)
+  "Return a line LABEL summarizing the durations SECONDS, or nil if none."
+  (when seconds
+    (let* ((ms (sort (mapcar (lambda (s) (* 1000 s)) seconds) #'<))
+           (n (length ms)))
+      (format "%-20s %5d samples   median %6.1f   95%% %6.1f   max %6.1f ms"
+              label n (nth (/ n 2) ms)
+              (nth (1- (ceiling (* 0.95 n))) ms)
+              (car (last ms))))))
+
+;;;###autoload
+(defun gpu-latency-report (&optional stop)
+  "Show how long presents took to reach the screen since the last report.
+The first call starts recording.  With prefix argument STOP, stop
+recording after the report.
+
+\"Input to screen\" counts from a key press or scroll event to the
+present of the first drawing redisplay does after it, and \"Redisplay
+to screen\" from the end of that drawing.  \"Frame interval\" is the
+time between consecutive presents, of any frame, that are less than 0.1
+seconds apart."
+  (interactive "P")
+  (let (input draw interval last)
+    (pcase-dolist (`(,i ,d ,_queued ,p) (gpu-latency-samples))
+      (when i (push (- p i) input))
+      (when d (push (- p d) draw))
+      (when (and last (< (- p last) 0.1)) (push (- p last) interval))
+      (setq last p))
+    (gpu-latency-log (not stop))
+    (let ((lines (delq nil (list
+                            (gpu--latency-line "Input to screen:" input)
+                            (gpu--latency-line "Redisplay to screen:" draw)
+                            (gpu--latency-line "Frame interval:" interval)))))
+      (message "%s" (cond (lines (string-join lines "\n"))
+                          (stop "No presents recorded")
+                          (t "Recording presents"))))))
+
+;; ---------------------------------------------------------------------------
 ;; Selected-window border
 
 (declare-function gpu-selected-window-border "mtlfns.m" (frame width color))

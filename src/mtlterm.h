@@ -383,6 +383,24 @@ extern bool mtl_video_size (struct frame *f, double *w, double *h);
    DURATION seconds while the new content shows underneath. */
 extern bool mtl_transition_start (struct frame *f, float duration);
 
+/* One present in the latency log.  Times are in seconds on the clock of
+   CACurrentMediaTime; 0 stands for none.  */
+struct mtl_latency_sample
+{
+  double input;      /* oldest input event the present shows */
+  double draw;       /* end of the oldest render cycle it shows */
+  double queued;     /* the present was queued */
+  double presented;  /* it reached the screen */
+};
+
+/* Start or stop the latency log; return ON.  */
+extern bool mtl_latency_log (bool on);
+/* Take T as the time of an input event.  */
+extern void mtl_latency_note_input (double t);
+/* Store the recorded samples, oldest first, in a malloc'd array at *OUT,
+   clear the log and return their number.  */
+extern unsigned mtl_latency_take_samples (struct mtl_latency_sample **out);
+
 /* Bring the selected-window border of F up to date.  Present F if the
    border moved, or if FORCE and there is a border, unless a render cycle
    is open.  */
