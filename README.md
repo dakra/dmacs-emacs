@@ -381,6 +381,10 @@ In order, oldest first:
   and an idle Emacs no longer wakes up for them.
 - **Metal: shorten the smear for short cursor moves**:
   the `smear` cursor takes less time for moves of less than 100 pixels.
+- **Metal: dim the windows other than the selected one**:
+  an optional overlay on the other windows of the focused frame, in
+  the frame's background color or a color of your choice, see
+  `gpu-inactive-window-dim` and `gpu-inactive-window-dim-color`.
 
 ## Building
 
@@ -461,7 +465,8 @@ below and in `M-x customize-group RET gpu`.  For example:
   (setopt gpu-cursor-animation 'smear
           gpu-cursor-effects-while-typing t
           gpu-window-border-width 2       ; nil for no border
-          gpu-window-border-color 'link)) ; a face or a color name
+          gpu-window-border-color 'link   ; a face or a color name
+          gpu-inactive-window-dim 0.15))  ; nil for no dimming
 
 ;; Translucent, blurred background with opaque text.
 (add-to-list 'default-frame-alist '(alpha-background . 0.8))
@@ -475,7 +480,7 @@ report.
 ### Options
 
 Set these with `setopt` or Customize, which apply a change at once unless
-noted otherwise.  Durations are in seconds.
+noted otherwise.  Durations are in seconds, opacities go from 0.0 to 1.0.
 
 Cursor:
 
@@ -507,10 +512,13 @@ Windows and frames:
 | --- | --- | --- |
 | `gpu-window-border-width` | `2` | Width in pixels of the border around the selected window, nil for none. |
 | `gpu-window-border-color` | `link` | Color of that border: a color name, or a face whose foreground is used. |
+| `gpu-inactive-window-dim` | `nil` | Opacity of the overlay that dims the windows other than the selected one, nil for none. |
+| `gpu-inactive-window-dim-color` | `nil` | Color of that overlay, nil for the frame's background color. |
 | `gpu-buffer-transitions` | `t` | Whether the old contents fade out when a window shows another buffer. |
 | `gpu-buffer-transition-duration` | `0.15` | Time that cross-fade takes. |
 
-The border appears only in the frame that has the input focus.
+The border and the dimming appear only in the frame that has the input
+focus.
 
 Video files open in `gpu-video-mode`, which plays them in the buffer:
 
