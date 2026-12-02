@@ -41,6 +41,7 @@ Reference: neomacs glyph_atlas.rs, frame_glyphs.rs (Rust/wgpu equivalent).
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
+#include <stdatomic.h>
 
 #include "lisp.h"
 #include "blockinput.h"
@@ -1532,6 +1533,13 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
                                float, float, unsigned long, float, float);
 
 @implementation MtlFrameData
+{
+  /* Serial of the last present queued, and of the last one that reached
+     the screen (stored by the drawable's presented handler, off the main
+     thread).  */
+  uint64_t presentSerial;
+  _Atomic uint64_t presentedSerial;
+}
 
 - (void)dealloc
 {
@@ -2027,38 +2035,43 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   [self endFramePresent:YES];
 }
 
-/* How close two presents may be before the second one is deferred:
-   redisplay runs several update cycles back-to-back (buffer window +
-   echo area) and, with display sync on, every present blocks on a
-   drawable -- two blocking presents per keystroke halved typing
-   throughput.  Half a 60 Hz frame keeps coalescing inside one refresh
-   while never delaying a visible update by more than ~8 ms.  */
-#define MTL_PRESENT_COALESCE 0.008
+/* Presents are paced by the display: a drawable is acquired only once
+   the previous present has reached the screen, so -[CAMetalLayer
+   nextDrawable] never waits for one to come free.  With display sync on,
+   that wait is up to a refresh per present, and redisplay presents
+   several times per pass (buffer windows, echo area).  A present asked
+   for meanwhile is deferred and flushed when the pending one lands.  A
+   present not reported after MTL_PRESENT_STALE seconds stops holding
+   back the next one.  */
+#define MTL_PRESENT_STALE 0.1
 
-/* Schedule the deferred present: a one-shot main-queue block flushes it
-   shortly after, unless an earlier present already absorbed it.  */
-- (void)schedulePresent
+/* Delay of the main-queue block that retries a deferred present when no
+   presented handler flushes it.  */
+#define MTL_PRESENT_RETRY 0.016
+
+- (BOOL)presentPending
 {
+  return atomic_load (&presentedSerial) < presentSerial
+    && CACurrentMediaTime () - self.lastPresentTime < MTL_PRESENT_STALE;
+}
+
+- (void)flushDeferredPresent
+{
+  if (self.needsPresent && !self.encoder)
+    [self compositeToScreen];
+}
+
+- (void)deferPresent
+{
+  self.needsPresent = YES;
   if (self.presentScheduled) return;
   self.presentScheduled = YES;
   dispatch_after (dispatch_time (DISPATCH_TIME_NOW,
-                                 (int64_t) (MTL_PRESENT_COALESCE * NSEC_PER_SEC)),
+                                 (int64_t) (MTL_PRESENT_RETRY * NSEC_PER_SEC)),
                   dispatch_get_main_queue (), ^{
     self.presentScheduled = NO;
-    if (self.needsPresent && !self.encoder)
-      [self compositeToScreen];
+    [self flushDeferredPresent];
   });
-}
-
-- (void)presentCoalesced
-{
-  if (CACurrentMediaTime () - self.lastPresentTime < MTL_PRESENT_COALESCE)
-    {
-      self.needsPresent = YES;
-      [self schedulePresent];
-    }
-  else
-    [self compositeToScreen];
 }
 
 /* Commit the static-texture draws.  When PRESENT is NO, only the static texture
@@ -2076,8 +2089,7 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   self.encoder = nil;
   self.drawable = nil;
 
-  if (present
-      && CACurrentMediaTime () - self.lastPresentTime >= MTL_PRESENT_COALESCE
+  if (present && ![self presentPending]
       && self.staticTexture && g_blit_pipeline)
     {
       id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
@@ -2093,12 +2105,7 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   [self.cmdBuf commit];
   self.cmdBuf  = nil;
   if (present)
-    {
-      /* Too soon after the previous present: defer (the next cycle's
-         present or the scheduled block makes it visible).  */
-      self.needsPresent = YES;
-      [self schedulePresent];
-    }
+    [self deferPresent];
   else
     self.needsPresent = YES;
 }
@@ -2106,6 +2113,11 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
 - (void)compositeToScreen
 {
   if (!self.staticTexture || !g_blit_pipeline) return;
+  if ([self presentPending])
+    {
+      [self deferPresent];
+      return;
+    }
 
   id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
   if (!drawable) return;
@@ -2131,6 +2143,16 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
 
   self.needsPresent = NO;   /* about to present whatever is in the static texture */
   self.lastPresentTime = CACurrentMediaTime ();
+  uint64_t serial = ++presentSerial;
+  if (@available (macOS 10.15.4, *))
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+      atomic_store (&presentedSerial, serial);
+      dispatch_async (dispatch_get_main_queue (), ^{
+        [self flushDeferredPresent];
+      });
+    }];
+  else
+    atomic_store (&presentedSerial, serial);
 
   NSSize sz = self.metalLayer.frame.size;
   MtlAnimator *anim = self.animator;
@@ -3009,7 +3031,7 @@ mtl_drv_end_frame (struct frame *f, bool present_p)
 static void
 mtl_drv_present (struct frame *f)
 {
-  [mtl_get_frame_data (f) presentCoalesced];
+  [mtl_get_frame_data (f) compositeToScreen];
 }
 
 static bool
@@ -3719,7 +3741,7 @@ mtl_update_window_border (struct frame *f, bool force)
   if (FRAME_VISIBLE_P (f) && !fd.encoder)
     {
       block_input ();
-      [fd presentCoalesced];
+      [fd compositeToScreen];
       unblock_input ();
     }
 }

@@ -233,12 +233,10 @@ typedef struct mtl_spring {
 @property (nonatomic, assign) BOOL                        needsPresent;
 
 
-/* Present coalescing: a redisplay pass can run several update cycles
-   back-to-back (buffer window + echo area), and with display sync each
-   present blocks on a drawable -- two blocking presents per keystroke
-   halved the typing rate.  Presents within kMtlPresentCoalesce seconds of
-   the previous one are deferred and flushed by a one-shot main-queue
-   block (or absorbed by the next cycle's present).  */
+/* Present pacing: while the previous present has not reached the
+   screen, a new one is deferred (needsPresent) instead of waiting for a
+   drawable, and flushed once it lands or by a one-shot main-queue block
+   (presentScheduled).  */
 @property (nonatomic, assign) CFTimeInterval              lastPresentTime;
 @property (nonatomic, assign) BOOL                        presentScheduled;
 
@@ -262,10 +260,6 @@ typedef struct mtl_spring {
 @property (nonatomic, assign) unsigned int                bgKinds;
 @property (nonatomic, assign) int                         appliedBlur;
 
-/* Coalesced present: present now, unless one landed very recently (then
-   schedule a deferred one).  Use for "make the frame visible" paths.  */
-- (void)presentCoalesced;
-
 /* Encode blit+overlays to DRAWABLE on CMD and queue its present.  */
 - (void)encodeCompositeOn:(id<MTLCommandBuffer>)cmd
                  drawable:(id<CAMetalDrawable>)drawable;
@@ -278,7 +272,8 @@ typedef struct mtl_spring {
 - (void)beginFrame;
 - (void)endFrame;
 
-/* Compositor render (called by animator: blit static + overlay animations) */
+/* Compositor render (blit static + overlay animations) and present;
+   deferred while the previous present is still pending.  */
 - (void)compositeToScreen;
 
 /* Drawing helpers */

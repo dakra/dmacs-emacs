@@ -35,6 +35,9 @@ In order, oldest first:
 - **Metal: draw a border around the selected window**:
   the selected window of the focused frame is outlined, see
   `gpu-window-border-width` and `gpu-window-border-color`.
+- **Metal: pace presents by the display refresh**:
+  redisplay no longer waits for a free drawable, so code that calls
+  `message` in a loop is not slowed down by the GPU.
 
 ## Building
 
