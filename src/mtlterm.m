@@ -307,6 +307,9 @@ NSUInteger      g_mtl_trail_len       = 20;
 /* Smear mode: seconds the trailing edge takes to (nearly) catch up
    after a move of 100 pixels or more.  */
 float           g_mtl_smear_duration  = 0.12f;
+/* Opacity of the black overlay on the windows other than the selected
+   one, 0 for none.  */
+float           g_mtl_window_dim      = 0;
 
 /* When false, presents do not wait for the display refresh
    (CAMetalLayer.displaySyncEnabled): they show at once, trading the
@@ -1617,6 +1620,8 @@ struct mtl_scene
   int borderWidth;
   unsigned long borderColor;
   NSRect borderRect;
+  float dim;                    /* g_mtl_window_dim */
+  NSRect dimRect, litRect;
   struct mtl_cursor cursor;
   double interval;              /* least time between animation frames */
   double latencyInput, latencyDraw;     /* see struct mtl_latency_sample */
@@ -1644,6 +1649,9 @@ struct mtl_scene
 - (void)applyScissorNow;
 @end
 
+static void mtl_fill_rect_alpha_enc (id<MTLRenderCommandEncoder>, float,
+                                     float, float, float, unsigned long,
+                                     float, float, float);
 static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
                                float, float, unsigned long, float, float);
 
@@ -2264,6 +2272,9 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
   scene.borderWidth = self.borderWidth;
   scene.borderColor = self.borderColor;
   scene.borderRect = self.borderRect;
+  scene.dim = g_mtl_window_dim;
+  scene.dimRect = self.dimRect;
+  scene.litRect = self.litRect;
   scene.cursor = cursor;
 
   NSInteger fps = 0;
@@ -2542,6 +2553,21 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
           [enc drawPrimitives:MTLPrimitiveTypeTriangle
                   vertexStart:0 vertexCount:6];
         }
+    }
+
+  /* Darken the root window's area around the selected window.  */
+  NSRect lit = NSIntersectionRect (scene.litRect, scene.dimRect);
+  if (scene.dim > 0 && !NSIsEmptyRect (lit))
+    {
+      NSRect d = scene.dimRect;
+      float x0 = NSMinX (d), y0 = NSMinY (d), x1 = NSMaxX (d), y1 = NSMaxY (d);
+      float lx0 = NSMinX (lit), ly0 = NSMinY (lit);
+      float lx1 = NSMaxX (lit), ly1 = NSMaxY (lit);
+      float a = scene.dim, sw = sz.width, sh = sz.height;
+      mtl_fill_rect_alpha_enc (enc, x0, y0, x1 - x0, ly0 - y0, 0, a, sw, sh);
+      mtl_fill_rect_alpha_enc (enc, x0, ly1, x1 - x0, y1 - ly1, 0, a, sw, sh);
+      mtl_fill_rect_alpha_enc (enc, x0, ly0, lx0 - x0, ly1 - ly0, 0, a, sw, sh);
+      mtl_fill_rect_alpha_enc (enc, lx1, ly0, x1 - lx1, ly1 - ly0, 0, a, sw, sh);
     }
 
   /* Selected-window border.  */
@@ -4030,31 +4056,36 @@ static const char mtl_resize_obs_key;
 
 @end
 
-/* The rect of F's selected-window border in frame pixels, or an empty
-   rect if F should not show one: only the frame with the input focus
-   does (or the root of the focused child frame).  While the minibuffer
-   is selected, the border stays on the window it was entered from.  */
-static NSRect
-mtl_window_border_rect (struct frame *f)
+/* The window of F to mark as the selected one, or NULL if F should not
+   mark any: only the frame with the input focus does (or the root of
+   the focused child frame).  While the minibuffer is selected, that is
+   the window it was entered from.  */
+static struct window *
+mtl_marked_window (struct frame *f)
 {
   struct frame *focus = FRAME_DISPLAY_INFO (f)->ns_focus_frame;
   if (!focus || root_frame (focus) != f)
-    return NSZeroRect;
+    return NULL;
 
   Lisp_Object window = f->selected_window;
   if (MINI_WINDOW_P (XWINDOW (window)))
     window = minibuf_selected_window;
   if (!WINDOW_LIVE_P (window) || WINDOW_XFRAME (XWINDOW (window)) != f)
-    return NSZeroRect;
+    return NULL;
+  return XWINDOW (window);
+}
 
-  struct window *w = XWINDOW (window);
+/* The rect of window W of F in frame pixels, without W's dividers.
+   Where W touches the frame's internal border, the rect extends up to
+   OUTSET pixels into it.  */
+static NSRect
+mtl_window_rect (struct frame *f, struct window *w, int outset)
+{
   int ib = FRAME_INTERNAL_BORDER_WIDTH (f);
   int x0 = WINDOW_LEFT_EDGE_X (w), y0 = WINDOW_TOP_EDGE_Y (w);
   int x1 = WINDOW_RIGHT_EDGE_X (w), y1 = WINDOW_BOTTOM_EDGE_Y (w);
 
-  /* Use the frame's internal border where the window touches it, so that
-     less of the window is covered.  */
-  int outset = MIN (ib, mtl_get_frame_data (f).borderWidth);
+  outset = MIN (ib, outset);
   bool right = x1 == FRAME_PIXEL_WIDTH (f) - ib;
   bool bottom = y1 == FRAME_PIXEL_HEIGHT (f) - ib;
   x1 += right ? outset : - WINDOW_RIGHT_DIVIDER_WIDTH (w);
@@ -4070,10 +4101,24 @@ mtl_update_window_border (struct frame *f, bool force)
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (!fd) return;
 
-  NSRect r = fd.borderWidth > 0 ? mtl_window_border_rect (f) : NSZeroRect;
-  if (NSEqualRects (r, fd.borderRect) && (!force || NSIsEmptyRect (r)))
+  bool dim = g_mtl_window_dim > 0;
+  struct window *w = fd.borderWidth > 0 || dim ? mtl_marked_window (f) : NULL;
+  NSRect r = NSZeroRect, d = NSZeroRect, lit = NSZeroRect;
+  /* The border uses the frame's internal border where the window touches
+     it, so that less of the window is covered.  */
+  if (w && fd.borderWidth > 0)
+    r = mtl_window_rect (f, w, fd.borderWidth);
+  if (w && dim)
+    {
+      d = mtl_window_rect (f, XWINDOW (FRAME_ROOT_WINDOW (f)), INT_MAX);
+      lit = mtl_window_rect (f, w, INT_MAX);
+    }
+  if (NSEqualRects (r, fd.borderRect) && NSEqualRects (d, fd.dimRect)
+      && NSEqualRects (lit, fd.litRect) && (!force || !w))
     return;
   fd.borderRect = r;
+  fd.dimRect = d;
+  fd.litRect = lit;
   if (FRAME_VISIBLE_P (f))
     [fd requestPresent];
 }
@@ -4287,15 +4332,23 @@ mtl_fill_rect_enc (id<MTLRenderCommandEncoder> enc,
                     float x, float y, float w, float h,
                     unsigned long color, float sw, float sh)
 {
-  if (!g_rect_pipeline) return;
+  mtl_fill_rect_alpha_enc (enc, x, y, w, h, color, 1, sw, sh);
+}
+
+static void
+mtl_fill_rect_alpha_enc (id<MTLRenderCommandEncoder> enc,
+                          float x, float y, float w, float h,
+                          unsigned long color, float a, float sw, float sh)
+{
+  if (!g_rect_pipeline || w <= 0 || h <= 0) return;
   float r, g, b;
   unpack_color (color, &r, &g, &b);
   MtlUniforms u = { sw, sh };
   [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
   float x1=x+w, y1=y+h;
   MtlRectVertex v[6] = {
-    {x,y,r,g,b,1},{x1,y,r,g,b,1},{x,y1,r,g,b,1},
-    {x1,y,r,g,b,1},{x1,y1,r,g,b,1},{x,y1,r,g,b,1},
+    {x,y,r,g,b,a},{x1,y,r,g,b,a},{x,y1,r,g,b,a},
+    {x1,y,r,g,b,a},{x1,y1,r,g,b,a},{x,y1,r,g,b,a},
   };
   [enc setRenderPipelineState:g_rect_pipeline];
   [enc setVertexBytes:v length:sizeof(v) atIndex:0];

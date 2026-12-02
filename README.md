@@ -47,6 +47,9 @@ In order, oldest first:
   and an idle Emacs no longer wakes up for them.
 - **Metal: shorten the smear for short cursor moves**:
   the `smear` cursor takes less time for moves of less than 100 pixels.
+- **Metal: dim the windows other than the selected one**:
+  an optional dark overlay on the other windows of the focused frame,
+  see `gpu-inactive-window-dim`.
 
 ## Building
 
@@ -114,7 +117,8 @@ gpu` lists the options.  For example:
   (setopt gpu-cursor-animation 'smear
           gpu-cursor-effects-while-typing t
           gpu-window-border-width 2       ; nil for no border
-          gpu-window-border-color 'link)) ; a face or a color name
+          gpu-window-border-color 'link   ; a face or a color name
+          gpu-inactive-window-dim 0.15))  ; nil for no dimming
 
 ;; Translucent, blurred background with opaque text.
 (add-to-list 'default-frame-alist '(alpha-background . 0.8))

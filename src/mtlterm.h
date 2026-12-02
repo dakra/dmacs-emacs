@@ -243,6 +243,13 @@ typedef struct mtl_spring {
 @property (nonatomic, assign) unsigned long               borderColor;
 @property (nonatomic, assign) NSRect                      borderRect;
 
+/* Dimming of the windows other than the selected one, drawn by the
+   compositor: dimRect, the root window's area, is darkened by
+   g_mtl_window_dim except for litRect, the selected window's.  Both
+   are empty while the frame has nothing to dim.  */
+@property (nonatomic, assign) NSRect                      dimRect;
+@property (nonatomic, assign) NSRect                      litRect;
+
 /* Translucency (alpha-background), refreshed at the start of each
    render cycle: the opacity, the GFX_BG_* kinds it applies to (bit
    mask) and the blur radius last applied to the window.  */
@@ -323,6 +330,7 @@ extern MtlScrollEasing g_mtl_scroll_easing;
 extern float           g_mtl_scroll_duration; /* seconds, default 0.15 */
 extern NSUInteger      g_mtl_trail_len;        /* default 20 */
 extern float           g_mtl_smear_duration;   /* default 0.12 */
+extern float           g_mtl_window_dim;       /* default 0 (none) */
 extern BOOL            g_mtl_animations_enabled; /* default YES */
 extern BOOL            g_mtl_vsync_enabled;       /* default YES (60fps power cap) */
 extern BOOL            g_mtl_cursor_suppress_effects; /* set per-command: skip
@@ -394,9 +402,9 @@ extern void mtl_latency_note_input (double t);
    clear the log and return their number.  */
 extern unsigned mtl_latency_take_samples (struct mtl_latency_sample **out);
 
-/* Bring the selected-window border of F up to date.  Present F if the
-   border moved, or if FORCE and there is a border, unless a render cycle
-   is open.  */
+/* Bring the selected-window border of F and the dimming of its other
+   windows up to date.  Present F if one of them changed, or if FORCE
+   and F shows one of them, unless a render cycle is open.  */
 extern void mtl_update_window_border (struct frame *f, bool force);
 
 extern bool mtl_render_offscreen_png (const char *path, int w, int h,

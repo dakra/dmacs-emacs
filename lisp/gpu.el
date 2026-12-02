@@ -275,6 +275,9 @@ The NS backend still handles events, menus, and scrollbars."
                     #'gpu--update-window-border)
       (add-hook 'enable-theme-functions #'gpu--update-window-border)
       (add-hook 'disable-theme-functions #'gpu--update-window-border)
+      (when (fboundp 'gpu-window-dim)
+        (with-demoted-errors "GPU window dim: %S"
+          (gpu-window-dim gpu-inactive-window-dim)))
       (gpu--update-window-border))
     ;; Cursor effects, scroll easing and the animation layer; apply only
     ;; when the backend exposes their primitives (Metal and OpenGL both do).
@@ -420,6 +423,22 @@ The value is either a color name or a face whose foreground is used."
                  (color :tag "Color"))
   :initialize #'custom-initialize-default
   :set #'gpu--set-window-border
+  :group 'gpu)
+
+(declare-function gpu-window-dim "mtlfns.m" (opacity))
+
+(defcustom gpu-inactive-window-dim nil
+  "How much to darken the windows other than the selected one, or nil.
+A number between 0.0 and 1.0: the opacity of a black overlay on those
+windows.  Only the frame that has the input focus is dimmed, and its
+minibuffer window never is."
+  :type '(choice (const :tag "No dimming" nil)
+                 (number :tag "Opacity"))
+  :initialize #'custom-initialize-default
+  :set (lambda (symbol value)
+         (set-default symbol value)
+         (when (fboundp 'gpu-window-dim)
+           (gpu-window-dim value)))
   :group 'gpu)
 
 (defun gpu--update-window-border (&rest _)

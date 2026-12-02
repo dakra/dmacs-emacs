@@ -458,6 +458,30 @@ backend, t otherwise.  */)
   return Qt;
 }
 
+DEFUN ("gpu-window-dim", Fmtl_window_dim, Smtl_window_dim, 1, 1, 0,
+       doc: /* Darken the windows other than the selected one by OPACITY.
+OPACITY is the opacity of a black overlay drawn on them, a number
+between 0.0 and 1.0; nil or zero means no dimming.  Only the frame with
+the input focus is dimmed, and never its minibuffer window; call this
+or `gpu-selected-window-border' again when the focus changes.  */)
+  (Lisp_Object opacity)
+{
+  double d = 0;
+  if (!NILP (opacity))
+    {
+      CHECK_NUMBER (opacity);
+      d = XFLOATINT (opacity);
+      if (! (d >= 0.0 && d <= 1.0))
+        error ("gpu-window-dim: must be 0.0-1.0");
+    }
+  g_mtl_window_dim = (float) d;
+
+  Lisp_Object tail, frame;
+  FOR_EACH_FRAME (tail, frame)
+    mtl_update_window_border (XFRAME (frame), true);
+  return opacity;
+}
+
 DEFUN ("gpu-trail-length", Fmtl_trail_length, Smtl_trail_length, 1, 1, 0,
        doc: /* Set torpedo cursor trail length (1-40, default 20).  */)
   (Lisp_Object len)
@@ -841,6 +865,7 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_trail_length);
   defsubr (&Smtl_smear_duration);
   defsubr (&Smtl_selected_window_border);
+  defsubr (&Smtl_window_dim);
   defsubr (&Smtl_cursor_suppress_effects);
   defsubr (&Smtl_animation_status);
   defsubr (&Smtl_animations);
