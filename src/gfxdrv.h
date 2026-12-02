@@ -41,7 +41,9 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
      marks a present as pending (deferred presents are how the policy
      avoids flashing intermediate states: immediate draws outside the
      cycle, and clear-only cycles on garbaged frames).  present () shows
-     the current target content on screen and clears the pending flag.
+     the current target content on screen and clears the pending flag;
+     present_later () has gfx_present_held called when Emacs next reads
+     events outside redisplay, unless a present comes first.
 
    - The policy may call any drawing op only while in_cycle () is true;
      it opens a self-contained cycle for the engine's outside-the-cycle
@@ -114,6 +116,7 @@ struct gfx_driver
   void (*begin_frame) (struct frame *f);
   void (*end_frame) (struct frame *f, bool present_p);
   void (*present) (struct frame *f);
+  void (*present_later) (struct frame *f);
   bool (*in_cycle) (struct frame *f);
   bool (*pending_present) (struct frame *f);
 
@@ -189,9 +192,10 @@ struct gfx_driver
   unsigned long (*cursor_color) (struct frame *f);
 
   /* --- Cursor animation hint --- */
-  /* Tell the driver where the cursor landed.  Returns true when an
-     animated cursor overlay will draw it (the policy then skips the
-     static cursor to avoid doubling); false for plain static drawing.  */
+  /* Tell the driver where the cursor landed, or with W or H <= 0 that
+     there is none to show.  Returns true when an animated cursor overlay
+     will draw it (the policy then skips the static cursor to avoid
+     doubling); false for plain static drawing.  */
   bool (*note_cursor) (struct frame *f, int x, int y, int w, int h,
                        unsigned long color);
 
@@ -231,6 +235,8 @@ extern void gfx_clear_frame_area (struct frame *f, int x, int y,
                                   int width, int height);
 extern void gfx_clear_under_internal_border (struct frame *f);
 extern void gfx_flush_display (struct frame *f);
+extern void gfx_present_held (struct frame *f);
+extern bool gfx_blank_p (struct frame *f);
 extern bool gfx_frame_gpu_p (struct frame *f);
 extern void gfx_update_begin (struct frame *f);
 extern void gfx_update_end (struct frame *f);
