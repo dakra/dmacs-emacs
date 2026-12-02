@@ -41,6 +41,10 @@ In order, oldest first:
 - **Metal: add a present latency log**:
   `M-x gpu-latency-report` shows how long key presses and redisplay take
   to reach the screen.
+- **Metal: present from a compositor thread**:
+  a separate thread shows the frames and runs the cursor animations,
+  cross-fades and inline video.  They keep running while Lisp is busy,
+  and an idle Emacs no longer wakes up for them.
 
 ## Building
 

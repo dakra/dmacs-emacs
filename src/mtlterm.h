@@ -90,8 +90,9 @@ typedef struct mtl_spring {
 } MtlSpring1D;
 
 /* -----------------------------------------------------------------------
-   MtlAnimator — manages CADisplayLink + animation state per frame.
-   Owns the intermediate static texture and the cursor/scroll animations.
+   MtlAnimator: the state of a frame's cursor and scroll animations.
+   Guarded by the compositor lock; the compositor thread advances and
+   draws them.
    ----------------------------------------------------------------------- */
 
 @class MtlFrameData;
@@ -111,16 +112,17 @@ typedef struct mtl_spring {
   float smearX[4], smearY[4], smearTau[4];
 }
 
-@property (nonatomic, assign) struct frame *emacsFrame;
 @property (nonatomic, assign) MtlCursorMode   cursorMode;
 @property (nonatomic, assign) MtlScrollEasing scrollEasing;
+
+/* Whether the next cursor placement starts no burst, trail or smear.  */
+@property (nonatomic, assign) BOOL suppressEffects;
 
 /* Cursor state */
 @property (nonatomic, assign) float curTargetX, curTargetY;  /* Emacs target */
 @property (nonatomic, assign) float curTargetW, curTargetH;
 @property (nonatomic, assign) unsigned long cursorColor;     /* real frame cursor color */
 @property (nonatomic, assign) MtlSpring1D springX, springY;  /* animated pos */
-@property (nonatomic, assign) BOOL cursorDirty;
 /* Blink-off phase: hide the cursor body (trails/particles keep animating). */
 @property (nonatomic, assign) BOOL cursorHidden;
 
@@ -141,25 +143,15 @@ typedef struct mtl_spring {
 @property (nonatomic, assign) CFTimeInterval scrollStartTime;
 @property (nonatomic, assign) float scrollDuration; /* seconds */
 
-/* CADisplayLink (drives 60fps animation) */
-@property (nonatomic, strong) CADisplayLink *displayLink;
-
-- (instancetype)initWithFrame:(struct frame *)f;
-- (void)startAnimating;
-- (void)stopAnimating;
-
-/* Called by mtl_draw_window_cursor to update target */
+/* Move the cursor to a new cell and start the effects that go with it.  */
 - (void)setCursorX:(int)x y:(int)y width:(int)w height:(int)h;
 
 /* Called by mtl_scroll_run to start scroll animation */
 - (void)beginScrollBy:(float)pixels;
 
-/* Called every animation tick (CADisplayLink target) */
-- (void)animationTick:(CADisplayLink *)link;
-
-/* One animation step + composite, drivable from a Lisp timer (the display
-   link starves while Emacs idles). */
-- (void)tickWithDt:(float)dt;
+/* Advance the effects by DT seconds.  Return whether any is still
+   running.  */
+- (BOOL)stepBy:(float)dt;
 
 /* Retarget the smear-mode corners on a new cursor cell.  */
 - (void)smearToX:(float)x y:(float)y width:(float)w height:(float)h;
@@ -174,8 +166,7 @@ typedef struct mtl_spring {
    AVPlayer decodes; AVPlayerItemVideoOutput hands BGRA pixel buffers that
    CVMetalTextureCache wraps as Metal textures with zero copies; the
    compositor draws the current frame as a textured quad over the static
-   texture each present, and the animator's CADisplayLink keeps presents
-   flowing while playback is active.
+   texture each present, and keeps presenting while playback is active.
    ----------------------------------------------------------------------- */
 
 @interface MtlVideoPlayer : NSObject
@@ -190,13 +181,19 @@ typedef struct mtl_spring {
    half-scrolled video from bleeding over the mode line. */
 @property (nonatomic, assign) NSRect                    clipRect;
 @property (nonatomic, assign) BOOL                      loop;
-/* NSNotificationCenter block token for loop mode (retained; this file is
-   compiled without ARC, so raw ivar assignments would not retain). */
+/* Whether playback is running, so that new frames are to be expected.
+   The main thread sets it, the compositor thread reads it.  */
+@property (atomic, assign) BOOL                         playing;
+/* NSNotificationCenter token of the end-of-item observer (retained; this
+   file is compiled without ARC, so raw ivar assignments would not
+   retain).  Its block retains the player until -shutdown removes it.  */
 @property (nonatomic, strong) id                        endObserver;
 
 - (instancetype)initWithURL:(NSURL *)url rect:(NSRect)rect loop:(BOOL)loop;
 /* Latest decoded frame as a Metal texture (nil before the first frame). */
 - (id<MTLTexture>)textureForNow;
+/* Whether a frame newer than the one textureForNow returned is ready.  */
+- (BOOL)hasNewFrame;
 - (BOOL)isPlaying;
 - (void)shutdown;
 @end
@@ -215,14 +212,15 @@ typedef struct mtl_spring {
 @property (nonatomic, strong) id<CAMetalDrawable>         drawable;
 @property (nonatomic, assign) struct frame               *emacsFrame;
 
-/* Phase 4: intermediate texture — Emacs renders here, animator blits to screen */
+/* Intermediate texture: Emacs renders here, the compositor thread blits
+   it to the screen.  */
 @property (nonatomic, strong) id<MTLTexture>              staticTexture;
 /* Scratch texture for scroll_run: a region can't be blitted onto itself when
    source and destination overlap, so we bounce through this. */
 @property (nonatomic, strong) id<MTLTexture>              scratchTexture;
 @property (nonatomic, strong) id<MTLRenderPipelineState>  blitPipeline;
 
-/* Phase 4: animator */
+/* Cursor animations, guarded by the compositor lock.  */
 @property (nonatomic, strong) MtlAnimator                *animator;
 
 /* F1: immediate draws (mouse-face highlight, etc.) commit to the static texture
@@ -231,14 +229,6 @@ typedef struct mtl_spring {
    (Render-cycle POLICY state -- clear-only deferral, pending gutter clears,
    the expose substitute -- lives in gfxterm.c, not here.) */
 @property (nonatomic, assign) BOOL                        needsPresent;
-
-
-/* Present pacing: while the previous present has not reached the
-   screen, a new one is deferred (needsPresent) instead of waiting for a
-   drawable, and flushed once it lands or by a one-shot main-queue block
-   (presentScheduled).  */
-@property (nonatomic, assign) CFTimeInterval              lastPresentTime;
-@property (nonatomic, assign) BOOL                        presentScheduled;
 
 /* Buffer-switch transition: a snapshot of the previous content cross-
    fades over the new one (drawn by the compositor while active).  */
@@ -260,21 +250,18 @@ typedef struct mtl_spring {
 @property (nonatomic, assign) unsigned int                bgKinds;
 @property (nonatomic, assign) int                         appliedBlur;
 
-/* Encode blit+overlays to DRAWABLE on CMD and queue its present.  */
-- (void)encodeCompositeOn:(id<MTLCommandBuffer>)cmd
-                 drawable:(id<CAMetalDrawable>)drawable;
-
-/* Active inline video (one per frame for now), drawn by
-   compositeToScreen over the static texture. */
+/* Active inline video (one per frame for now), drawn by the compositor
+   over the static texture. */
 @property (nonatomic, strong) MtlVideoPlayer             *videoPlayer;
 
 /* Main Emacs render cycle (renders to staticTexture) */
 - (void)beginFrame;
 - (void)endFrame;
 
-/* Compositor render (blit static + overlay animations) and present;
-   deferred while the previous present is still pending.  */
-- (void)compositeToScreen;
+/* Have the compositor thread present the frame as it is now: the static
+   texture with the overlays on top.  During a render cycle, the present
+   waits for the cycle to end.  */
+- (void)requestPresent;
 
 /* Drawing helpers */
 - (void)fillRect:(NSRect)rect color:(unsigned long)color;
@@ -336,10 +323,16 @@ extern MtlScrollEasing g_mtl_scroll_easing;
 extern float           g_mtl_scroll_duration; /* seconds, default 0.15 */
 extern NSUInteger      g_mtl_trail_len;        /* default 20 */
 extern float           g_mtl_smear_duration;   /* default 0.12 */
-extern BOOL            g_mtl_animations_enabled; /* default NO (animations are opt-in) */
+extern BOOL            g_mtl_animations_enabled; /* default YES */
 extern BOOL            g_mtl_vsync_enabled;       /* default YES (60fps power cap) */
 extern BOOL            g_mtl_cursor_suppress_effects; /* set per-command: skip
                                                          bursts/trail while typing */
+
+/* The compositor thread reads the cursor mode, trail length, smear
+   duration and animation switch above, and runs the animator of each
+   frame.  Change them only between these two calls.  */
+extern void mtl_comp_lock (void);
+extern void mtl_comp_unlock (void);
 
 /* -----------------------------------------------------------------------
    Global Metal display list
@@ -372,7 +365,6 @@ extern bool mtl_video_close (struct frame *f);
 extern bool mtl_video_set_paused (struct frame *f, bool paused);
 extern bool mtl_video_set_rect (struct frame *f, int x, int y, int w, int h);
 extern bool mtl_video_set_clip (struct frame *f, int x, int y, int w, int h);
-extern bool mtl_video_tick (struct frame *f);
 extern double mtl_video_duration (struct frame *f);
 extern double mtl_video_position (struct frame *f);
 extern bool mtl_video_seek (struct frame *f, double secs);
@@ -382,6 +374,7 @@ extern bool mtl_video_size (struct frame *f, double *w, double *h);
 /* Buffer-switch crossfade: snapshot current content, fade it out over
    DURATION seconds while the new content shows underneath. */
 extern bool mtl_transition_start (struct frame *f, float duration);
+extern bool mtl_transition_active_p (struct frame *f);
 
 /* One present in the latency log.  Times are in seconds on the clock of
    CACurrentMediaTime; 0 stands for none.  */
@@ -390,7 +383,7 @@ struct mtl_latency_sample
   double input;      /* oldest input event the present shows */
   double draw;       /* end of the oldest render cycle it shows */
   double queued;     /* the present was queued */
-  double presented;  /* it reached the screen */
+  double presented;  /* it reached the screen; 0 if not reported */
 };
 
 /* Start or stop the latency log; return ON.  */

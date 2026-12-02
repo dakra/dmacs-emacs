@@ -341,12 +341,13 @@ MODE is an integer 0-8:
   CHECK_FIXNAT (mode);
   NSUInteger m = (NSUInteger)XFIXNAT (mode);
   if (m > 8) error ("gpu-cursor-mode: mode must be 0-8");
-  g_mtl_cursor_mode = (MtlCursorMode)m;
+  if (m == g_mtl_cursor_mode)
+    return mode;
 
-  /* Propagate to live animators: each MtlAnimator caches cursorMode at init,
-     so without this a running frame keeps its old mode (e.g. the default
-     spring) and the change only takes effect on the next (mtl-enable). */
+  /* Each MtlAnimator caches the mode at init.  */
   Lisp_Object tail, frame;
+  mtl_comp_lock ();
+  g_mtl_cursor_mode = (MtlCursorMode)m;
   FOR_EACH_FRAME (tail, frame)
     {
       struct frame *f = XFRAME (frame);
@@ -357,8 +358,11 @@ MODE is an integer 0-8:
         {
           fd.animator.cursorMode = g_mtl_cursor_mode;
           fd.animator.trailCount = 0;   /* drop any stale trail from old mode */
+          /* The mode decides whether redisplay draws the cursor.  */
+          SET_FRAME_GARBAGED (f);
         }
     }
+  mtl_comp_unlock ();
   return mode;
 }
 
@@ -380,6 +384,7 @@ EFFECT is an integer 0-5:
 
   /* Propagate to live animators (they cache scrollEasing at init). */
   Lisp_Object tail, frame;
+  mtl_comp_lock ();
   FOR_EACH_FRAME (tail, frame)
     {
       struct frame *f = XFRAME (frame);
@@ -389,6 +394,7 @@ EFFECT is an integer 0-5:
       if (fd && fd.animator)
         fd.animator.scrollEasing = g_mtl_scroll_easing;
     }
+  mtl_comp_unlock ();
   return effect;
 }
 
@@ -400,7 +406,9 @@ DEFUN ("gpu-scroll-duration", Fmtl_scroll_duration, Smtl_scroll_duration,
   CHECK_NUMBER (secs);
   double d = XFLOATINT (secs);
   if (d < 0.0 || d > 2.0) error ("mtl-scroll-duration: must be 0.0-2.0");
+  mtl_comp_lock ();
   g_mtl_scroll_duration = (float)d;
+  mtl_comp_unlock ();
   return secs;
 }
 
@@ -413,7 +421,9 @@ Zero disables the smear.  */)
   CHECK_NUMBER (secs);
   double d = XFLOATINT (secs);
   if (d < 0.0 || d > 2.0) error ("gpu-smear-duration: must be 0.0-2.0");
+  mtl_comp_lock ();
   g_mtl_smear_duration = (float) d;
+  mtl_comp_unlock ();
   return secs;
 }
 
@@ -455,7 +465,9 @@ DEFUN ("gpu-trail-length", Fmtl_trail_length, Smtl_trail_length, 1, 1, 0,
   NSUInteger l = (NSUInteger)XFIXNAT (len);
   if (l < 1 || l > MTL_TRAIL_LEN)
     error ("mtl-trail-length: must be 1-%d", MTL_TRAIL_LEN);
+  mtl_comp_lock ();
   g_mtl_trail_len = l;
+  mtl_comp_unlock ();
   return len;
 }
 
@@ -475,33 +487,26 @@ movement commands still do.  */)
 
 DEFUN ("gpu-animations", Fmtl_animations, Smtl_animations, 0, 1, 0,
        doc: /* Enable or disable the Metal GPU animation layer.
-With ENABLE non-nil, turn on the animated cursor effects, particles and the
-CADisplayLink 60fps compositor overlay.  With ENABLE nil (the default state),
-the cursor is drawn directly into the static texture like the NS backend and
-no overlay is composited, which is the correct, flicker-free baseline.
+With ENABLE non-nil, turn on the animated cursor effects and particles,
+drawn as an overlay.  With ENABLE nil, the cursor is drawn directly into
+the static texture like the NS backend and no cursor overlay is drawn.
 Returns t when animations are enabled, nil otherwise.  */)
   (Lisp_Object enable)
 {
-  g_mtl_animations_enabled = !NILP (enable);
-
-  /* Start or stop the per-frame animators on live Metal frames so the change
-     takes effect immediately rather than only on the next (mtl-enable). */
-  Lisp_Object tail, frame;
-  FOR_EACH_FRAME (tail, frame)
+  bool on = !NILP (enable);
+  if (on != (bool) g_mtl_animations_enabled)
     {
-      struct frame *f = XFRAME (frame);
-      if (!FRAME_LIVE_P (f) || !FRAME_NS_P (f))
-        continue;
-      MtlFrameData *fd = mtl_get_frame_data (f);
-      if (!fd || !fd.animator)
-        continue;
-      if (g_mtl_animations_enabled)
-        [fd.animator startAnimating];
-      else
-        [fd.animator stopAnimating];
-    }
+      mtl_comp_lock ();
+      g_mtl_animations_enabled = on;
+      mtl_comp_unlock ();
 
-  return g_mtl_animations_enabled ? Qt : Qnil;
+      /* Whether redisplay draws the cursor depends on it.  */
+      Lisp_Object tail, frame;
+      FOR_EACH_FRAME (tail, frame)
+        if (mtl_get_frame_data (XFRAME (frame)))
+          SET_FRAME_GARBAGED (XFRAME (frame));
+    }
+  return on ? Qt : Qnil;
 }
 
 DEFUN ("gpu-draw-stats", Fmtl_draw_stats, Smtl_draw_stats, 0, 0, 0,
@@ -632,22 +637,6 @@ Returns t if a video is open.  */)
   return ok ? Qt : Qnil;
 }
 
-DEFUN ("gpu-video-tick", Fmtl_video_tick, Smtl_video_tick, 0, 1, 0,
-       doc: /* Present a fresh frame of the inline video on FRAME.
-Driven by a Lisp timer in mtl.el (Emacs's event loop starves the
-CADisplayLink while idle).  Returns t while a video is open, nil
-otherwise (letting the timer cancel itself).  */)
-  (Lisp_Object frame)
-{
-  if (NILP (frame)) frame = Fselected_frame ();
-  if (!FRAME_LIVE_P (XFRAME (frame))) return Qnil;
-  bool ok;
-  block_input ();
-  ok = mtl_video_tick (XFRAME (frame));
-  unblock_input ();
-  return ok ? Qt : Qnil;
-}
-
 DEFUN ("gpu-video-duration", Fmtl_video_duration, Smtl_video_duration, 0, 1, 0,
        doc: /* Return the inline video duration on FRAME in seconds.
 FRAME defaults to the selected frame.  Returns nil if there is no video
@@ -725,74 +714,11 @@ frame.  */)
   return ok ? Fcons (make_float (w), make_float (h)) : Qnil;
 }
 
-DEFUN ("gpu-anim-tick", Fmtl_anim_tick, Smtl_anim_tick, 0, 2, 0,
-       doc: /* Advance the GPU cursor animations one step and present.
-DT is the step in seconds (default 0.033).  Driven by a Lisp timer while
-animations are enabled: Emacs's event loop starves the CADisplayLink
-when idle, so rings/trails would freeze between input events otherwise
-(same mechanism as `gpu-video-tick').  FRAME defaults to the selected
-frame.  Returns t while animations are enabled, nil otherwise.  */)
-  (Lisp_Object dt, Lisp_Object frame)
-{
-  if (NILP (frame)) frame = Fselected_frame ();
-  if (!FRAME_LIVE_P (XFRAME (frame))) return Qnil;
-  MtlFrameData *fd = mtl_get_frame_data (XFRAME (frame));
-  if (!fd || !fd.animator) return Qnil;
-  if (!g_mtl_animations_enabled && !fd.transitionTexture && !fd.videoPlayer)
-    return Qnil;
-
-  float step = 0.033f;
-  if (NUMBERP (dt))
-    step = (float) XFLOATINT (dt);
-  block_input ();
-  if (!fd.encoder)
-    [fd.animator tickWithDt:step];
-  unblock_input ();
-  return Qt;
-}
-
-DEFUN ("gpu-pump-tick", Fmtl_pump_tick, Smtl_pump_tick, 0, 1, 0,
-       doc: /* Advance every continuous GPU animation on FRAME one step.
-Single pump behind gpu.el's animation timer: the cursor effects, the
-buffer-switch cross-fade and the inline video all advance together in
-one deterministic tick (the animator presents are already coalesced by
-the layer).  FRAME defaults to the selected frame.  Returns a mask of
-the subsystems that still need pumping (1 = cursor animations enabled,
-2 = cross-fade running, 4 = video open, 8 = cursor smear in flight); 0
-lets the timer cancel itself.  */)
-  (Lisp_Object frame)
-{
-  if (NILP (frame)) frame = Fselected_frame ();
-  if (!FRAME_LIVE_P (XFRAME (frame))) return make_fixnum (0);
-  struct frame *f = XFRAME (frame);
-  MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd || !fd.animator) return make_fixnum (0);
-
-  int mask = (g_mtl_animations_enabled ? 1 : 0)
-    | (fd.transitionTexture ? 2 : 0)
-    | (fd.videoPlayer ? 4 : 0)
-    | (fd.animator.smearActive ? 8 : 0);
-  if (mask == 0) return make_fixnum (0);
-
-  /* Real elapsed step: the pump re-paces between 30 and 60 Hz, so a
-     fixed dt would speed the physics up and down with it.  */
-  static double last;
-  double now = CACurrentMediaTime ();
-  float dt = (last > 0 && now - last < 0.1) ? (float) (now - last) : 0.033f;
-  last = now;
-
-  block_input ();
-  if (!fd.encoder)
-    [fd.animator tickWithDt:dt];
-  unblock_input ();
-  return make_fixnum (mask);
-}
-
 DEFUN ("gpu-vsync", Fmtl_vsync, Smtl_vsync, 1, 2, 0,
        doc: /* Enable (non-nil) or disable display sync for FRAME's GPU layer.
-With vsync on (default) presents wait for the display refresh: redisplay
-is capped at the panel rate, which keeps CPU/GPU use minimal.  With it
-off, presents return immediately (lower latency, uncapped, more power).
+With vsync on (default) presents wait for the display refresh, which
+caps them at the panel rate and keeps CPU/GPU use minimal.  With it off,
+presents show at once (lower latency, uncapped, more power).
 FRAME defaults to the selected frame.  */)
   (Lisp_Object enable, Lisp_Object frame)
 {
@@ -831,16 +757,13 @@ defaults to the selected frame.  Returns t if the snapshot was taken.  */)
 DEFUN ("gpu-transition-active-p", Fmtl_transition_active_p,
        Smtl_transition_active_p, 0, 1, 0,
        doc: /* Return t while a buffer-switch cross-fade is running on FRAME.
-Unlike the tick primitives this does not present a frame or advance the
-fade; it only reports its state.  FRAME defaults to the selected frame.
-Test harnesses use it to wait for a quiescent frame before capturing
-the screen.  */)
+FRAME defaults to the selected frame.  Test harnesses use it to wait
+for a quiescent frame before capturing the screen.  */)
   (Lisp_Object frame)
 {
   if (NILP (frame)) frame = Fselected_frame ();
   CHECK_LIVE_FRAME (frame);
-  MtlFrameData *fd = mtl_get_frame_data (XFRAME (frame));
-  return (fd && fd.transitionTexture) ? Qt : Qnil;
+  return mtl_transition_active_p (XFRAME (frame)) ? Qt : Qnil;
 }
 
 DEFUN ("gpu-latency-log", Fmtl_latency_log, Smtl_latency_log, 1, 1, 0,
@@ -879,10 +802,11 @@ event is dropped.
 DRAW is when redisplay finished drawing the oldest change the present
 shows, or nil for a present that shows only an animation step.
 QUEUED is when the present was handed to the display.
-PRESENTED is when it reached the screen.
+PRESENTED is when it reached the screen, or nil if the system did not
+report that.  It does not for a window that is not visible, nor for the
+first present after about a second without one.
 
-The log keeps the last 4096 presents and leaves out those that never
-reached the screen.  */)
+The log keeps the last 4096 presents.  */)
   (void)
 {
   struct mtl_latency_sample *v;
@@ -892,7 +816,8 @@ reached the screen.  */)
     result = Fcons (list4 (v[n].input > 0 ? make_float (v[n].input) : Qnil,
                            v[n].draw > 0 ? make_float (v[n].draw) : Qnil,
                            make_float (v[n].queued),
-                           make_float (v[n].presented)),
+                           (v[n].presented > 0
+                            ? make_float (v[n].presented) : Qnil)),
                     result);
   xfree (v);
   return result;
@@ -925,14 +850,11 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_video_close);
   defsubr (&Smtl_video_pause);
   defsubr (&Smtl_video_move);
-  defsubr (&Smtl_video_tick);
   defsubr (&Smtl_video_duration);
   defsubr (&Smtl_video_position);
   defsubr (&Smtl_video_seek);
   defsubr (&Smtl_video_playing_p);
   defsubr (&Smtl_video_size);
-  defsubr (&Smtl_anim_tick);
-  defsubr (&Smtl_pump_tick);
   defsubr (&Smtl_vsync);
   defsubr (&Smtl_transition_start);
   defsubr (&Smtl_transition_active_p);

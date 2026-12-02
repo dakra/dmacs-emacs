@@ -1232,6 +1232,10 @@ gfx_draw_window_cursor (struct window *w,
   if (cursor_type == NO_CURSOR)
     {
       w->phys_cursor_width = 0;
+      /* The selected window shows no cursor, e.g. in the blink-off
+         phase: hide the animated overlay as well.  */
+      if (w == XWINDOW (f->selected_window) && gfx_drv->note_cursor)
+        gfx_drv->note_cursor (f, 0, 0, 0, 0, 0);
       return;
     }
 

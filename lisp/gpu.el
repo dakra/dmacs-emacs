@@ -100,78 +100,6 @@
     ('ease-in-out-cubic 5)
     (_ 2)))
 
-;; ---------------------------------------------------------------------------
-;; Animation pump
-;;
-;; ONE timer drives every continuous animation: cursor effects, buffer
-;; cross-fades and inline video.  Each tick calls `gpu-pump-tick', which
-;; advances all of them together and presents at most one frame, so the
-;; present rate stays bounded no matter how many sources are active.
-;; (Per-subsystem timers used to stack presents well above the refresh
-;; rate, under which some GL drivers were caught presenting a stale
-;; swapchain buffer.)  Emacs's event loop starves display links while
-;; idle, so a Lisp timer is the only reliable clock for this.
-
-(declare-function gpu-pump-tick "mtlfns.m" (&optional frame))
-
-(defvar gpu--pump-timer nil
-  "Single timer driving every continuous GPU animation.")
-
-(defvar gpu--pump-interval nil
-  "Current repeat interval of `gpu--pump-timer'.")
-
-(defvar gpu--pump-fade-frame nil
-  "Frame with a running buffer cross-fade, if any.")
-
-(defvar gpu--video-state)               ; defined with the inline video code
-
-(defun gpu--pump-start (&optional fast)
-  "Ensure the animation pump is running (idempotent).
-With FAST non-nil tick at 60Hz (cross-fades); the pump drops itself
-back to 30Hz when the fade ends (see `gpu--pump')."
-  (when (fboundp 'gpu-pump-tick)
-    (let ((want (if fast 0.016 0.033)))
-      (when (and (timerp gpu--pump-timer)
-                 fast (not (eql gpu--pump-interval want)))
-        (cancel-timer gpu--pump-timer)
-        (setq gpu--pump-timer nil))
-      (unless (timerp gpu--pump-timer)
-        (setq gpu--pump-interval want
-              gpu--pump-timer (run-at-time 0 want #'gpu--pump))))))
-
-(defun gpu--pump-stop ()
-  "Cancel the animation pump timer."
-  (when (timerp gpu--pump-timer) (cancel-timer gpu--pump-timer))
-  (setq gpu--pump-timer nil
-        gpu--pump-interval nil))
-
-(defun gpu--pump-frames ()
-  "Frames the pump must tick: selected, video and fade frames, deduped."
-  (let ((fs (list (selected-frame))))
-    (when gpu--video-state
-      (let ((vf (nth 3 gpu--video-state)))
-        (when (frame-live-p vf) (push vf fs))))
-    (when (frame-live-p gpu--pump-fade-frame)
-      (push gpu--pump-fade-frame fs))
-    (delete-dups fs)))
-
-(defun gpu--pump ()
-  "Advance every continuous GPU animation one step.
-Re-paces the timer to 60Hz while a cross-fade or cursor smear runs and back to 30Hz
-otherwise; cancels it once nothing needs pumping."
-  (gpu--video-follow)
-  (let ((mask 0))
-    (dolist (f (gpu--pump-frames))
-      (setq mask (logior mask (or (gpu-pump-tick f) 0))))
-    (when (zerop (logand mask 2))
-      (setq gpu--pump-fade-frame nil))
-    (if (zerop mask)
-        (gpu--pump-stop)
-      (let ((want (if (zerop (logand mask 10)) 0.033 0.016)))
-        (unless (eql want gpu--pump-interval)
-          (gpu--pump-stop)
-          (gpu--pump-start (eql want 0.016)))))))
-
 ;; Old names (pre-0.2) for the customs defined below.
 (define-obsolete-variable-alias 'mtl-animations-enabled 'gpu-animations-enabled "0.2")
 (define-obsolete-variable-alias 'mtl-buffer-transitions 'gpu-buffer-transitions "0.2")
@@ -275,16 +203,14 @@ typing when its symbol has a non-nil `gpu-typing-command' property."
 
 (defcustom gpu-animations-enabled t
   "If non-nil, enable the Metal GPU animation layer.
-When nil (the default), the cursor is drawn directly into the static
-texture like the NS backend and no compositor overlay is drawn, which is
-the correct, flicker-free baseline.  Enable this to turn on the animated
-cursor effects, particles and the 60fps compositor."
+When nil, the cursor is drawn directly into the static texture like the
+NS backend and no cursor overlay is drawn.  Enable this to turn on the
+animated cursor effects and particles."
   :type 'boolean
   :set (lambda (sym val)
          (set-default sym val)
          (when (fboundp 'gpu-animations)
-           (gpu-animations val)
-           (when val (gpu--pump-start))))
+           (gpu-animations val)))
   :group 'gpu)
 
 (defcustom gpu-enable-on-startup nil
@@ -360,7 +286,6 @@ The NS backend still handles events, menus, and scrollbars."
           (when (fboundp 'gpu-smear-duration)
             (gpu-smear-duration gpu-cursor-smear-duration))
           (gpu-animations gpu-animations-enabled)
-          (when gpu-animations-enabled (gpu--pump-start))
           ;; Distinguish typing from cursor movement for the effects.
           (add-hook 'pre-command-hook #'gpu--cursor-pre-command)
           (message "GPU enabled on frame: %s (device: %s, animations: %s)"
@@ -372,7 +297,6 @@ The NS backend still handles events, menus, and scrollbars."
   "Toggle the Metal GPU animation layer on or off."
   (interactive)
   (setopt gpu-animations-enabled (not gpu-animations-enabled))
-  (when gpu-animations-enabled (gpu--pump-start))
   (message "Metal animations %s" (if gpu-animations-enabled "enabled" "disabled")))
 
 ;;;###autoload
@@ -445,19 +369,25 @@ recording after the report.
 present of the first drawing redisplay does after it, and \"Redisplay
 to screen\" from the end of that drawing.  \"Frame interval\" is the
 time between consecutive presents, of any frame, that are less than 0.1
-seconds apart."
+seconds apart.  Presents for which the system reported no time on the
+screen are only counted; see `gpu-latency-samples'."
   (interactive "P")
-  (let (input draw interval last)
+  (let ((untimed 0) input draw interval last)
     (pcase-dolist (`(,i ,d ,_queued ,p) (gpu-latency-samples))
-      (when i (push (- p i) input))
-      (when d (push (- p d) draw))
-      (when (and last (< (- p last) 0.1)) (push (- p last) interval))
-      (setq last p))
+      (if (not p)
+          (setq untimed (1+ untimed))
+        (when i (push (- p i) input))
+        (when d (push (- p d) draw))
+        (when (and last (< (- p last) 0.1)) (push (- p last) interval))
+        (setq last p)))
     (gpu-latency-log (not stop))
     (let ((lines (delq nil (list
                             (gpu--latency-line "Input to screen:" input)
                             (gpu--latency-line "Redisplay to screen:" draw)
-                            (gpu--latency-line "Frame interval:" interval)))))
+                            (gpu--latency-line "Frame interval:" interval)
+                            (and (> untimed 0)
+                                 (format "%-20s %5d presents"
+                                         "No time reported:" untimed))))))
       (message "%s" (cond (lines (string-join lines "\n"))
                           (stop "No presents recorded")
                           (t "Recording presents"))))))
@@ -522,13 +452,6 @@ underneath.  Rendered entirely by the GPU compositor."
 (defvar gpu--transition-armed nil
   "Non-nil while a snapshot was already taken for the ongoing redisplay.")
 
-(defun gpu--transition-pump-start (frame)
-  "Pump the cross-fade on FRAME at 60Hz until it completes.
-The animation pump drops back to 30Hz (or stops) by itself once the
-driver reports the fade is over."
-  (setq gpu--pump-fade-frame frame)
-  (gpu--pump-start 'fast))
-
 (defun gpu--transition-watch (window)
   "Start a cross-fade when WINDOW is about to display another buffer.
 Runs from `pre-redisplay-functions', before the new content is painted,
@@ -542,9 +465,8 @@ so the GPU snapshot still holds the old pixels."
         (setq gpu--transition-armed t)
         (run-at-time 0 nil (lambda () (setq gpu--transition-armed nil)))
         (ignore-errors
-          (when (gpu-transition-start (float gpu-buffer-transition-duration)
-                                      (window-frame window))
-            (gpu--transition-pump-start (window-frame window)))))
+          (gpu-transition-start (float gpu-buffer-transition-duration)
+                                (window-frame window))))
       (set-window-parameter window 'gpu--last-buffer new))))
 
 ;; ---------------------------------------------------------------------------
@@ -553,11 +475,13 @@ so the GPU snapshot still holds the old pixels."
 (defvar gpu--video-state nil
   "Active inline video: (MARKER WIDTH HEIGHT FRAME), or nil.")
 
+(defvar gpu--video-timer nil
+  "Timer running `gpu--video-follow' while an inline video is active.")
+
 (defun gpu--video-follow ()
   "Track the inline video placeholder: move/clip the GPU rect.
-Runs from the animation pump; the pump tick that follows uploads and
-presents the next decoded frame.  Follows scrolling and window changes;
-parks the rect off-screen (still decoding) while it is not visible."
+Follows scrolling and window changes; parks the rect off-screen (still
+decoding) while it is not visible."
   (when gpu--video-state
     (pcase-let ((`(,marker ,w ,h ,frame) gpu--video-state))
       (if (not (and (frame-live-p frame) (marker-buffer marker)))
@@ -584,21 +508,22 @@ at the end.  One video per frame; a previous one is replaced."
                       'display `(space :width (,width) :height (,height))
                       'gpu-video file))
   (let ((marker (copy-marker (1- (point)))))
-    ;; Park off-screen; the first pump tick positions it for real.
+    ;; Park off-screen; `gpu--video-follow' positions it for real.
     (unless (gpu-video-open file 0 -32768 width height loop)
       (error "Cannot open video file %s" file))
-    (setq gpu--video-state (list marker width height (selected-frame)))
-    (gpu--pump-start)))
+    (setq gpu--video-state (list marker width height (selected-frame))
+          gpu--video-timer (run-at-time 0 0.033 #'gpu--video-follow))))
 
 ;;;###autoload
 (defun gpu-video-stop ()
-  "Stop and remove the inline video.
-The animation pump notices the closed player and re-paces itself."
+  "Stop and remove the inline video."
   (interactive)
   (when gpu--video-state
     (let ((frame (nth 3 gpu--video-state)))
       (when (frame-live-p frame) (gpu-video-close frame)))
-    (setq gpu--video-state nil)))
+    (cancel-timer gpu--video-timer)
+    (setq gpu--video-state nil
+          gpu--video-timer nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; Video file buffers (gpu-video-mode)
@@ -611,7 +536,6 @@ The animation pump notices the closed player and re-paces itself."
 (declare-function gpu-video-pause "mtlfns.m" (paused &optional frame))
 (declare-function gpu-video-move "mtlfns.m"
                   (x y width height &optional clip frame))
-(declare-function gpu-video-tick "mtlfns.m" (&optional frame))
 (declare-function gpu-video-duration "mtlfns.m" (&optional frame))
 (declare-function gpu-video-position "mtlfns.m" (&optional frame))
 (declare-function gpu-video-seek "mtlfns.m" (seconds &optional frame))
@@ -825,7 +749,7 @@ video's natural aspect ratio when known."
     (setq gpu-video--paused nil)))
 
 (defun gpu-video--sync (buf)
-  "Drive playback for BUF: claim, position, tick and redraw as needed.
+  "Drive playback for BUF: claim, position and redraw as needed.
 Runs on the per-buffer timer.  There is one video player per frame: with
 several video buffers visible, the one selected last plays."
   (when (buffer-live-p buf)
@@ -844,7 +768,6 @@ several video buffers visible, the one selected last plays."
           (unless (eq owner buf)
             (gpu-video--claim buf frame))
           (gpu-video--fit buf win frame)
-          (gpu-video-tick frame)
           (let ((now (float-time)))
             (when (> (- now gpu-video--last-draw) 0.2)
               (setq gpu-video--last-draw now)
@@ -853,8 +776,7 @@ several video buffers visible, the one selected last plays."
           ;; We own the player but are not visible: park it off-screen.
           (gpu-video-move 0 -32768
                           (max 1 gpu-video--width) (max 1 gpu-video--height)
-                          nil frame)
-          (gpu-video-tick frame)))))))
+                          nil frame)))))))
 
 (defun gpu-video--teardown (buf)
   "Stop playback and free the player for BUF."

@@ -181,9 +181,10 @@ struct gfx_driver
   unsigned long (*cursor_color) (struct frame *f);
 
   /* --- Cursor animation hint --- */
-  /* Tell the driver where the cursor landed.  Returns true when an
-     animated cursor overlay will draw it (the policy then skips the
-     static cursor to avoid doubling); false for plain static drawing.  */
+  /* Tell the driver where the cursor landed, or with W or H <= 0 that
+     there is none to show.  Returns true when an animated cursor overlay
+     will draw it (the policy then skips the static cursor to avoid
+     doubling); false for plain static drawing.  */
   bool (*note_cursor) (struct frame *f, int x, int y, int w, int h,
                        unsigned long color);
 
