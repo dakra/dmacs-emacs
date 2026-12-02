@@ -379,6 +379,8 @@ In order, oldest first:
   a separate thread shows the frames and runs the cursor animations,
   cross-fades and inline video.  They keep running while Lisp is busy,
   and an idle Emacs no longer wakes up for them.
+- **Metal: shorten the smear for short cursor moves**:
+  the `smear` cursor takes less time for moves of less than 100 pixels.
 
 ## Building
 
@@ -480,7 +482,7 @@ Cursor:
 | Option | Default | Description |
 | --- | --- | --- |
 | `gpu-cursor-animation` | `block` | Cursor style, see the list below. |
-| `gpu-cursor-smear-duration` | `0.12` | Time the `smear` cursor takes to reach its new cell.  0 turns the smear off. |
+| `gpu-cursor-smear-duration` | `0.12` | Time the `smear` cursor takes to reach its new cell.  Moves of less than 100 pixels take less, down to half.  0 turns the smear off. |
 | `gpu-trail-length` | `20` | Number of positions in the trail of the `torpedo` cursor, 1 to 40.  A change takes effect after `M-x gpu-enable`. |
 | `gpu-cursor-effects-while-typing` | `nil` | Whether the smear, trail, rings and particles also play after typing and editing commands. |
 | `gpu-cursor-typing-commands` | `self-insert-command`, `newline`, `yank`, ... | The commands that count as typing.  A command whose symbol has a non-nil `gpu-typing-command` property counts too. |
