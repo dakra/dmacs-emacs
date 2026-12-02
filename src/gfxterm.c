@@ -48,6 +48,9 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include "composite.h"
 #include "xwidget.h"
 
+#include "termchar.h"
+#include "blockinput.h"
+#include TERM_HEADER
 #include "gfxdrv.h"
 
 /* The active driver, registered by the platform backend (mtl_setup_frame)
@@ -102,6 +105,10 @@ struct gfx_frame_state
      window-system coalesces backing-store flushes.  */
   bool cycle_saw_clear;
   bool cycle_saw_draw;
+
+  /* Whether F was cleared and nothing but the echo area has been drawn
+     since.  */
+  bool blank;
 
   /* Expose substitute: last known pixel height of the minibuffer window.
      When it changes, update_begin clears the affected bottom strip (NS
@@ -1204,7 +1211,8 @@ gfx_draw_glyph_string_clipped (struct glyph_string *s)
    on-screen present: a mouse move runs clear_mouse_face and
    show_mouse_face, which are several draws, and a present for each would
    flash the states in between.  gfx_flush_display shows the whole
-   sequence in one composite.  */
+   sequence in one composite.  After a mouse movement nothing calls that,
+   so ask for a present as well.  */
 void
 gfx_draw_glyph_string (struct glyph_string *s)
 {
@@ -1215,6 +1223,8 @@ gfx_draw_glyph_string (struct glyph_string *s)
       return;
     }
 
+  if (!MINI_WINDOW_P (s->w))
+    gfx_state (s->f)->blank = false;
   if (gfx_drv->in_cycle (s->f))
     {
       gfx_state (s->f)->cycle_saw_draw = true;
@@ -1226,6 +1236,7 @@ gfx_draw_glyph_string (struct glyph_string *s)
       gfx_begin_frame (s->f);
       gfx_draw_glyph_string_clipped (s);
       gfx_drv->end_frame (s->f, false);
+      gfx_drv->present_later (s->f);
     }
 }
 
@@ -1253,6 +1264,7 @@ gfx_clear_frame (struct frame *f)
   bool immediate = !gfx_drv->in_cycle (f);
   GFX_SEQ ("clear_frame (immediate=%d)", immediate);
   gfx_state (f)->cycle_saw_clear = true;
+  gfx_state (f)->blank = true;
   if (immediate) gfx_begin_frame (f);
 
   gfx_drv->fill_rect (f, 0, 0, FRAME_PIXEL_WIDTH (f), FRAME_PIXEL_HEIGHT (f),
@@ -1408,6 +1420,32 @@ gfx_update_begin (struct frame *f)
     }
 }
 
+/* Return whether F was cleared and not redrawn yet.  */
+static bool
+gfx_clear_only_p (struct frame *f)
+{
+  struct gfx_frame_state *st = gfx_state (f);
+  return st->cycle_saw_clear && !st->cycle_saw_draw;
+}
+
+/* Return whether F was cleared and its windows have not been redrawn
+   yet.  */
+bool
+gfx_blank_p (struct frame *f)
+{
+  return gfx_state (f)->blank;
+}
+
+/* Present drawing on F that was kept back, unless redisplay has yet to
+   redraw the whole frame.  */
+void
+gfx_present_held (struct frame *f)
+{
+  if (gfx_drv->pending_present (f)
+      && !FRAME_GARBAGED_P (f) && !gfx_clear_only_p (f))
+    gfx_drv->present (f);
+}
+
 void
 gfx_update_end (struct frame *f)
 {
@@ -1417,7 +1455,8 @@ gfx_update_end (struct frame *f)
         gfx_fallback.update_end (f);
       return;
     }
-  struct gfx_frame_state *st = gfx_state (f);
+
+  MOUSE_HL_INFO (f)->mouse_face_defer = false;
 
   /* A cycle that only cleared the garbaged frame (no content drawn)
      commits to the render target but defers the present: presenting it
@@ -1425,9 +1464,16 @@ gfx_update_end (struct frame *f)
      needs to realize faces/fonts and repaint (seen on the first switch
      to a new tab).  The deferred present is picked up by the next cycle
      or by flush_display.  */
-  bool clear_only = st->cycle_saw_clear && !st->cycle_saw_draw;
+  bool clear_only = gfx_clear_only_p (f);
   GFX_SEQ ("update_end%s", clear_only ? " (clear-only, present deferred)" : "");
-  gfx_drv->end_frame (f, !clear_only);
+
+  /* gfx_frame_up_to_date redraws a mouse highlight that the update
+     overwrote; show both in one present.  Not every update is followed
+     by a call of that hook.  */
+  bool wait = !clear_only && f == MOUSE_HL_INFO (f)->mouse_face_mouse_frame;
+  gfx_drv->end_frame (f, !clear_only && !wait);
+  if (wait)
+    gfx_drv->present_later (f);
 }
 
 void
@@ -1443,6 +1489,9 @@ gfx_frame_up_to_date (struct frame *f)
     }
   if (gfx_drv->in_cycle (f))
     gfx_drv->end_frame (f, true);
+
+  FRAME_MOUSE_UPDATE (f);
+  gfx_present_held (f);
 }
 
 /* -----------------------------------------------------------------------
@@ -1555,6 +1604,16 @@ gfx_after_update_window_line (struct window *w, struct glyph_row *desired_row)
    Cursor.
    ----------------------------------------------------------------------- */
 
+/* Hide the animated cursor if it is the one of W.  The driver tracks one
+   cursor per frame, that of the frame's selected window.  */
+static void
+gfx_hide_animated_cursor (struct window *w)
+{
+  struct frame *f = WINDOW_XFRAME (w);
+  if (w == XWINDOW (f->selected_window) && gfx_drv->note_cursor)
+    gfx_drv->note_cursor (f, 0, 0, 0, 0, 0);
+}
+
 void
 gfx_draw_window_cursor (struct window *w,
                         struct glyph_row *row, int x, int y,
@@ -1575,8 +1634,7 @@ gfx_draw_window_cursor (struct window *w,
     {
       /* The cursor is about to be erased, e.g. because the text around it
          scrolls.  */
-      if (gfx_drv->note_cursor)
-        gfx_drv->note_cursor (f, 0, 0, 0, 0, 0);
+      gfx_hide_animated_cursor (w);
       return;
     }
 
@@ -1586,6 +1644,7 @@ gfx_draw_window_cursor (struct window *w,
   if (cursor_type == NO_CURSOR)
     {
       w->phys_cursor_width = 0;
+      gfx_hide_animated_cursor (w);
       return;
     }
 
@@ -1595,6 +1654,7 @@ gfx_draw_window_cursor (struct window *w,
   struct glyph *phys_cursor_glyph = get_phys_cursor_glyph (w);
   if (phys_cursor_glyph == NULL)
     {
+      gfx_hide_animated_cursor (w);
       if (row->exact_window_width_line_p
           && (row->reversed_p
               ? w->phys_cursor.hpos < 0
@@ -1652,6 +1712,11 @@ gfx_draw_window_cursor (struct window *w,
 
   unsigned long cc = gfx_drv->cursor_color (f);
 
+  /* Focus changes and mouse highlights draw the cursor outside the
+     update cycle.  */
+  bool immediate = !gfx_drv->in_cycle (f);
+  if (immediate) gfx_begin_frame (f);
+
   /* Let the driver know where the cursor landed (cursor animations).
      The animator tracks one cursor per frame, so only the selected
      window's cursor feeds it.  When it reports that an animated overlay
@@ -1680,6 +1745,12 @@ gfx_draw_window_cursor (struct window *w,
         gfx_drv->fill_rect (f, fx, fy, cwidth, h, cc);
         break;
       }
+
+  if (immediate)
+    {
+      gfx_drv->end_frame (f, false);
+      gfx_drv->present_later (f);
+    }
 }
 
 /* -----------------------------------------------------------------------

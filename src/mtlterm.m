@@ -43,6 +43,7 @@ Font rasterization: CoreText via macfont_get_nsctfont() (macfont.m).
 #import <objc/runtime.h>
 #include <stdatomic.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <sys/mman.h>
 
 #include "lisp.h"
@@ -313,11 +314,10 @@ NSUInteger      g_mtl_trail_len       = 20;
 /* Smear mode: seconds the trailing edge takes to (nearly) catch up.  */
 float           g_mtl_smear_duration  = 0.12f;
 
-/* Master switch for the GPU animation layer (cursor effects, particles,
-   CADisplayLink @60fps).  OFF by default: the goal is pixel-correct parity
-   with the NS backend first.  When off, the cursor is drawn directly into the
-   static texture (like NS) and no compositor overlay is drawn.  Toggle from
-   Lisp with (mtl-animations t). */
+/* Master switch for the GPU animation layer (cursor effects and
+   particles).  When off, the cursor is drawn directly into the static
+   texture (like NS) and no cursor overlay is drawn.  Toggle from Lisp
+   with (gpu-animations t). */
 BOOL            g_mtl_animations_enabled = YES;
 
 /* Per-command gate set from Lisp (pre-command-hook): when YES, the cursor
@@ -329,6 +329,57 @@ BOOL            g_mtl_cursor_suppress_effects = NO;
 /* Additional global pipeline state */
 static id<MTLRenderPipelineState> g_blit_pipeline     = nil;
 static id<MTLRenderPipelineState> g_particle_pipeline = nil;
+
+/* -----------------------------------------------------------------------
+   Compositor thread.
+
+   The main thread draws into each frame's static texture and publishes
+   a scene.  The compositor thread blits the texture of the scene to a
+   drawable, draws the overlays on top (video, cross-fade, window border,
+   cursor effects) and presents.  It advances the cursor effects itself,
+   so they run while the main thread is busy, and it alone waits for
+   drawables.
+   ----------------------------------------------------------------------- */
+
+/* Guards what both threads use: the settings named at mtl_comp_lock, the
+   animator, video player and shared instance variables of each
+   MtlFrameData, and mtl_comp_frames.  Do not take it in a callback from
+   Core Animation or Metal: they call with locks of their own held, which
+   the compositor thread waits for while it holds this one.  */
+static pthread_mutex_t mtl_comp_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Signaled when a frame may have become due for a present.  */
+static pthread_cond_t mtl_comp_cond = PTHREAD_COND_INITIALIZER;
+
+/* The frames the compositor thread presents.  */
+static NSMutableArray<MtlFrameData *> *mtl_comp_frames;
+
+/* The most presents queued per frame that have not reached the screen
+   yet.  One per refresh takes two, as a present shows at the second
+   refresh after it.  */
+#define MTL_PRESENTS_QUEUED 2
+
+/* A present not reported to have reached the screen after this many
+   seconds stops holding back the next one.  */
+#define MTL_PRESENT_STALE 0.1
+
+/* Drawing committed without a present stops holding back presents after
+   this many seconds.  */
+#define MTL_HOLD_STALE 0.25
+
+static void mtl_comp_register (MtlFrameData *fd);
+
+void
+mtl_comp_lock (void)
+{
+  pthread_mutex_lock (&mtl_comp_mutex);
+}
+
+void
+mtl_comp_unlock (void)
+{
+  pthread_mutex_unlock (&mtl_comp_mutex);
+}
 
 /* Inline image pipeline (RGBA, full texture output) */
 static id<MTLRenderPipelineState> g_image_pipeline    = nil;
@@ -1064,20 +1115,17 @@ mtl_setup_frame (struct frame *f)
   [ubuf release];
   fd.emacsFrame   = f;
 
-  /* Create animator.  Only start the 60fps loop when the animation
-     layer is explicitly enabled (correctness first, animation opt-in). */
-  MtlAnimator *anim = [[MtlAnimator alloc] initWithFrame:f];
+  MtlAnimator *anim = [[MtlAnimator alloc] init];
   fd.animator = anim;
   [anim release];
 
   /* Register the Metal implementation of the gfx driver vtable
      (the neutral policy in gfxterm.c draws through it).  */
   gfx_drv = &mtl_gfx_driver;
-  if (g_mtl_animations_enabled)
-    [anim startAnimating];
 
   objc_setAssociatedObject (view, &mtl_frame_key,
                              fd, OBJC_ASSOCIATION_RETAIN);
+  mtl_comp_register (fd);
   [fd release];
   return fd;
 }
@@ -1228,30 +1276,16 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
   return n;
 }
 
-/* Minimum seconds between presents made for video playback.  With display
-   sync on, presents beyond the refresh rate block the main thread, and
-   several clocks drive playback (display link, Lisp timers).  */
-#define MTL_VIDEO_PRESENT_INTERVAL 0.030
-
-static bool
-mtl_video_present_due (MtlFrameData *fd)
-{
-  return [fd.videoPlayer isPlaying]
-    && (CACurrentMediaTime () - fd.lastPresentTime
-        >= MTL_VIDEO_PRESENT_INTERVAL);
-}
-
 /* -----------------------------------------------------------------------
    @implementation MtlAnimator
    ----------------------------------------------------------------------- */
 
 @implementation MtlAnimator
 
-- (instancetype)initWithFrame:(struct frame *)f
+- (instancetype)init
 {
   self = [super init];
   if (!self) return nil;
-  self.emacsFrame    = f;
   self.cursorMode    = g_mtl_cursor_mode;
   self.scrollEasing  = g_mtl_scroll_easing;
   self.nParticles    = 0;
@@ -1260,38 +1294,17 @@ mtl_video_present_due (MtlFrameData *fd)
   return self;
 }
 
-- (void)startAnimating
-{
-  /* -[NSScreen displayLinkWithTarget:selector:] is macOS 14+.  On older
-     systems this is a no-op: the continuous animation is driven by the
-     Lisp 30fps timer (gpu-anim-tick / gpu-video-tick) anyway, which is
-     also what keeps things moving when the event loop starves the display
-     link while idle.  See the tickWithDt: comment.  */
-  if (@available (macOS 14.0, *))
-    {
-      if (self.displayLink) return;
-      self.displayLink = [NSScreen.mainScreen
-        displayLinkWithTarget:self selector:@selector(animationTick:)];
-      [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop]
-                             forMode:NSRunLoopCommonModes];
-    }
-}
-
-- (void)stopAnimating
-{
-  if (@available (macOS 14.0, *))
-    {
-      [self.displayLink invalidate];
-      self.displayLink = nil;
-    }
-}
-
 - (void)setCursorX:(int)x y:(int)y width:(int)w height:(int)h
 {
   float fx = (float)x, fy = (float)y;
 
-  /* On first placement, snap immediately */
-  if (self.curTargetX == 0 && self.curTargetY == 0)
+  /* The first placement is not a motion.  */
+  if (self.curTargetW == 0)
+    {
+      self.curTargetX = fx;
+      self.curTargetY = fy;
+    }
+  if (self.curTargetW == 0 || self.cursorMode != MTL_CURSOR_SPRING)
     {
       self.springX = (MtlSpring1D){fx, 0};
       self.springY = (MtlSpring1D){fy, 0};
@@ -1300,7 +1313,7 @@ mtl_video_present_due (MtlFrameData *fd)
   /* Spawn particles when cursor jumps significantly, unless this redisplay
      was caused by a typing/editing command (Lisp sets the suppress flag). */
   float dx = fx - self.curTargetX, dy = fy - self.curTargetY;
-  if (!g_mtl_cursor_suppress_effects
+  if (!self.suppressEffects
       && (fabsf(dx) > (float)w * 1.5f || fabsf(dy) > (float)h * 1.5f)
       && (self.cursorMode == MTL_CURSOR_PIXIEDUST
           || self.cursorMode == MTL_CURSOR_SONICBOOM
@@ -1311,7 +1324,7 @@ mtl_video_present_due (MtlFrameData *fd)
     [self smearToX:fx y:fy width:(float) w height:(float) h];
 
   /* Add to trail history (skipped while typing). */
-  if (!g_mtl_cursor_suppress_effects
+  if (!self.suppressEffects
       && self.cursorMode == MTL_CURSOR_TORPEDO
       && (fabsf(dx) > 1 || fabsf(dy) > 1))
     {
@@ -1329,7 +1342,6 @@ mtl_video_present_due (MtlFrameData *fd)
   self.curTargetY = fy;
   self.curTargetW = (float)w;
   self.curTargetH = (float)h;
-  self.cursorDirty = YES;
 }
 
 /* Smear mode: retarget the four corners on the cell at (X, Y, W, H).
@@ -1348,7 +1360,7 @@ mtl_video_present_due (MtlFrameData *fd)
   float dx = x + w / 2 - ocx, dy = y + h / 2 - ocy;
   float dist = sqrtf (dx * dx + dy * dy);
   BOOL snap = (!self.smearActive && self.curTargetW == 0)
-              || g_mtl_cursor_suppress_effects
+              || self.suppressEffects
               || g_mtl_smear_duration <= 0
               || dist < 0.5f;
   float tau = g_mtl_smear_duration / 3;   /* ~95% settled after duration */
@@ -1405,42 +1417,9 @@ mtl_video_present_due (MtlFrameData *fd)
     }
 }
 
-- (void)animationTick:(CADisplayLink *)link
+- (BOOL)stepBy:(float)dt
 {
-  [self tickWithDt:(float) link.duration];
-}
-
-/* One animation step + composite.  Factored out of the CADisplayLink
-   callback so a Lisp-level timer can drive it too: Emacs's event loop
-   starves the display link while idle (it stops firing after a couple of
-   ticks), so timer-driven cursor movements would spawn rings/trails that
-   never animate.  Same medicine as video playback (mtl-video-tick). */
-- (void)tickWithDt:(float)dt
-{
-  if (!self.emacsFrame) return;   /* frame deleted */
-  MtlFrameData *fd = mtl_get_frame_data (self.emacsFrame);
-  if (!fd || !fd.metalLayer) return;
-
-  BOOL needsComposite = NO;
-
-  /* Mirror the engine's cursor visibility (blink-cursor-mode toggles it
-     via internal-show-cursor -> erase_phys_cursor, which never reaches
-     the rif: it just repaints the glyph, invisible to an overlay
-     cursor).  Poll it here so the animated cursor blinks too.  */
-  struct frame *f = self.emacsFrame;
-  if (f && WINDOWP (f->selected_window))
-    {
-      struct window *w = XWINDOW (f->selected_window);
-      /* cursor_off_p is the blink phase itself (set by
-         internal-show-cursor); phys_cursor_on_p alone can stay set when
-         the erase path is optimized away.  */
-      BOOL hidden = w->cursor_off_p;
-      if (hidden != self.cursorHidden)
-        {
-          self.cursorHidden = hidden;
-          needsComposite = YES;
-        }
-    }
+  BOOL active = NO;
 
   /* Update spring cursor (spring mode only; torpedo snaps instantly) */
   if (self.cursorMode == MTL_CURSOR_SPRING)
@@ -1450,9 +1429,15 @@ mtl_video_present_due (MtlFrameData *fd)
       spring_update (&sy, self.curTargetY, dt);
       float dx = fabsf (sx.pos - self.curTargetX);
       float dy = fabsf (sy.pos - self.curTargetY);
+      if (dx > 0.5f || dy > 0.5f)
+        active = YES;
+      else
+        {
+          sx = (MtlSpring1D){self.curTargetX, 0};
+          sy = (MtlSpring1D){self.curTargetY, 0};
+        }
       self.springX = sx;
       self.springY = sy;
-      if (dx > 0.5f || dy > 0.5f) needsComposite = YES;
     }
 
   if (self.cursorMode == MTL_CURSOR_SMEAR && self.smearActive)
@@ -1478,7 +1463,7 @@ mtl_video_present_due (MtlFrameData *fd)
             moving = YES;
         }
       self.smearActive = moving;
-      needsComposite = YES;     /* also presents the settled cursor */
+      if (moving) active = YES;
     }
 
   /* Age the torpedo trail so it fades out smoothly on its own.  Samples are
@@ -1497,13 +1482,14 @@ mtl_video_present_due (MtlFrameData *fd)
           self.trailHead = (self.trailHead + 1) % MTL_TRAIL_LEN;
           self.trailCount--;
         }
-      if (self.trailCount > 0) needsComposite = YES;
+      if (self.trailCount > 0) active = YES;
     }
 
   /* Update particles */
   if (self.nParticles > 0)
     {
-      needsComposite = YES;
+      /* The drag is 0.92 per step at 30 steps a second.  */
+      float drag = powf (0.92f, dt * 30.0f);
       NSUInteger alive = 0;
       for (NSUInteger i = 0; i < self.nParticles; i++)
         {
@@ -1513,12 +1499,13 @@ mtl_video_present_due (MtlFrameData *fd)
           p->x  += p->vx * dt;
           p->y  += p->vy * dt;
           p->radius += p->growth * dt;
-          p->vx *= 0.92f;
-          p->vy *= 0.92f;
-          p->growth *= 0.92f;
+          p->vx *= drag;
+          p->vy *= drag;
+          p->growth *= drag;
           particles[alive++] = *p;
         }
       self.nParticles = alive;
+      if (alive > 0) active = YES;
     }
 
   /* Update scroll animation */
@@ -1529,23 +1516,10 @@ mtl_video_present_due (MtlFrameData *fd)
       float eased = easing_apply (self.scrollEasing, t);
       self.scrollOffset = self.scrollOffset * (1.0f - eased);
       if (fabsf (self.scrollOffset) < 0.5f) self.scrollOffset = 0.0f;
-      needsComposite = YES;
+      active = YES;
     }
 
-  /* While a video plays, present so the compositor samples the
-     freshest decoded frame. */
-  if (mtl_video_present_due (fd))
-    needsComposite = YES;
-
-  /* Same while a buffer-switch crossfade is in flight. */
-  if (fd.transitionTexture)
-    needsComposite = YES;
-
-  if (needsComposite || self.cursorDirty)
-    {
-      self.cursorDirty = NO;
-      [fd compositeToScreen];
-    }
+  return active;
 }
 
 @end
@@ -1576,21 +1550,24 @@ mtl_video_present_due (MtlFrameData *fd)
   self.player = [AVPlayer playerWithPlayerItem:item];
   self.player.actionAtItemEnd = loop ? AVPlayerActionAtItemEndNone
                                      : AVPlayerActionAtItemEndPause;
-  if (loop)
-    self.endObserver = [[NSNotificationCenter defaultCenter]
-      addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
-                  object:item
-                   queue:[NSOperationQueue mainQueue]
-              usingBlock:^(NSNotification *note) {
-                (void) note;
+  self.endObserver = [[NSNotificationCenter defaultCenter]
+    addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                object:item
+                 queue:[NSOperationQueue mainQueue]
+            usingBlock:^(NSNotification *note) {
+              (void) note;
+              if (loop)
                 [item seekToTime:kCMTimeZero completionHandler:nil];
-              }];
+              else
+                self.playing = NO;
+            }];
 
   CVMetalTextureCacheRef cache = NULL;
   CVMetalTextureCacheCreate (NULL, NULL, g_device, NULL, &cache);
   self.textureCache = cache;
   self.rect = rect;
   self.clipRect = NSZeroRect;
+  self.playing = YES;
   [self.player play];
   return self;
 }
@@ -1598,6 +1575,14 @@ mtl_video_present_due (MtlFrameData *fd)
 - (BOOL)isPlaying
 {
   return self.player != nil && self.player.rate != 0.0f;
+}
+
+- (BOOL)hasNewFrame
+{
+  if (!self.output)
+    return NO;
+  CMTime t = [self.output itemTimeForHostTime:CACurrentMediaTime ()];
+  return [self.output hasNewPixelBufferForItemTime:t];
 }
 
 /* Wrap the newest decoded pixel buffer as a Metal texture (zero copy via
@@ -1671,7 +1656,42 @@ mtl_video_present_due (MtlFrameData *fd)
    @implementation MtlFrameData
    ----------------------------------------------------------------------- */
 
+/* The cursor of a frame's selected window, as the cursor effects take
+   it.  */
+struct mtl_cursor
+{
+  unsigned serial;              /* incremented when the rect changes */
+  int x, y, w, h;
+  unsigned long color;
+  BOOL hidden;                  /* nothing to show, e.g. blinked off */
+  BOOL suppress;                /* the last move starts no effects */
+};
+
+/* What the compositor thread presents of a frame.  */
+struct mtl_scene
+{
+  id<MTLTexture> staticTexture, transitionTexture;      /* retained */
+  NSSize size;                  /* of the layer, in logical pixels */
+  double transitionStart, transitionDuration;
+  int borderWidth;
+  unsigned long borderColor;
+  NSRect borderRect;
+  struct mtl_cursor cursor;
+  double interval;              /* least time between animation frames */
+  double latencyInput, latencyDraw;     /* see struct mtl_latency_sample */
+};
+
 @interface MtlFrameData ()
+- (void)publish;
+- (void)commitAndPublish:(BOOL)publish;
+- (void)invalidate;
+- (void)noteCursorX:(int)x y:(int)y width:(int)w height:(int)h
+              color:(unsigned long)color;
+- (BOOL)transitionActive;
+- (double)due;
+- (BOOL)changedAt:(double)now;
+- (void)postponeUntil:(double)time;
+- (void)presentOn:(id<CAMetalDrawable>)drawable at:(double)now;
 - (void)openRenderEncoderClear:(BOOL)clear;
 - (void)scrollRunFrom:(int)fromY to:(int)toY x:(int)x width:(int)w height:(int)h;
 - (void)shiftGlyphsX:(int)x y:(int)y width:(int)w height:(int)h by:(int)shift;
@@ -1690,18 +1710,56 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
 
 @implementation MtlFrameData
 {
-  /* Serial of the last present queued, and of the last one that reached
-     the screen (stored by the drawable's presented handler, off the main
-     thread).  */
-  uint64_t presentSerial;
-  _Atomic uint64_t presentedSerial;
+  /* Used by the main thread only.  */
 
-  /* Latency log: end of the oldest render cycle not presented yet, and
+  /* Latency log: end of the oldest render cycle not published yet, and
      the input event charged to it.  */
   double latencyDraw, latencyInput;
+
+  /* The cursor as redisplay left it.  */
+  struct mtl_cursor cursor;
+
+  /* Guarded by mtl_comp_mutex, like the animator and the video
+     player.  */
+
+  struct mtl_scene scene;       /* as published last */
+  BOOL dead;                    /* the frame was deleted */
+  BOOL dirty;                   /* the scene was not presented yet */
+  BOOL effects;                 /* cursor effects are in flight */
+  BOOL fading;                  /* the last present showed the cross-fade */
+
+  /* When the main thread committed drawing without publishing it, or 0.
+     The scene does not go with the static texture until the next
+     publish.  */
+  double held;
+
+  double wake;                  /* no present before this time */
+  double stepped;               /* when the animator advanced last */
+  unsigned cursorSerial;        /* of the cursor the animator has */
+
+  /* Serial and time of the last present queued, and the serial of the
+     last one reported to have reached the screen.  */
+  uint64_t presentSerial, presentedSerial;
+  double presentTime;
 }
 
+/* May run on any thread, after -invalidate.  */
 - (void)dealloc
+{
+  self.uniformBuffer = nil;
+  self.staticTexture = nil;
+  self.scratchTexture = nil;
+  self.transitionTexture = nil;
+  self.animator = nil;
+  self.videoPlayer = nil;
+  [scene.staticTexture release];
+  [scene.transitionTexture release];
+  [super dealloc];
+}
+
+/* The frame is being deleted: stop presenting it, and give up what the
+   main thread is to release.  */
+- (void)invalidate
 {
   if (g_batch_fd == self)
     {
@@ -1711,14 +1769,16 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   [self.encoder endEncoding];
   self.encoder = nil;
   self.cmdBuf = nil;
-  self.metalLayer = nil;
-  self.uniformBuffer = nil;
-  self.staticTexture = nil;
-  self.scratchTexture = nil;
-  self.transitionTexture = nil;
-  self.animator = nil;
+  self.emacsFrame = NULL;
+  [NSObject cancelPreviousPerformRequestsWithTarget:self];
+
+  pthread_mutex_lock (&mtl_comp_mutex);
+  dead = YES;
+  [self.videoPlayer shutdown];
   self.videoPlayer = nil;
-  [super dealloc];
+  self.metalLayer = nil;
+  [mtl_comp_frames removeObject:self];
+  pthread_mutex_unlock (&mtl_comp_mutex);
 }
 
 /* Clip subsequent draws to R (logical pixels), like the NS backend's
@@ -1848,7 +1908,7 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   if (hadEncoder)
     [self openRenderEncoderClear:NO];
   else
-    { [self.cmdBuf commit]; self.cmdBuf = nil; }
+    [self commitAndPublish:NO];
 }
 
 /* shift_glyphs_for_insert: move an area horizontally by SHIFT logical
@@ -1900,7 +1960,7 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   if (hadEncoder)
     [self openRenderEncoderClear:NO];
   else
-    { [self.cmdBuf commit]; self.cmdBuf = nil; }
+    [self commitAndPublish:NO];
 }
 
 - (void)beginFrame
@@ -2211,51 +2271,11 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   [self endFramePresent:YES];
 }
 
-/* Presents are paced by the display: a drawable is acquired only once
-   the previous present has reached the screen, so -[CAMetalLayer
-   nextDrawable] never waits for one to come free.  With display sync on,
-   that wait is up to a refresh per present, and redisplay presents
-   several times per pass (buffer windows, echo area).  A present asked
-   for meanwhile is deferred and flushed when the pending one lands.  A
-   present not reported after MTL_PRESENT_STALE seconds stops holding
-   back the next one.  */
-#define MTL_PRESENT_STALE 0.1
-
-/* Delay of the main-queue block that retries a deferred present when no
-   presented handler flushes it.  */
-#define MTL_PRESENT_RETRY 0.016
-
-- (BOOL)presentPending
-{
-  return atomic_load (&presentedSerial) < presentSerial
-    && CACurrentMediaTime () - self.lastPresentTime < MTL_PRESENT_STALE;
-}
-
-- (void)flushDeferredPresent
-{
-  if (self.needsPresent && !self.encoder)
-    [self compositeToScreen];
-}
-
-- (void)deferPresent
-{
-  self.needsPresent = YES;
-  if (self.presentScheduled) return;
-  self.presentScheduled = YES;
-  dispatch_after (dispatch_time (DISPATCH_TIME_NOW,
-                                 (int64_t) (MTL_PRESENT_RETRY * NSEC_PER_SEC)),
-                  dispatch_get_main_queue (), ^{
-    self.presentScheduled = NO;
-    [self flushDeferredPresent];
-  });
-}
-
-/* Commit the static-texture draws.  When PRESENT is NO, only the static texture
-   is updated and the on-screen present is deferred (needsPresent), so a sequence
-   of immediate draws (clear_mouse_face + show_mouse_face) is shown in a single
-   composite by flush_display instead of flickering through each step.
-   When presenting, the composite pass is encoded on the SAME command
-   buffer as the cycle's draws (one commit instead of two).  */
+/* End the render cycle.  With PRESENT, show its drawing; else keep it
+   back (needsPresent), so that a sequence of immediate draws
+   (clear_mouse_face + show_mouse_face) shows in one present made by
+   flush_display or -presentHeld instead of flickering through each
+   step.  */
 - (void)endFramePresent:(BOOL)present
 {
   if (!self.encoder) return;
@@ -2272,87 +2292,240 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
         latencyInput = mtl_latency_take_input ();
     }
 
-  if (present && ![self presentPending]
-      && self.staticTexture && g_blit_pipeline)
+  [self commitAndPublish:present];
+}
+
+/* Commit the drawing recorded in cmdBuf, and publish the result if
+   PUBLISH.  Both happen under the compositor lock, so that a present
+   shows either the previous scene with the previous drawing or the new
+   scene with the new one.  */
+- (void)commitAndPublish:(BOOL)publish
+{
+  pthread_mutex_lock (&mtl_comp_mutex);
+  [self.cmdBuf commit];
+  self.cmdBuf = nil;
+  if (publish)
+    [self publish];
+  else
     {
-      id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
-      if (drawable)
+      if (held == 0)
+        held = CACurrentMediaTime ();
+      self.needsPresent = YES;
+    }
+  pthread_mutex_unlock (&mtl_comp_mutex);
+}
+
+static void
+mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
+{
+  if (*slot == texture)
+    return;
+  [*slot release];
+  *slot = [texture retain];
+}
+
+/* Hand the frame as it is now to the compositor thread to present.
+   Main thread, with the compositor lock held and all drawing
+   committed.  */
+- (void)publish
+{
+  if (self.transitionTexture
+      && (CACurrentMediaTime ()
+          >= self.transitionStart + self.transitionDuration))
+    self.transitionTexture = nil;
+
+  mtl_set_texture (&scene.staticTexture, self.staticTexture);
+  mtl_set_texture (&scene.transitionTexture, self.transitionTexture);
+  scene.size = self.metalLayer.frame.size;
+  scene.transitionStart = self.transitionStart;
+  scene.transitionDuration = self.transitionDuration;
+  scene.borderWidth = self.borderWidth;
+  scene.borderColor = self.borderColor;
+  scene.borderRect = self.borderRect;
+  scene.cursor = cursor;
+
+  NSInteger fps = 0;
+  if (self.emacsFrame)
+    if (@available (macOS 12.0, *))
+      fps = FRAME_NS_VIEW (self.emacsFrame).window.screen
+              .maximumFramesPerSecond;
+  scene.interval = 1.0 / (fps > 0 ? fps : 60);
+
+  if (scene.latencyDraw == 0)
+    scene.latencyDraw = latencyDraw;
+  if (scene.latencyInput == 0)
+    scene.latencyInput = latencyInput;
+  latencyDraw = latencyInput = 0;
+
+  self.needsPresent = NO;
+  [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                           selector:@selector (presentHeld)
+                                             object:nil];
+  held = 0;
+  dirty = YES;
+  wake = 0;
+  pthread_cond_signal (&mtl_comp_cond);
+}
+
+- (void)requestPresent
+{
+  if (self.encoder)
+    return;
+  pthread_mutex_lock (&mtl_comp_mutex);
+  [self publish];
+  pthread_mutex_unlock (&mtl_comp_mutex);
+}
+
+/* Present drawing that was kept back.  Events can be read in the middle
+   of redisplay, when the frame may be half drawn.  */
+- (void)presentHeld
+{
+  if (redisplaying_p)
+    [self performSelector:_cmd withObject:nil afterDelay:0.01];
+  else
+    gfx_present_held (self.emacsFrame);
+}
+
+/* Take the cursor of the selected window to be the W x H rect at X, Y in
+   COLOR, or to show nothing if W or H is not positive.  */
+- (void)noteCursorX:(int)x y:(int)y width:(int)w height:(int)h
+              color:(unsigned long)color
+{
+  struct mtl_cursor c = cursor;
+  if (w <= 0 || h <= 0)
+    c.hidden = YES;
+  else
+    {
+      /* Blinked off, the cursor can still have a rect: the one of the
+         window's blink-off cursor type.  */
+      struct frame *f = self.emacsFrame;
+      c.hidden = f && XWINDOW (f->selected_window)->cursor_off_p;
+      /* The top byte marks the color as set, so that black (0) is not
+         taken for no color.  */
+      c.color = color | 0xFF000000;
+      if (x != c.x || y != c.y || w != c.w || h != c.h)
         {
-          [self encodeCompositeOn:self.cmdBuf drawable:drawable];
-          [self.cmdBuf commit];
-          self.cmdBuf = nil;
-          return;
+          c.x = x;
+          c.y = y;
+          c.w = w;
+          c.h = h;
+          c.suppress = g_mtl_cursor_suppress_effects;
+          c.serial++;
         }
     }
-
-  [self.cmdBuf commit];
-  self.cmdBuf  = nil;
-  if (present)
-    [self deferPresent];
-  else
-    self.needsPresent = YES;
+  if (c.serial == cursor.serial && c.hidden == cursor.hidden
+      && c.color == cursor.color)
+    return;
+  cursor = c;
+  /* Cursor-only motion takes redisplay's fast path, which opens no
+     render cycle.  */
+  [self requestPresent];
 }
 
-- (void)compositeToScreen
+/* Return whether the cross-fade is running or its last present has not
+   been replaced by one without it.  */
+- (BOOL)transitionActive
 {
-  if (!self.staticTexture || !g_blit_pipeline) return;
-  if ([self presentPending])
-    {
-      [self deferPresent];
-      return;
-    }
-
-  id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
-  if (!drawable) return;
-
-  id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
-  [self encodeCompositeOn:cmd drawable:drawable];
-  [cmd commit];
+  pthread_mutex_lock (&mtl_comp_mutex);
+  BOOL active = fading
+    || (self.transitionTexture
+        && (CACurrentMediaTime ()
+            < self.transitionStart + self.transitionDuration));
+  pthread_mutex_unlock (&mtl_comp_mutex);
+  return active;
 }
 
-/* Encode the full composite (static blit + video + animation overlays)
-   targeting DRAWABLE on CMD, and queue its present.  Shared by the
-   standalone present (compositeToScreen) and the single-commit path in
-   endFramePresent:.  */
-- (void)encodeCompositeOn:(id<MTLCommandBuffer>)cmd
-                 drawable:(id<CAMetalDrawable>)drawable
+/* The methods below run on the compositor thread, with the compositor
+   lock held.  */
+
+/* Return when the frame wants its next present, INFINITY for not before
+   something changes.  */
+- (double)due
 {
+  if (dead || !scene.staticTexture
+      || !(dirty || effects || fading || self.videoPlayer.playing))
+    return INFINITY;
+  double t = wake;
+  if (held > 0)
+    t = MAX (t, held + MTL_HOLD_STALE);
+  if (presentSerial - presentedSerial >= MTL_PRESENTS_QUEUED)
+    t = MAX (t, presentTime + MTL_PRESENT_STALE);
+  return t;
+}
+
+/* Return whether a present at NOW would differ from the last one.  If
+   not, look again one animation frame later.  */
+- (BOOL)changedAt:(double)now
+{
+  if (dirty || effects || fading || [self.videoPlayer hasNewFrame])
+    return YES;
+  wake = now + scene.interval;
+  return NO;
+}
+
+- (void)postponeUntil:(double)time
+{
+  wake = time;
+}
+
+/* Advance the cursor effects to NOW, draw the scene with its overlays to
+   DRAWABLE and present it.  */
+- (void)presentOn:(id<CAMetalDrawable>)drawable at:(double)now
+{
+  NSSize sz = scene.size;
   MTL_SEQ ("PRESENT layer=%.0fx%.0f drawable=%lux%lu static=%lux%lu",
-           self.metalLayer.frame.size.width, self.metalLayer.frame.size.height,
+           sz.width, sz.height,
            (unsigned long) drawable.texture.width,
            (unsigned long) drawable.texture.height,
-           (unsigned long) self.staticTexture.width,
-           (unsigned long) self.staticTexture.height);
+           (unsigned long) scene.staticTexture.width,
+           (unsigned long) scene.staticTexture.height);
 
-  self.needsPresent = NO;   /* about to present whatever is in the static texture */
-  self.lastPresentTime = CACurrentMediaTime ();
+  /* Without the animation overlay (cursor effects, trail, particles),
+     the cursor lives in the static texture (drawn by
+     gfx_draw_window_cursor).  */
+  MtlAnimator *anim = g_mtl_animations_enabled ? self.animator : nil;
+  if (anim)
+    {
+      anim.cursorHidden = scene.cursor.hidden;
+      anim.cursorColor = scene.cursor.color;
+      if (cursorSerial != scene.cursor.serial)
+        {
+          cursorSerial = scene.cursor.serial;
+          anim.suppressEffects = scene.cursor.suppress;
+          [anim setCursorX:scene.cursor.x y:scene.cursor.y
+                     width:scene.cursor.w height:scene.cursor.h];
+        }
+      /* Effects that start with this present show their first step.  */
+      float dt = effects ? (float) MIN (now - stepped, 0.1) : 0;
+      effects = [anim stepBy:dt];
+    }
+  else
+    effects = NO;
+  stepped = now;
+
+  id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+
   uint64_t serial = ++presentSerial;
+  presentTime = now;
   struct mtl_latency_sample sample
-    = { latencyInput, latencyDraw, self.lastPresentTime, 0 };
-  latencyInput = latencyDraw = 0;
+    = { scene.latencyInput, scene.latencyDraw, now, 0 };
+  scene.latencyInput = scene.latencyDraw = 0;
   if (@available (macOS 10.15.4, *))
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-      atomic_store (&presentedSerial, serial);
-      if (d.presentedTime > 0)
-        {
-          struct mtl_latency_sample s = sample;
-          s.presented = d.presentedTime;
-          mtl_latency_record (s);
-        }
-      dispatch_async (dispatch_get_main_queue (), ^{
-        [self flushDeferredPresent];
+      struct mtl_latency_sample s = sample;
+      s.presented = d.presentedTime;
+      mtl_latency_record (s);
+      dispatch_async (dispatch_get_global_queue (QOS_CLASS_USER_INTERACTIVE,
+                                                 0), ^{
+        pthread_mutex_lock (&mtl_comp_mutex);
+        if (presentedSerial < serial)
+          presentedSerial = serial;
+        pthread_cond_signal (&mtl_comp_cond);
+        pthread_mutex_unlock (&mtl_comp_mutex);
       });
     }];
   else
-    atomic_store (&presentedSerial, serial);
-
-  NSSize sz = self.metalLayer.frame.size;
-  MtlAnimator *anim = self.animator;
-
-  /* Update uniforms for compositor pass */
-  MtlUniforms *u = (MtlUniforms *)[self.uniformBuffer contents];
-  u->screen_width  = (float)sz.width;
-  u->screen_height = (float)sz.height;
+    presentedSerial = serial;
 
   MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
   rpd.colorAttachments[0].texture    = drawable.texture;
@@ -2360,8 +2533,9 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
   id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-  [enc setVertexBuffer:self.uniformBuffer offset:0 atIndex:1];
-  [enc setFragmentBuffer:self.uniformBuffer offset:0 atIndex:1];
+  MtlUniforms uniforms = { (float) sz.width, (float) sz.height };
+  [enc setVertexBytes:&uniforms length:sizeof uniforms atIndex:1];
+  [enc setFragmentBytes:&uniforms length:sizeof uniforms atIndex:1];
 
   /* 1. Blit static Emacs content */
   {
@@ -2373,7 +2547,7 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
     /* Use nearest sampler for pixel-perfect blit (no blur on text) */
     [enc setRenderPipelineState:g_blit_pipeline];
     [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
-    [enc setFragmentTexture:self.staticTexture atIndex:0];
+    [enc setFragmentTexture:scene.staticTexture atIndex:0];
     [enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   }
@@ -2407,11 +2581,10 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
           BOOL clipped = !NSIsEmptyRect (cr);
           if (clipped)
             {
-              CGSize dsz = self.metalLayer.drawableSize;
-              double scx = sz.width  > 0 ? dsz.width  / sz.width  : 1.0;
-              double scy = sz.height > 0 ? dsz.height / sz.height : 1.0;
               long tw = (long) drawable.texture.width;
               long th = (long) drawable.texture.height;
+              double scx = sz.width  > 0 ? tw / sz.width  : 1.0;
+              double scy = sz.height > 0 ? th / sz.height : 1.0;
               long cx0 = lround (NSMinX (cr) * scx);
               long cy0 = lround (NSMinY (cr) * scy);
               long cx1 = lround (NSMaxX (cr) * scx);
@@ -2436,7 +2609,6 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
           };
           [enc setRenderPipelineState:g_image_pipeline];
           [enc setVertexBytes:verts length:sizeof (verts) atIndex:0];
-          [enc setVertexBuffer:self.uniformBuffer offset:0 atIndex:1];
           [enc setFragmentTexture:vtex atIndex:0];
           [enc setFragmentSamplerState:g_sampler atIndex:0];
           [enc drawPrimitives:MTLPrimitiveTypeTriangle
@@ -2452,14 +2624,14 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
     }
 
   /* Buffer-switch crossfade: the old content fades out over the new.  */
-  if (self.transitionTexture && self.transitionDuration > 0)
+  fading = NO;
+  if (scene.transitionTexture && scene.transitionDuration > 0)
     {
-      float p = (float) ((CACurrentMediaTime () - self.transitionStart)
-                         / self.transitionDuration);
-      if (p >= 1.0f)
-        self.transitionTexture = nil;   /* done */
-      else
+      float p = (float) ((now - scene.transitionStart)
+                         / scene.transitionDuration);
+      if (p < 1.0f)
         {
+          fading = YES;
           float a = 1.0f - p;
           a = a * a * (3.0f - 2.0f * a);   /* smoothstep del fade-out */
           typedef struct { float x, y, u, v, al; } ImgVert;
@@ -2471,8 +2643,7 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
           [enc setRenderPipelineState:g_snapshot_pipeline];
           [enc setBlendColorRed:0 green:0 blue:0 alpha:a];
           [enc setVertexBytes:verts length:sizeof (verts) atIndex:0];
-          [enc setVertexBuffer:self.uniformBuffer offset:0 atIndex:1];
-          [enc setFragmentTexture:self.transitionTexture atIndex:0];
+          [enc setFragmentTexture:scene.transitionTexture atIndex:0];
           [enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
           [enc drawPrimitives:MTLPrimitiveTypeTriangle
                   vertexStart:0 vertexCount:6];
@@ -2480,37 +2651,27 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
     }
 
   /* Selected-window border.  */
-  if (self.borderWidth > 0 && !NSIsEmptyRect (self.borderRect))
+  if (scene.borderWidth > 0 && !NSIsEmptyRect (scene.borderRect))
     {
-      NSRect b = self.borderRect;
+      NSRect b = scene.borderRect;
       float x = NSMinX (b), y = NSMinY (b), w = NSWidth (b), h = NSHeight (b);
-      float t = MIN (self.borderWidth, MIN (w, h) / 2);
-      unsigned long c = self.borderColor;
+      float t = MIN (scene.borderWidth, MIN (w, h) / 2);
+      unsigned long c = scene.borderColor;
       float sw = sz.width, sh = sz.height;
       mtl_fill_rect_enc (enc, x, y, w, t, c, sw, sh);
       mtl_fill_rect_enc (enc, x, y + h - t, w, t, c, sw, sh);
       mtl_fill_rect_enc (enc, x, y + t, t, h - 2 * t, c, sw, sh);
       mtl_fill_rect_enc (enc, x + w - t, y + t, t, h - 2 * t, c, sw, sh);
-      [enc setVertexBuffer:self.uniformBuffer offset:0 atIndex:1];
     }
 
-  /* Animation overlay (cursor effects, trail, particles) is opt-in.  When off,
-     the cursor lives in the static texture (drawn by mtl_draw_window_cursor),
-     so the compositor only blits and presents.  This is what kills the stray
-     cyan cursor box drawn on top of text. */
-  if (anim && g_mtl_animations_enabled)
+  if (anim)
     {
       float cx = anim.cursorMode == MTL_CURSOR_SPRING ? anim.springX.pos : anim.curTargetX;
       float cy = anim.cursorMode == MTL_CURSOR_SPRING ? anim.springY.pos : anim.curTargetY;
       float cw = anim.curTargetW, ch = anim.curTargetH;
 
-      /* Real frame cursor color (fed by note_cursor); before the first
-         cursor draw, fall back to the frame's cursor color, not cyan. */
       float ccr, ccg, ccb;
-      unsigned long cc = anim.cursorColor;
-      if (!cc && self.emacsFrame)
-        cc = ns_color_to_pixel (FRAME_CURSOR_COLOR (self.emacsFrame));
-      unpack_color (cc ? cc : 0x88C0D0, &ccr, &ccg, &ccb);
+      unpack_color (anim.cursorColor, &ccr, &ccg, &ccb);
 
       /* 2. Torpedo trail (hidden together with the cursor body) */
       if (anim.cursorMode == MTL_CURSOR_TORPEDO && anim.trailCount > 0
@@ -2603,7 +2764,7 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
           };
           [enc setRenderPipelineState:g_blit_pipeline];
           [enc setVertexBytes:bv length:sizeof(bv) atIndex:0];
-          [enc setFragmentTexture:self.staticTexture atIndex:0];
+          [enc setFragmentTexture:scene.staticTexture atIndex:0];
           [enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
           [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
@@ -2654,9 +2815,102 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
 
   [enc endEncoding];
   [cmd presentDrawable:drawable];
+  [cmd commit];
+
+  dirty = NO;
+  wake = now + scene.interval;
 }
 
 @end
+
+/* Wait for mtl_comp_cond, for at most SECS seconds.  */
+static void
+mtl_comp_wait (double secs)
+{
+  if (isinf (secs))
+    pthread_cond_wait (&mtl_comp_cond, &mtl_comp_mutex);
+  else if (secs > 0)
+    {
+      struct timespec ts;
+      ts.tv_sec = (time_t) secs;
+      ts.tv_nsec = (long) ((secs - (double) ts.tv_sec) * 1e9);
+      pthread_cond_timedwait_relative_np (&mtl_comp_cond, &mtl_comp_mutex,
+                                          &ts);
+    }
+}
+
+static void *
+mtl_comp_run (void *arg)
+{
+  (void) arg;
+  pthread_setname_np ("gpu-compositor");
+  pthread_set_qos_class_self_np (QOS_CLASS_USER_INTERACTIVE, 0);
+
+  for (;;)
+    @autoreleasepool
+      {
+        pthread_mutex_lock (&mtl_comp_mutex);
+        double now = CACurrentMediaTime (), next = INFINITY;
+        MtlFrameData *fd = nil;
+        for (MtlFrameData *c in mtl_comp_frames)
+          {
+            double t = [c due];
+            if (t <= now)
+              {
+                fd = c;
+                break;
+              }
+            next = MIN (next, t);
+          }
+
+        if (!fd)
+          mtl_comp_wait (next - now);
+        else if ([fd changedAt:now])
+          {
+            /* Waiting for a drawable can take until the display's next
+               refresh: do it without the lock, and see what became of
+               the frame meanwhile.  */
+            [fd retain];
+            CAMetalLayer *layer = [fd.metalLayer retain];
+            pthread_mutex_unlock (&mtl_comp_mutex);
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            pthread_mutex_lock (&mtl_comp_mutex);
+            now = CACurrentMediaTime ();
+            if (!drawable)
+              [fd postponeUntil:now + MTL_PRESENT_STALE];
+            else if ([fd due] <= now)
+              [fd presentOn:drawable at:now];
+            /* The layer of a frame deleted meanwhile may have no other
+               owner left.  */
+            if ([mtl_comp_frames containsObject:fd])
+              [layer release];
+            else
+              dispatch_async (dispatch_get_main_queue (), ^{
+                [layer release];
+              });
+            [fd release];
+          }
+        pthread_mutex_unlock (&mtl_comp_mutex);
+      }
+  return NULL;
+}
+
+/* Have the compositor thread present FD from now on.  */
+static void
+mtl_comp_register (MtlFrameData *fd)
+{
+  pthread_mutex_lock (&mtl_comp_mutex);
+  if (!mtl_comp_frames)
+    {
+      mtl_comp_frames = [[NSMutableArray alloc] init];
+      pthread_t thread;
+      if (pthread_create (&thread, NULL, mtl_comp_run, NULL) != 0)
+        emacs_abort ();
+      pthread_detach (thread);
+    }
+  [mtl_comp_frames addObject:fd];
+  pthread_mutex_unlock (&mtl_comp_mutex);
+}
 
 /* -----------------------------------------------------------------------
    Inline image support — NSImage (EmacsImage) → MTLTexture
@@ -3031,7 +3285,17 @@ mtl_drv_end_frame (struct frame *f, bool present_p)
 static void
 mtl_drv_present (struct frame *f)
 {
-  [mtl_get_frame_data (f) compositeToScreen];
+  [mtl_get_frame_data (f) requestPresent];
+}
+
+static void
+mtl_drv_present_later (struct frame *f)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  [NSObject cancelPreviousPerformRequestsWithTarget:fd
+                                           selector:@selector (presentHeld)
+                                             object:nil];
+  [fd performSelector:@selector (presentHeld) withObject:nil afterDelay:0];
 }
 
 static bool
@@ -3307,44 +3571,23 @@ mtl_drv_cursor_color (struct frame *f)
   return ns_color_to_pixel (FRAME_CURSOR_COLOR (f));
 }
 
-/* Feed the animator; report whether an animated overlay draws the cursor
-   (the policy then skips the static one to avoid doubling).  */
+/* Note the cursor for the cursor effects; report whether an animated
+   overlay draws it (the policy then skips the static one to avoid
+   doubling).  W or H <= 0 stands for no cursor to show.  */
 static bool
 mtl_drv_note_cursor (struct frame *f, int x, int y, int w, int h,
                      unsigned long color)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd || !g_mtl_animations_enabled || !fd.animator)
+  if (!fd || !g_mtl_animations_enabled)
     return false;
-  /* W/H <= 0: blink-off phase.  Hide the overlay cursor and show the
-     change; effects in flight keep animating via the pump.  */
-  if (w <= 0 || h <= 0)
-    {
-      if (!fd.animator.cursorHidden)
-        {
-          fd.animator.cursorHidden = YES;
-          if (!fd.encoder)
-            [fd compositeToScreen];
-        }
-      return true;
-    }
-  fd.animator.cursorHidden = NO;
-  /* The top byte marks the color as set, so black (0) is not taken for
-     "no color yet" by the compositor.  */
-  fd.animator.cursorColor = color | 0xFF000000;
-  [fd.animator setCursorX:x y:y width:w height:h];
-  /* Cursor-only motion takes redisplay's fast path: no render cycle gets
-     opened, so nothing would present the moved overlay (the display link
-     does not fire while Emacs idles).  Composite now so the cursor is
-     never left painted at its old position. */
-  if (!fd.encoder)
-    [fd compositeToScreen];
+  [fd noteCursorX:x y:y width:w height:h color:color];
   /* Only the modes that ANIMATE the cursor body draw it in the overlay;
      for the burst modes (sonicboom/ripple/pixiedust) the policy keeps
      drawing the proper static cursor (inverted glyph) and the overlay
      adds just the effects -- a solid overlay body would hide the
      character under the cursor.  */
-  MtlCursorMode mode = fd.animator.cursorMode;
+  MtlCursorMode mode = g_mtl_cursor_mode;
   return (mode == MTL_CURSOR_SPRING || mode == MTL_CURSOR_TORPEDO
           || mode == MTL_CURSOR_HOLLOW || mode == MTL_CURSOR_BEAM);
 }
@@ -3356,6 +3599,7 @@ static struct gfx_driver mtl_gfx_driver =
   .begin_frame          = mtl_drv_begin_frame,
   .end_frame            = mtl_drv_end_frame,
   .present              = mtl_drv_present,
+  .present_later        = mtl_drv_present_later,
   .in_cycle             = mtl_drv_in_cycle,
   .pending_present      = mtl_drv_pending_present,
   .clip_to_glyph_string = mtl_drv_clip_to_glyph_string,
@@ -3388,23 +3632,15 @@ static struct gfx_driver mtl_gfx_driver =
 static void (*mtl_orig_delete_frame_hook) (struct frame *) = NULL;
 static void mtl_detach_resize_observer (NSView *view);
 
-/* Tear down F's Metal state before the platform destroys the frame: the
-   animator's display link and any scheduled present outlive the frame
-   otherwise and would touch it after it is freed.  */
+/* Tear down F's Metal state before the platform destroys the frame, so
+   that the compositor thread stops presenting it.  */
 static void
 mtl_delete_frame (struct frame *f)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (fd)
     {
-      [fd.animator stopAnimating];
-      fd.animator.emacsFrame = NULL;
-      if (fd.videoPlayer)
-        {
-          [fd.videoPlayer shutdown];
-          fd.videoPlayer = nil;
-        }
-      fd.emacsFrame = NULL;
+      [fd invalidate];
       mtl_detach_resize_observer (FRAME_NS_VIEW (f));
       gfx_free_frame_state (f);
       objc_setAssociatedObject (FRAME_NS_VIEW (f), &mtl_frame_key, nil,
@@ -3458,6 +3694,17 @@ mtl_set_horizontal_scroll_bar (struct window *window,
    Inline video API (called from mtlfns.m).
    --------------------------------------------------------------------------- */
 
+/* Make VP, which may be nil, the video player of FD.  */
+static void
+mtl_set_video (MtlFrameData *fd, MtlVideoPlayer *vp)
+{
+  pthread_mutex_lock (&mtl_comp_mutex);
+  [fd.videoPlayer shutdown];
+  fd.videoPlayer = vp;
+  pthread_mutex_unlock (&mtl_comp_mutex);
+  [fd requestPresent];
+}
+
 bool
 mtl_video_open (struct frame *f, const char *path, int x, int y,
                 int w, int h, bool loop)
@@ -3466,10 +3713,7 @@ mtl_video_open (struct frame *f, const char *path, int x, int y,
   if (!fd) return false;
 
   if (fd.videoPlayer)
-    {
-      [fd.videoPlayer shutdown];
-      fd.videoPlayer = nil;
-    }
+    mtl_set_video (fd, nil);
 
   NSString *ns_path = [NSString stringWithUTF8String:path];
   if (!ns_path) return false;
@@ -3488,11 +3732,8 @@ mtl_video_open (struct frame *f, const char *path, int x, int y,
                                    rect:NSMakeRect (x, y, w, h)
                                    loop:loop];
   if (!vp) return false;
-  fd.videoPlayer = vp;
+  mtl_set_video (fd, vp);
   [vp release];
-
-  /* The animator's CADisplayLink drives presents during playback. */
-  [fd.animator startAnimating];
   return true;
 }
 
@@ -3501,11 +3742,7 @@ mtl_video_close (struct frame *f)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (!fd || !fd.videoPlayer) return false;
-  [fd.videoPlayer shutdown];
-  fd.videoPlayer = nil;
-  if (!g_mtl_animations_enabled)
-    [fd.animator stopAnimating];
-  [fd compositeToScreen];   /* repaint without the overlay */
+  mtl_set_video (fd, nil);
   return true;
 }
 
@@ -3518,6 +3755,9 @@ mtl_video_set_paused (struct frame *f, bool paused)
     [fd.videoPlayer.player pause];
   else
     [fd.videoPlayer.player play];
+  fd.videoPlayer.playing = !paused;
+  /* Have the compositor thread notice.  */
+  [fd requestPresent];
   return true;
 }
 
@@ -3526,7 +3766,14 @@ mtl_video_set_rect (struct frame *f, int x, int y, int w, int h)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (!fd || !fd.videoPlayer) return false;
-  fd.videoPlayer.rect = NSMakeRect (x, y, w, h);
+  NSRect r = NSMakeRect (x, y, w, h);
+  if (!NSEqualRects (r, fd.videoPlayer.rect))
+    {
+      pthread_mutex_lock (&mtl_comp_mutex);
+      fd.videoPlayer.rect = r;
+      pthread_mutex_unlock (&mtl_comp_mutex);
+      [fd requestPresent];
+    }
   return true;
 }
 
@@ -3535,7 +3782,14 @@ mtl_video_set_clip (struct frame *f, int x, int y, int w, int h)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (!fd || !fd.videoPlayer) return false;
-  fd.videoPlayer.clipRect = NSMakeRect (x, y, w, h);
+  NSRect r = NSMakeRect (x, y, w, h);
+  if (!NSEqualRects (r, fd.videoPlayer.clipRect))
+    {
+      pthread_mutex_lock (&mtl_comp_mutex);
+      fd.videoPlayer.clipRect = r;
+      pthread_mutex_unlock (&mtl_comp_mutex);
+      [fd requestPresent];
+    }
   return true;
 }
 
@@ -3578,8 +3832,7 @@ mtl_video_seek (struct frame *f, double secs)
      (and expensive) frame-accurate seek on every drag step. */
   CMTime tol = CMTimeMakeWithSeconds (0.05, NSEC_PER_SEC);
   [fd.videoPlayer.player seekToTime:t toleranceBefore:tol toleranceAfter:tol];
-  if (!fd.encoder)
-    [fd compositeToScreen];   /* show the seeked frame immediately */
+  [fd requestPresent];
   return true;
 }
 
@@ -3616,7 +3869,8 @@ bool
 mtl_transition_start (struct frame *f, float duration)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd || !fd.staticTexture || fd.encoder || duration <= 0)
+  if (!fd || !fd.staticTexture || fd.encoder || duration <= 0
+      || gfx_blank_p (f))
     return false;
 
   id<MTLTexture> src = fd.staticTexture;
@@ -3650,17 +3904,10 @@ mtl_transition_start (struct frame *f, float duration)
   return true;
 }
 
-/* Present a fresh composite if a video is active.  Called from a Lisp-level
-   timer (mtl.el): Emacs's event loop starves the CADisplayLink while idle,
-   so Lisp timers are what reliably drives playback presents. */
 bool
-mtl_video_tick (struct frame *f)
+mtl_transition_active_p (struct frame *f)
 {
-  MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd || !fd.videoPlayer) return false;
-  if (mtl_video_present_due (fd) && !fd.encoder)
-    [fd compositeToScreen];
-  return true;
+  return [mtl_get_frame_data (f) transitionActive];
 }
 
 /* -----------------------------------------------------------------------
@@ -3781,12 +4028,8 @@ mtl_update_window_border (struct frame *f, bool force)
   if (NSEqualRects (r, fd.borderRect) && (!force || NSIsEmptyRect (r)))
     return;
   fd.borderRect = r;
-  if (FRAME_VISIBLE_P (f) && !fd.encoder)
-    {
-      block_input ();
-      [fd compositeToScreen];
-      unblock_input ();
-    }
+  if (FRAME_VISIBLE_P (f))
+    [fd requestPresent];
 }
 
 /* Echo area updates also run outside of redisplay, where the selected
