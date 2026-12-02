@@ -267,6 +267,7 @@ The NS backend still handles events, menus, and scrollbars."
                     #'gpu--update-window-border)
       (add-hook 'enable-theme-functions #'gpu--update-window-border)
       (add-hook 'disable-theme-functions #'gpu--update-window-border)
+      (gpu--update-window-dim)
       (gpu--update-window-border))
     ;; Cursor effects, scroll easing and the animation layer; apply only
     ;; when the backend exposes their primitives (Metal and OpenGL both do).
@@ -409,6 +410,43 @@ The value is either a color name or a face whose foreground is used."
   :initialize #'custom-initialize-default
   :set #'gpu--set-window-border
   :group 'gpu)
+
+(declare-function gpu-window-dim "mtlfns.m" (opacity &optional color))
+
+(defun gpu--set-window-dim (symbol value)
+  "Set SYMBOL to VALUE and update the dimming of the other windows."
+  (set-default symbol value)
+  (gpu--update-window-dim))
+
+(defcustom gpu-inactive-window-dim nil
+  "How much to dim the windows other than the selected one, or nil.
+A number between 0.0 and 1.0: the opacity of an overlay on those
+windows, whose color is `gpu-inactive-window-dim-color'.  On a
+translucent frame it also makes them more opaque.  Only the frame that
+has the input focus is dimmed, and its minibuffer window never is."
+  :type '(choice (const :tag "No dimming" nil)
+                 (number :tag "Opacity"))
+  :initialize #'custom-initialize-default
+  :set #'gpu--set-window-dim
+  :group 'gpu)
+
+(defcustom gpu-inactive-window-dim-color nil
+  "Color of the overlay that dims the windows other than the selected one.
+If nil, it is the frame's background color, which fades the contents of
+those windows toward the background.  A color name such as \"black\"
+gives an overlay of that color.  See `gpu-inactive-window-dim'."
+  :type '(choice (const :tag "Frame background" nil)
+                 (color :tag "Color"))
+  :initialize #'custom-initialize-default
+  :set #'gpu--set-window-dim
+  :group 'gpu)
+
+(defun gpu--update-window-dim ()
+  "Apply the window dimming options."
+  (when (fboundp 'gpu-window-dim)
+    (with-demoted-errors "GPU window dim: %S"
+      (gpu-window-dim gpu-inactive-window-dim
+                      gpu-inactive-window-dim-color))))
 
 (defun gpu--update-window-border (&rest _)
   "Apply the selected-window border options to all GPU frames."
