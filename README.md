@@ -73,6 +73,7 @@ Generate the patch from a checkout of this branch:
 
 ```sh
 git diff $(git merge-base master dmacs) dmacs -- . ':(exclude)README.md' \
+  ':(exclude)AGENTS.md' ':(exclude)CLAUDE.md' \
   > ~/.config/emacs-plus/dmacs-emacs-32.patch
 shasum -a 256 ~/.config/emacs-plus/dmacs-emacs-32.patch
 ```
