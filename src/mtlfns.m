@@ -707,6 +707,12 @@ syms_of_mtlfns (void)
   DEFSYM (Qns_alpha_glyphs, "ns-alpha-glyphs");
   DEFSYM (Qns_alpha_fringe, "ns-alpha-fringe");
   DEFSYM (Qns_background_blur, "ns-background-blur");
+
+  DEFVAR_BOOL ("gpu-builtin-box-drawing", gpu_builtin_box_drawing,
+    doc: /* Non-nil means the GPU backend draws box-drawing characters itself.
+They then fill their character cell instead of showing the font's glyph.
+This is a user option of gpu.el, whose documentation has the details.  */);
+  gpu_builtin_box_drawing = true;
 }
 
 #endif /* HAVE_MTL */
