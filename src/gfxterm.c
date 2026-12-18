@@ -829,6 +829,73 @@ gfx_draw_glyph_string_background (struct glyph_string *s)
   s->background_filled_p = true;
 }
 
+/* Whether PAD, the glyph after G in its row, is the stretch glyph that
+   redisplay appends to buffer text, with the position of G, to fill
+   up the `min-width' of a `display' property.  */
+static bool
+gfx_min_width_padding_p (struct glyph *g, struct glyph *pad)
+{
+  return (pad->type == STRETCH_GLYPH
+          && pad->charpos == g->charpos
+          && BUFFERP (pad->object)
+          && EQ (pad->object, g->object));
+}
+
+/* Return the padding of G, a glyph of ROW's AREA, if it is part of the
+   cell of G's sprite, else NULL.  Padding narrower than half the glyph
+   fills up a cell, which is how a terminal emulator fits a glyph from
+   another font into its grid.  Wider padding is spacing, for example
+   in a slot of two cells.  A box line between the two ends the
+   cell.  */
+static struct glyph *
+gfx_sprite_padding (struct glyph_row *row, enum glyph_row_area area,
+                    struct glyph *g)
+{
+  struct glyph *pad = g + 1;
+  return (pad < row->glyphs[area] + row->used[area]
+          && gfx_min_width_padding_p (g, pad)
+          && 2 * pad->pixel_width < g->pixel_width
+          && !g->right_box_line_p && !pad->left_box_line_p
+          ? pad : NULL);
+}
+
+/* Draw the sprite of the character glyph G (see gfxsprite.c) in color
+   FG and return true, or return false if the driver draws none.  G is
+   a glyph of S's row, X its left edge and FACE the face it is drawn
+   in.  The cell is as high as the background of G's string, the row
+   without the horizontal lines of FACE's box, and as wide as G without
+   a vertical box line, plus its padding (see gfx_sprite_padding).  S
+   is the string of G or the string of that padding, and draws the
+   columns of the cell that belong to its own glyph.  */
+static bool
+gfx_draw_sprite (struct glyph_string *s, struct glyph *g, int x,
+                 struct face *face, unsigned long fg)
+{
+  struct frame *f = s->f;
+  int box_h = face ? max (face->box_horizontal_line_width, 0) : 0;
+  int box_v = (face && face->box != FACE_NO_BOX)
+              ? max (face->box_vertical_line_width, 0) : 0;
+  int left = g->left_box_line_p ? box_v : 0;
+  int right = g->right_box_line_p ? box_v : 0;
+  struct glyph *pad = gfx_sprite_padding (s->row, s->area, g);
+
+  if (pad && s->first_glyph == pad)
+    gfx_drv->clip_to_columns (f, x + g->pixel_width, pad->pixel_width);
+  else if (pad)
+    gfx_drv->clip_to_columns (f, x, g->pixel_width);
+
+  bool drawn
+    = gfx_drv->draw_sprite (f, g->u.ch, x + left, s->y + box_h,
+                            g->pixel_width - left - right
+                            + (pad ? pad->pixel_width : 0),
+                            s->height - 2 * box_h, fg);
+  if (drawn)
+    mtl_dgs_drawn_count++;
+  if (pad)
+    gfx_drv->clip_to_glyph_string (s);
+  return drawn;
+}
+
 /* Draw the outline of a rectangle in COLOR, with lines LINE_WIDTH
    pixels wide inside of it.  */
 static void
@@ -844,9 +911,11 @@ gfx_draw_outline (struct frame *f, int x, int y, int width, int height,
   gfx_drv->fill_rect (f, x + width - t, y, t, height, color);
 }
 
-/* Draw the characters of S in the color FG.  */
+/* Draw the characters of S in the color FG.  OVERHANG_P means to draw
+   only what can reach out of the area of S.  */
 static void
-gfx_draw_char_glyph_string (struct glyph_string *s, unsigned long fg)
+gfx_draw_char_glyph_string (struct glyph_string *s, unsigned long fg,
+                            bool overhang_p)
 {
   struct face *face = s->face;
   /* A left box line is part of the first glyph's cell; the glyph
@@ -878,14 +947,23 @@ gfx_draw_char_glyph_string (struct glyph_string *s, unsigned long fg)
      across the line.  Keeping integer pen positions also makes the
      1:1 blit pixel-crisp.  */
   int pen_x = s->x;
+  /* Characters that have a sprite are drawn from their cell
+     instead of from the font (see gfx_draw_sprite).  Raised or
+     lowered text keeps the font's glyphs.  */
+  bool sprites = gpu_builtin_box_drawing && s->first_glyph->voffset == 0;
 
   for (int i = 0; i < s->nchars; i++)
     {
+      struct glyph *g = &s->first_glyph[i];
+      bool sprite = (sprites && gfx_sprite_p (g->u.ch)
+                     && (overhang_p
+                         || gfx_draw_sprite (s, g, pen_x, face, fg)));
       /* char2b contains GLYPH IDs for the font backend -- NOT
          Unicode codepoints.  */
-      gfx_draw_font_glyph (s, sfont, color_font, s->char2b[i],
-                           pen_x + (i == 0 ? left_box : 0), s->ybase, fg);
-      pen_x += s->first_glyph[i].pixel_width;
+      if (!sprite)
+        gfx_draw_font_glyph (s, sfont, color_font, s->char2b[i],
+                             pen_x + (i == 0 ? left_box : 0), s->ybase, fg);
+      pen_x += g->pixel_width;
     }
 }
 
@@ -903,7 +981,7 @@ gfx_draw_overhang (struct glyph_string *s, struct glyph_string *other)
   if (other->hl == DRAW_CURSOR)
     gfx_cursor_colors (other, &fg, &bg);
   if (other->first_glyph->type == CHAR_GLYPH)
-    gfx_draw_char_glyph_string (other, fg);
+    gfx_draw_char_glyph_string (other, fg, true);
   else if (other->first_glyph->type == COMPOSITE_GLYPH)
     gfx_draw_composite_glyph_string (other, fg);
   other->hl = hl;
@@ -932,18 +1010,15 @@ gfx_draw_text_decoration (struct glyph_string *s, unsigned long fg)
      otherwise swallow it (NS checks wave first too).  */
   if (face && face->underline == FACE_UNDERLINE_WAVE)
     {
-      /* Zigzag wave matching ns_draw_underwave: wave_height 3,
-         wave_length 2, drawn at ybase..ybase+2 (y = ybase - wave_height
-         + 3).  One 1px cell per column following the triangle pattern
-         0,1,2,1; indexing by the absolute column keeps the wave
-         continuous across adjacent strings, like NS's a.x = x - (x % dx)
-         phase anchoring.  */
+      /* The zigzag of ns_draw_underwave: 3 pixels high from the
+         baseline down, repeating every 4 pixels of the frame's x axis,
+         which keeps it continuous across glyph strings.  */
       unsigned long uc = face->underline_defaulted_p
                          ? fg : face->underline_color;
-      static const int wave[4] = {0, 1, 2, 1};
-      int wy = s->ybase;
-      for (int cx = x; cx < x + width; cx++)
-        gfx_drv->fill_rect (s->f, cx, wy + wave[cx & 3], 1, 1, uc);
+      gfx_drv->clip_to_columns (f, x, width);
+      for (int cx = x - (x % 4 + 4) % 4; cx < x + width; cx += 4)
+        gfx_drv->draw_sprite (f, GFX_SPRITE_UNDERWAVE, cx, s->ybase, 4, 3, uc);
+      gfx_drv->clip_to_glyph_string (s);
     }
   else if (face && face->underline >= FACE_UNDERLINE_SINGLE)
     {
@@ -1124,9 +1199,24 @@ gfx_draw_glyph_string_impl (struct glyph_string *s)
     gfx_draw_glyph_string_box (s);
 
   /* Stretch glyphs have no text, but still get the decorations below
-     (e.g. an underlined :extend face filling to the line end).  */
+     (e.g. an underlined :extend face filling to the line end).  One
+     that pads a character to the cell of its sprite shows its columns
+     of that sprite.  */
   if (s->first_glyph->type == STRETCH_GLYPH)
-    ;
+    {
+      struct glyph *g = (s->first_glyph > s->row->glyphs[s->area]
+                         ? s->first_glyph - 1 : NULL);
+      if (g && gpu_builtin_box_drawing
+          && g->type == CHAR_GLYPH && g->voffset == 0
+          && gfx_sprite_p (g->u.ch)
+          && gfx_sprite_padding (s->row, s->area, g))
+        {
+          struct face *gface = (s->hl == DRAW_MOUSE_FACE ? face
+                                : FACE_FROM_ID_OR_NULL (f, g->face_id));
+          gfx_draw_sprite (s, g, s->x - g->pixel_width, gface,
+                           gface ? gface->foreground : fg);
+        }
+    }
   else if (s->first_glyph->type == COMPOSITE_GLYPH)
     {
       /* Combining accents, ligatures, shaped scripts.  */
@@ -1142,7 +1232,7 @@ gfx_draw_glyph_string_impl (struct glyph_string *s)
       return;
     }
   else
-    gfx_draw_char_glyph_string (s, fg);
+    gfx_draw_char_glyph_string (s, fg, false);
 
   gfx_draw_text_decoration (s, fg);
 }
@@ -1237,6 +1327,41 @@ gfx_draw_glyph_string (struct glyph_string *s)
       gfx_draw_glyph_string_clipped (s);
       gfx_drv->end_frame (s->f, false);
       gfx_drv->present_later (s->f);
+    }
+}
+
+/* Write LEN glyphs of UPDATED_ROW's UPDATED_AREA from START, like
+   gui_write_glyphs.  A glyph and its `min-width' padding are written
+   together: each of the two shows a part of the glyph's sprite, which
+   depends on both (see gfx_sprite_padding).  */
+void
+gfx_write_glyphs (struct window *w, struct glyph_row *updated_row,
+                  struct glyph *start, enum glyph_row_area updated_area,
+                  int len)
+{
+  struct glyph *first = updated_row->glyphs[updated_area];
+  struct glyph *end = first + updated_row->used[updated_area];
+  bool pairs = (gpu_builtin_box_drawing && len > 0
+                && gfx_ready (XFRAME (w->frame)));
+  bool before = (pairs && start > first
+                 && gfx_min_width_padding_p (start - 1, start));
+  bool after = (pairs && start + len < end
+                && gfx_min_width_padding_p (start + len - 1, start + len));
+  int hpos = w->output_cursor.hpos + len;
+  int x = w->output_cursor.x;
+
+  if (before)
+    w->output_cursor.x -= start[-1].pixel_width;
+  gui_write_glyphs (w, updated_row, start - before, updated_area,
+                    len + before + after);
+  w->output_cursor.hpos = hpos;
+  if (after)
+    {
+      /* gui_write_glyphs left the cursor behind the padding, whose
+         string can extend to the end of the line.  */
+      for (int i = 0; i < len; i++)
+        x += start[i].pixel_width;
+      w->output_cursor.x = x;
     }
 }
 

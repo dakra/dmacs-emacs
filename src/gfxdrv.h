@@ -151,6 +151,13 @@ struct gfx_driver
                             unsigned int glyph_id, float x, float ybase);
   /* Pre-rasterize the printable ASCII of F's default face.  */
   void (*warm_glyph_cache) (struct frame *f);
+  /* Draw the sprite C, a character for which gfx_sprite_p holds or
+     GFX_SPRITE_UNDERWAVE, over the cell (X, Y, W, H) in COLOR.  The
+     driver rasterizes it with gfx_sprite_render at the cell's size in
+     device pixels and caches it.  Returns false, having drawn nothing,
+     when it cannot.  */
+  bool (*draw_sprite) (struct frame *f, int c, int x, int y, int w, int h,
+                       unsigned long color);
 
   /* --- Images --- */
   /* Cached texture for IMG; W and H receive the size of the whole image
@@ -230,6 +237,9 @@ extern struct gfx_fallback_fns gfx_fallback;
    ----------------------------------------------------------------------- */
 
 extern void gfx_draw_glyph_string (struct glyph_string *s);
+extern void gfx_write_glyphs (struct window *w, struct glyph_row *updated_row,
+                              struct glyph *start,
+                              enum glyph_row_area updated_area, int len);
 extern void gfx_clear_frame (struct frame *f);
 extern void gfx_clear_frame_area (struct frame *f, int x, int y,
                                   int width, int height);
@@ -262,6 +272,15 @@ extern void gfx_compute_glyph_string_overhangs (struct glyph_string *s);
 extern void gfx_shift_glyphs_for_insert (struct frame *f, int x, int y,
                                          int w, int h, int by);
 extern void gfx_warm_glyph_cache (struct frame *f);
+
+/* Characters drawn from their cell instead of from a font
+   (gfxsprite.c).  */
+extern bool gfx_sprite_p (int c);
+extern void gfx_sprite_render (int c, int w, int h, unsigned char *px);
+
+/* The sprite of one period of a wavy underline, for a cell of 4 by 3
+   pixels of the frame.  Its code lies above the character codes.  */
+enum { GFX_SPRITE_UNDERWAVE = 0x400000 };
 
 /* Queue a rect to be cleared to the frame background at the start of the
    next render cycle (scroll-bar gutters: their hooks run in the layout

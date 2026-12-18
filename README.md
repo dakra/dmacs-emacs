@@ -388,6 +388,15 @@ In order, oldest first:
 - **Metal: remove the scroll easing options**:
   `gpu-scroll-easing`, `gpu-scroll-duration` and `gpu-set-scroll` had
   no effect and are gone.
+- **Metal: draw box-drawing characters from their cell**:
+  box-drawing characters, block elements, braille patterns and the
+  powerline separators are drawn by the backend to fill their character
+  cell, so lines and blocks join across cells and lines whatever the
+  font and the line spacing.  A character that a `min-width` display
+  property pads, as terminal emulators do for the glyph of a fallback
+  font, fills the padded cell.  `gpu-builtin-box-drawing` turns this
+  off.  Wavy underlines are drawn by the same rasterizer, as the
+  zigzag that NS strokes.
 
 ## Building
 
@@ -522,6 +531,12 @@ Windows and frames:
 
 The border and the dimming appear only in the frame that has the input
 focus.
+
+Text:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `gpu-builtin-box-drawing` | `t` | Whether the backend draws box-drawing characters, block elements, braille patterns and powerline separators itself.  If nil, they come from the font. |
 
 Video files open in `gpu-video-mode`, which plays them in the buffer:
 
