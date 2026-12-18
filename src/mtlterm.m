@@ -308,8 +308,6 @@ static void mtl_atlas_reset (void);
 
 /* Global animation configuration (Lisp-configurable) */
 MtlCursorMode   g_mtl_cursor_mode    = MTL_CURSOR_BLOCK;
-MtlScrollEasing g_mtl_scroll_easing  = MTL_EASE_OUT_QUAD;
-float           g_mtl_scroll_duration = 0.15f;
 NSUInteger      g_mtl_trail_len       = 20;
 /* Smear mode: seconds the trailing edge takes to (nearly) catch up
    after a move of 100 pixels or more.  */
@@ -1157,22 +1155,6 @@ spring_update (MtlSpring1D *s, float target, float dt)
   s->vel = (c2 - omega * (c1 + c2 * dt)) * e;
 }
 
-static float
-easing_apply (MtlScrollEasing mode, float t)
-{
-  t = fmaxf (0.0f, fminf (1.0f, t));
-  switch (mode) {
-    case MTL_EASE_LINEAR:       return t;
-    case MTL_EASE_OUT_QUAD:     return 1.0f - (1.0f-t)*(1.0f-t);
-    case MTL_EASE_OUT_CUBIC:    return 1.0f - (1.0f-t)*(1.0f-t)*(1.0f-t);
-    case MTL_EASE_IN_OUT_CUBIC: {
-      float v = t < 0.5f ? 4*t*t*t : 1.0f - powf(-2*t+2,3)/2.0f;
-      return v;
-    }
-    default: return 1.0f - (1.0f-t)*(1.0f-t); /* default OutQuad */
-  }
-}
-
 /* Sequence tracing for present-flow debugging (MTL_LOG_SEQ=1). */
 static BOOL
 mtl_log_seq_p (void)
@@ -1293,7 +1275,6 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
   self = [super init];
   if (!self) return nil;
   self.cursorMode    = g_mtl_cursor_mode;
-  self.scrollEasing  = g_mtl_scroll_easing;
   self.nParticles    = 0;
   self.trailHead     = 0;
   self.trailCount    = 0;
@@ -1399,14 +1380,6 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
         smearTau[i] = tau * (0.5f + 0.5f * -dot);
     }
   self.smearActive = !snap;
-}
-
-- (void)beginScrollBy:(float)pixels
-{
-  self.scrollOffset   += pixels;   /* accumulate */
-  self.scrollTarget    = 0.0f;     /* want to return to 0 */
-  self.scrollStartTime = CACurrentMediaTime();
-  self.scrollDuration  = g_mtl_scroll_duration;
 }
 
 - (void)spawnParticlesAtX:(float)px y:(float)py
@@ -1521,17 +1494,6 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
         }
       self.nParticles = alive;
       if (alive > 0) active = YES;
-    }
-
-  /* Update scroll animation */
-  if (fabsf (self.scrollOffset) > 0.5f)
-    {
-      CFTimeInterval now = CACurrentMediaTime();
-      float t = (float)((now - self.scrollStartTime) / self.scrollDuration);
-      float eased = easing_apply (self.scrollEasing, t);
-      self.scrollOffset = self.scrollOffset * (1.0f - eased);
-      if (fabsf (self.scrollOffset) < 0.5f) self.scrollOffset = 0.0f;
-      active = YES;
     }
 
   return active;

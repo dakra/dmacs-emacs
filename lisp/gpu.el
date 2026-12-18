@@ -21,7 +21,7 @@
 ;; display backend (emacs-gpu).
 ;;
 ;; The Metal backend replaces CoreGraphics rendering with Apple Metal
-;; for GPU-accelerated text, cursor animations, and scroll effects.
+;; for GPU-accelerated text and cursor animations.
 ;;
 ;; Usage:
 ;;
@@ -30,9 +30,6 @@
 ;;
 ;;   ;; Configure cursor animation
 ;;   (setq gpu-cursor-animation 'spring)  ;; or 'torpedo, 'pixiedust, etc.
-;;
-;;   ;; Configure scroll easing
-;;   (setq gpu-scroll-easing 'ease-out-quad)
 ;;
 ;; Cursor modes:
 ;;   block       Static filled rectangle (fastest, default)
@@ -44,14 +41,6 @@
 ;;   hollow      Outline box
 ;;   beam        Thin vertical bar
 ;;   smear       Stretches from the old cell into the new one
-;;
-;; Scroll easing:
-;;   none         Instant jump
-;;   linear       Constant speed
-;;   ease-out-quad Decelerate (default)
-;;   ease-out-cubic Stronger deceleration
-;;   spring        Spring physics
-;;   ease-in-out-cubic S-curve
 
 ;;; Code:
 
@@ -62,8 +51,6 @@
 (declare-function gpu-device-name "mtlfns.m" ())
 (declare-function gpu-enable-for-frame "mtlfns.m" (frame))
 (declare-function gpu-cursor-mode "mtlfns.m" (mode))
-(declare-function gpu-scroll-effect "mtlfns.m" (effect))
-(declare-function gpu-scroll-duration "mtlfns.m" (duration))
 (declare-function gpu-trail-length "mtlfns.m" (length))
 (declare-function gpu-animations "mtlfns.m" (&optional enable))
 (declare-function gpu-animation-status "mtlfns.m" ())
@@ -90,17 +77,6 @@
     ('beam     7)
     ('smear    8)
     (_ 1)))
-
-(defun gpu--scroll-easing-number (easing)
-  "Convert EASING symbol to integer for `gpu-scroll-effect'."
-  (pcase easing
-    ('none            0)
-    ('linear          1)
-    ('ease-out-quad   2)
-    ('ease-out-cubic  3)
-    ('spring          4)
-    ('ease-in-out-cubic 5)
-    (_ 2)))
 
 ;; Old names (pre-0.2) for the customs defined below.
 (define-obsolete-variable-alias 'mtl-animations-enabled 'gpu-animations-enabled "0.2")
@@ -139,24 +115,6 @@ Possible values:
          ;; runtime, not only on the next `gpu-enable'.
          (when (fboundp 'gpu-cursor-mode)
            (gpu-cursor-mode (gpu--cursor-mode-number val))))
-  :group 'gpu)
-
-(defcustom gpu-scroll-easing 'ease-out-quad
-  "Scroll animation easing for the Metal GPU backend."
-  :type '(choice (const :tag "None (instant)" none)
-                 (const :tag "Linear" linear)
-                 (const :tag "Ease out quad (default)" ease-out-quad)
-                 (const :tag "Ease out cubic" ease-out-cubic)
-                 (const :tag "Spring" spring)
-                 (const :tag "Ease in-out cubic" ease-in-out-cubic))
-  :set #'set-default
-  :group 'gpu)
-
-(defcustom gpu-scroll-duration 0.15
-  "Scroll animation duration in seconds (0.0 to 2.0).
-Lower values are snappier; higher values are more fluid."
-  :type 'float
-  :set #'set-default
   :group 'gpu)
 
 (defcustom gpu-trail-length 20
@@ -269,12 +227,9 @@ The NS backend still handles events, menus, and scrollbars."
       (add-hook 'disable-theme-functions #'gpu--update-window-border)
       (gpu--update-window-dim)
       (gpu--update-window-border))
-    ;; Cursor effects, scroll easing and the animation layer; apply only
-    ;; when the backend exposes their primitives (Metal and OpenGL both do).
+    ;; Cursor effects and the animation layer.
     (when (fboundp 'gpu-cursor-mode)
       (gpu-cursor-mode (gpu--cursor-mode-number gpu-cursor-animation))
-      (gpu-scroll-effect (gpu--scroll-easing-number gpu-scroll-easing))
-      (gpu-scroll-duration gpu-scroll-duration)
       (gpu-trail-length gpu-trail-length)
       (when (fboundp 'gpu-smear-duration)
         (gpu-smear-duration gpu-cursor-smear-duration))
@@ -301,15 +256,12 @@ The NS backend still handles events, menus, and scrollbars."
     (if (not (gpu-backend-p))
         (message "GPU backend not available on this system")
       (let ((status (gpu-animation-status)))
-        (message "Metal GPU: %s | Animations: %s | Cursor: %s | Scroll: %s (%.2fs)"
+        (message "Metal GPU: %s | Animations: %s | Cursor: %s"
                  (gpu-device-name)
                  (if (cdr (assq 'animations status)) "on" "off")
                  (nth (cdr (assq 'cursor-mode status))
                       '(block spring torpedo sonicboom ripple pixiedust hollow beam
-                         smear))
-                 (nth (cdr (assq 'scroll-easing status))
-                      '(none linear ease-out-quad ease-out-cubic spring ease-in-out-cubic))
-                 (cdr (assq 'scroll-duration status)))))))
+                         smear)))))))
 
 ;;;###autoload
 (defun gpu-set-cursor (mode)
@@ -322,16 +274,6 @@ The NS backend still handles events, menus, and scrollbars."
                                   nil t))))
   (setopt gpu-cursor-animation mode)
   (message "GPU cursor mode: %s" mode))
-
-;;;###autoload
-(defun gpu-set-scroll (easing)
-  "Interactively set scroll EASING."
-  (interactive
-   (list (intern (completing-read "Scroll easing: "
-                                  '("none" "linear" "ease-out-quad"
-                                    "ease-out-cubic" "spring" "ease-in-out-cubic")
-                                  nil t))))
-  (setopt gpu-scroll-easing easing))
 
 ;; ---------------------------------------------------------------------------
 ;; Latency log
@@ -1053,7 +995,6 @@ that visits such files without reading their contents."
     (define-key map (kbd "C-c m e") #'gpu-enable)
     (define-key map (kbd "C-c m s") #'gpu-status)
     (define-key map (kbd "C-c m c") #'gpu-set-cursor)
-    (define-key map (kbd "C-c m S") #'gpu-set-scroll)
     (define-key map (kbd "C-c m a") #'gpu-toggle-animations)
     map)
   "Keymap for `gpu-mode'.")
@@ -1080,7 +1021,6 @@ Provides keybindings and ensures the Metal backend is configured.
 (define-obsolete-function-alias 'mtl-status #'gpu-status "0.2")
 (define-obsolete-function-alias 'mtl-toggle-animations #'gpu-toggle-animations "0.2")
 (define-obsolete-function-alias 'mtl-set-cursor #'gpu-set-cursor "0.2")
-(define-obsolete-function-alias 'mtl-set-scroll #'gpu-set-scroll "0.2")
 (define-obsolete-function-alias 'mtl-video-insert #'gpu-video-insert "0.2")
 (define-obsolete-function-alias 'mtl-video-stop #'gpu-video-stop "0.2")
 

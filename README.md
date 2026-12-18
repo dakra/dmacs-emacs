@@ -338,8 +338,8 @@ In order, oldest first:
 - **Add a Metal GPU display backend for macOS**:
   a GPU renderer for Cocoa frames, imported from the
   [emacs-gpu](https://github.com/tanrax/emacs-gpu) fork by Andros
-  Fenollosa (Metal driver only).  It adds cursor animations, scroll
-  easing and buffer cross-fades, configured through `lisp/gpu.el`.
+  Fenollosa (Metal driver only).  It adds cursor animations and buffer
+  cross-fades, configured through `lisp/gpu.el`.
 - **Metal: add a smear cursor animation**:
   the `smear` value of `gpu-cursor-animation`, which stretches the
   cursor from the old cell into the new one.
@@ -385,6 +385,9 @@ In order, oldest first:
   an optional overlay on the other windows of the focused frame, in
   the frame's background color or a color of your choice, see
   `gpu-inactive-window-dim` and `gpu-inactive-window-dim-color`.
+- **Metal: remove the scroll easing options**:
+  `gpu-scroll-easing`, `gpu-scroll-duration` and `gpu-set-scroll` had
+  no effect and are gone.
 
 ## Building
 
