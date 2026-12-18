@@ -62,15 +62,6 @@ typedef NS_ENUM(NSUInteger, MtlCursorMode) {
   MTL_CURSOR_SMEAR    = 8,  /* Cursor smears from its old cell to the new */
 };
 
-typedef NS_ENUM(NSUInteger, MtlScrollEasing) {
-  MTL_EASE_NONE        = 0,
-  MTL_EASE_LINEAR      = 1,
-  MTL_EASE_OUT_QUAD    = 2,  /* default */
-  MTL_EASE_OUT_CUBIC   = 3,
-  MTL_EASE_SPRING      = 4,
-  MTL_EASE_IN_OUT_CUBIC= 5,
-};
-
 /* One moving square or expanding ring of a cursor effect.  */
 typedef struct mtl_particle {
   float x, y;          /* current position */
@@ -92,7 +83,7 @@ typedef struct mtl_spring {
 } MtlSpring1D;
 
 /* -----------------------------------------------------------------------
-   MtlAnimator: the state of a frame's cursor and scroll animations.
+   MtlAnimator: the state of a frame's cursor animations.
    Guarded by the compositor lock; the compositor thread advances and
    draws them.
    ----------------------------------------------------------------------- */
@@ -115,7 +106,6 @@ typedef struct mtl_spring {
 }
 
 @property (nonatomic, assign) MtlCursorMode   cursorMode;
-@property (nonatomic, assign) MtlScrollEasing scrollEasing;
 
 /* Whether the next cursor placement starts no burst, trail or smear.  */
 @property (nonatomic, assign) BOOL suppressEffects;
@@ -138,18 +128,8 @@ typedef struct mtl_spring {
 /* Particles (pixiedust, sonicboom, ripple) */
 @property (nonatomic, assign) NSUInteger nParticles;
 
-/* Scroll animation */
-@property (nonatomic, assign) float scrollOffset;   /* current pixel offset */
-@property (nonatomic, assign) float scrollTarget;   /* target offset (0 when done) */
-@property (nonatomic, assign) float scrollVel;      /* for spring mode */
-@property (nonatomic, assign) CFTimeInterval scrollStartTime;
-@property (nonatomic, assign) float scrollDuration; /* seconds */
-
 /* Move the cursor to a new cell and start the effects that go with it.  */
 - (void)setCursorX:(int)x y:(int)y width:(int)w height:(int)h;
-
-/* Called by mtl_scroll_run to start scroll animation */
-- (void)beginScrollBy:(float)pixels;
 
 /* Advance the effects by DT seconds.  Return whether any is still
    running.  */
@@ -278,12 +258,10 @@ typedef struct mtl_spring {
 @end
 
 /* -----------------------------------------------------------------------
-   Global cursor/scroll mode (Lisp-configurable)
+   Global cursor mode (Lisp-configurable)
    ----------------------------------------------------------------------- */
 
 extern MtlCursorMode   g_mtl_cursor_mode;
-extern MtlScrollEasing g_mtl_scroll_easing;
-extern float           g_mtl_scroll_duration; /* seconds, default 0.15 */
 extern NSUInteger      g_mtl_trail_len;        /* default 20 */
 extern float           g_mtl_smear_duration;   /* default 0.12 */
 extern float           g_mtl_window_dim;       /* default 0 (none) */
