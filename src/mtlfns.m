@@ -246,52 +246,6 @@ MODE is an integer 0-8:
   return mode;
 }
 
-DEFUN ("gpu-scroll-effect", Fmtl_scroll_effect, Smtl_scroll_effect, 1, 1, 0,
-       doc: /* Set the Metal scroll animation easing.
-EFFECT is an integer 0-5:
-  0 = none (instant)
-  1 = linear
-  2 = ease-out-quad (default)
-  3 = ease-out-cubic
-  4 = spring
-  5 = ease-in-out-cubic  */)
-  (Lisp_Object effect)
-{
-  CHECK_FIXNAT (effect);
-  NSUInteger e = (NSUInteger)XFIXNAT (effect);
-  if (e > 5) error ("mtl-scroll-effect: effect must be 0-5");
-  g_mtl_scroll_easing = (MtlScrollEasing)e;
-
-  /* Propagate to live animators (they cache scrollEasing at init). */
-  Lisp_Object tail, frame;
-  mtl_comp_lock ();
-  FOR_EACH_FRAME (tail, frame)
-    {
-      struct frame *f = XFRAME (frame);
-      if (!FRAME_LIVE_P (f) || !FRAME_NS_P (f))
-        continue;
-      MtlFrameData *fd = mtl_get_frame_data (f);
-      if (fd && fd.animator)
-        fd.animator.scrollEasing = g_mtl_scroll_easing;
-    }
-  mtl_comp_unlock ();
-  return effect;
-}
-
-DEFUN ("gpu-scroll-duration", Fmtl_scroll_duration, Smtl_scroll_duration,
-       1, 1, 0,
-       doc: /* Set scroll animation duration in seconds (default 0.15).  */)
-  (Lisp_Object secs)
-{
-  CHECK_NUMBER (secs);
-  double d = XFLOATINT (secs);
-  if (d < 0.0 || d > 2.0) error ("mtl-scroll-duration: must be 0.0-2.0");
-  mtl_comp_lock ();
-  g_mtl_scroll_duration = (float)d;
-  mtl_comp_unlock ();
-  return secs;
-}
-
 DEFUN ("gpu-smear-duration", Fmtl_smear_duration, Smtl_smear_duration,
        1, 1, 0,
        doc: /* Set the smear cursor's catch-up time in seconds (default 0.12).
@@ -444,11 +398,9 @@ DEFUN ("gpu-animation-status", Fmtl_animation_status, Smtl_animation_status,
        doc: /* Return an alist with current Metal animation configuration.  */)
   (void)
 {
-  return list5 (
+  return list3 (
     Fcons (intern ("animations"),     g_mtl_animations_enabled ? Qt : Qnil),
     Fcons (intern ("cursor-mode"),    make_fixnum ((EMACS_INT)g_mtl_cursor_mode)),
-    Fcons (intern ("scroll-easing"),  make_fixnum ((EMACS_INT)g_mtl_scroll_easing)),
-    Fcons (intern ("scroll-duration"),make_float (g_mtl_scroll_duration)),
     Fcons (intern ("trail-length"),   make_fixnum ((EMACS_INT)g_mtl_trail_len)));
 }
 
@@ -724,8 +676,6 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_device_name);
   defsubr (&Smtl_enable_for_frame);
   defsubr (&Smtl_cursor_mode);
-  defsubr (&Smtl_scroll_effect);
-  defsubr (&Smtl_scroll_duration);
   defsubr (&Smtl_trail_length);
   defsubr (&Smtl_smear_duration);
   defsubr (&Smtl_selected_window_border);
