@@ -390,6 +390,24 @@ gives an overlay of that color.  See `gpu-inactive-window-dim'."
       (gpu-window-dim gpu-inactive-window-dim
                       gpu-inactive-window-dim-color))))
 
+(defcustom gpu-builtin-box-drawing t
+  "Whether the GPU backend draws box-drawing characters itself.
+This covers the box-drawing characters and block elements (U+2500 to
+U+259F), the braille patterns and the powerline separators U+E0B0 to
+U+E0B3.  They are drawn to fill their character cell, so that they join
+those in the neighboring cells and lines whatever the font and the line
+height.  If nil, they are drawn from the font like other text.
+
+Only characters that a font provides are affected, and the font still
+determines their width.  Raised or lowered text and composed characters
+keep the font's glyphs."
+  :type 'boolean
+  :initialize #'custom-initialize-default
+  :set (lambda (symbol value)
+         (set-default symbol value)
+         (redraw-display))
+  :group 'gpu)
+
 (defun gpu--update-window-border (&rest _)
   "Apply the selected-window border options to all GPU frames."
   (when (fboundp 'gpu-selected-window-border)

@@ -855,6 +855,37 @@ glyph_cache_insert (uint64_t key)
   return e;
 }
 
+/* Copy the BW x BH coverage bitmap PX into free space of the glyph
+   atlas, starting a fresh atlas if it is full, and return a new cache
+   entry for KEY with its place and size.  */
+static MtlGlyphCacheEntry *
+mtl_atlas_add (uint64_t key, const uint8_t *px, int bw, int bh)
+{
+  if (g_atlas_next_x + bw > MTL_ATLAS_WIDTH)
+    {
+      g_atlas_next_x  = 0;
+      g_atlas_next_y += g_atlas_row_h + 1;
+      g_atlas_row_h   = 0;
+    }
+  if (g_atlas_next_y + bh > MTL_ATLAS_HEIGHT)
+    mtl_atlas_reset ();
+
+  [g_atlas replaceRegion:MTLRegionMake2D ((NSUInteger) g_atlas_next_x,
+                                          (NSUInteger) g_atlas_next_y,
+                                          (NSUInteger) bw, (NSUInteger) bh)
+             mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger) bw];
+
+  MtlGlyphCacheEntry *entry = glyph_cache_insert (key);
+  entry->atlas_x = g_atlas_next_x;
+  entry->atlas_y = g_atlas_next_y;
+  entry->width   = bw;
+  entry->height  = bh;
+
+  g_atlas_next_x += bw + 1;
+  if (bh > g_atlas_row_h) g_atlas_row_h = bh;
+  return entry;
+}
+
 /* -----------------------------------------------------------------------
    Glyph rasterization — CoreText → R8Unorm atlas patch
    ----------------------------------------------------------------------- */
@@ -944,19 +975,6 @@ mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key,
       return entry;
     }
 
-  /* Atlas row wrap */
-  if (g_atlas_next_x + bw > MTL_ATLAS_WIDTH)
-    {
-      g_atlas_next_x  = 0;
-      g_atlas_next_y += g_atlas_row_h + 1;
-      g_atlas_row_h   = 0;
-    }
-  if (g_atlas_next_y + bh > MTL_ATLAS_HEIGHT)
-    {
-      /* Atlas full: start a fresh one.  */
-      mtl_atlas_reset ();
-    }
-
   /* Rasterize the coverage of the glyph.  */
   size_t bpr  = (size_t)bw;
   uint8_t *px = (uint8_t *)calloc (1, bpr * (size_t)bh);
@@ -986,16 +1004,8 @@ mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key,
   CTFontDrawGlyphs (font, &cgGlyph, &CGPointZero, 1, ctx);
   CGContextRelease (ctx);
 
-  /* Upload to atlas */
-  MTLRegion region = MTLRegionMake2D ((NSUInteger)g_atlas_next_x,
-                                       (NSUInteger)g_atlas_next_y,
-                                       (NSUInteger)bw, (NSUInteger)bh);
-  [g_atlas replaceRegion:region mipmapLevel:0
-               withBytes:px bytesPerRow:bpr];
+  entry = mtl_atlas_add (key, px, bw, bh);
   free (px);
-
-  entry = glyph_cache_insert (key);
-  if (!entry) return NULL;
 
   /* The raster placed the baseline at raster_oy measured from the BOTTOM of the
      bh-tall cell (Core Graphics draws y-up).  All draw sites expect bearing_y to
@@ -1006,15 +1016,8 @@ mtl_rasterize_glyph_id (CTFontRef font, CGGlyph cgGlyph, uint64_t key,
      below the top edge.  */
   int raster_oy = (int)(floor (-bbox.origin.y) + 1);
 
-  entry->atlas_x   = g_atlas_next_x;
-  entry->atlas_y   = g_atlas_next_y;
-  entry->width     = bw;
-  entry->height    = bh;
   entry->bearing_x = (int)(floor (-bbox.origin.x) + 1);
   entry->bearing_y = bh - raster_oy;
-
-  g_atlas_next_x += bw + 1;
-  if (bh > g_atlas_row_h) g_atlas_row_h = bh;
 
   return entry;
 }
@@ -3420,6 +3423,40 @@ mtl_drv_draw_glyph (struct frame *f, struct gfx_glyph *g,
                               color:color];
 }
 
+/* Sprites are cached with the glyphs.  A side longer than this many
+   device pixels is refused, so that one sprite never takes more than a
+   small part of the atlas.  */
+#define MTL_SPRITE_MAX (MTL_ATLAS_WIDTH / 4)
+
+static bool
+mtl_drv_draw_sprite (struct frame *f, int c, int x, int y, int w, int h,
+                     unsigned long color)
+{
+  int dw = lround (w * g_atlas_scale), dh = lround (h * g_atlas_scale);
+  if (!g_atlas || dw <= 0 || dh <= 0
+      || dw > MTL_SPRITE_MAX || dh > MTL_SPRITE_MAX)
+    return false;
+
+  /* The cache key is the character and its size in device pixels,
+     scrambled like the font address in a glyph's key (see
+     mtl_cache_glyph_id).  */
+  uint64_t key = (((uint64_t) c << 32 | (uint64_t) dw << 16 | (uint64_t) dh)
+                  * 6364136223846793005ULL);
+  MtlGlyphCacheEntry *e = glyph_cache_lookup (key);
+  if (!e)
+    {
+      uint8_t *px = malloc ((size_t) dw * dh);
+      if (!px)
+        return false;
+      gfx_sprite_render (c, dw, dh, px);
+      e = mtl_atlas_add (key, px, dw, dh);
+      free (px);
+    }
+
+  [mtl_get_frame_data (f) drawGlyph:e at:CGPointMake (x, y) color:color];
+  return true;
+}
+
 static bool
 mtl_drv_color_font_p (struct font *font)
 {
@@ -3623,6 +3660,7 @@ static struct gfx_driver mtl_gfx_driver =
   .color_font_p         = mtl_drv_color_font_p,
   .draw_color_glyph     = mtl_drv_draw_color_glyph,
   .warm_glyph_cache     = mtl_warm_glyph_cache,
+  .draw_sprite          = mtl_drv_draw_sprite,
   .image_texture        = mtl_drv_image_texture,
   .draw_texture         = mtl_drv_draw_texture,
   .draw_bitmap          = mtl_drv_draw_bitmap,
@@ -4098,6 +4136,7 @@ mtl_patch_terminal_rif (struct frame *f)
       /* Override only the functions that perform pixel drawing.
          Everything else (frame_parm_handlers, produce_glyphs, etc.)
          stays as the NS implementation — frame management must work. */
+      mtl_ns_rif_copy->write_glyphs                  = gfx_write_glyphs;
       mtl_ns_rif_copy->scroll_run_hook               = gfx_scroll_run;
       mtl_ns_rif_copy->after_update_window_line_hook  = gfx_after_update_window_line;
       mtl_ns_rif_copy->flush_display                 = gfx_flush_display;
