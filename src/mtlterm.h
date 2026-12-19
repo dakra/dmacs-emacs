@@ -266,6 +266,7 @@ extern NSUInteger      g_mtl_trail_len;        /* default 20 */
 extern float           g_mtl_smear_duration;   /* default 0.12 */
 extern float           g_mtl_window_dim;       /* default 0 (none) */
 extern long            g_mtl_window_dim_color; /* default -1 (background) */
+extern double          g_mtl_child_fade;       /* default 0 (no fade) */
 extern BOOL            g_mtl_animations_enabled; /* default YES */
 extern BOOL            g_mtl_cursor_suppress_effects; /* set per-command: skip
                                                          bursts/trail while typing */
