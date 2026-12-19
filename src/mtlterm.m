@@ -276,6 +276,7 @@ static int               g_atlas_row_h   = 0;
 static CGFloat           g_atlas_scale   = 1.0;
 /* Color-glyph (emoji) cache lives further down; cleared on scale change. */
 static void mtl_color_glyph_cache_clear (void);
+static NSUInteger mtl_color_glyph_count (void);
 static struct gfx_driver mtl_gfx_driver;
 
 /* Unified glyph+rect batch.  Glyph quads and
@@ -301,6 +302,9 @@ static BOOL              g_clip_on      = NO;
 static NSRect            g_clip_rect;
 static void mtl_flush_batch (void);
 static void mtl_atlas_reset (void);
+
+/* Counters of the glyph atlas and cache, see mtl_get_atlas_stats.  */
+static struct mtl_atlas_stats g_atlas_stats;
 
 /* Texture coordinates of the white block's center texel.  */
 #define MTL_WHITE_U (2.0f / MTL_ATLAS_WIDTH)
@@ -786,6 +790,7 @@ mtl_atlas_reset (void)
   mtl_flush_batch ();
   glyph_cache_init ();
   mtl_color_glyph_cache_clear ();
+  g_atlas_stats.glyphs = 0;
   if (g_glyph_fonts)
     CFSetRemoveAllValues (g_glyph_fonts);
 
@@ -848,6 +853,7 @@ glyph_cache_insert (uint64_t key)
         }
     }
   /* The probe window is full: evict its first slot.  */
+  g_atlas_stats.evictions++;
   MtlGlyphCacheEntry *e = &g_glyph_cache[slot];
   memset (e, 0, sizeof *e);
   e->cache_key = key;
@@ -868,7 +874,12 @@ mtl_atlas_add (uint64_t key, const uint8_t *px, int bw, int bh)
       g_atlas_row_h   = 0;
     }
   if (g_atlas_next_y + bh > MTL_ATLAS_HEIGHT)
-    mtl_atlas_reset ();
+    {
+      mtl_atlas_reset ();
+      g_atlas_stats.overflows++;
+    }
+  g_atlas_stats.glyphs++;
+  g_atlas_stats.rasterized++;
 
   [g_atlas replaceRegion:MTLRegionMake2D ((NSUInteger) g_atlas_next_x,
                                           (NSUInteger) g_atlas_next_y,
@@ -884,6 +895,15 @@ mtl_atlas_add (uint64_t key, const uint8_t *px, int bw, int bh)
   g_atlas_next_x += bw + 1;
   if (bh > g_atlas_row_h) g_atlas_row_h = bh;
   return entry;
+}
+
+struct mtl_atlas_stats
+mtl_get_atlas_stats (void)
+{
+  struct mtl_atlas_stats stats = g_atlas_stats;
+  stats.used_height = g_atlas_next_y + g_atlas_row_h;
+  stats.color_glyphs = (int) mtl_color_glyph_count ();
+  return stats;
 }
 
 /* -----------------------------------------------------------------------
@@ -1990,6 +2010,8 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   if (scale > 0 && fabs (scale - g_atlas_scale) > 0.01)
     {
       g_atlas_scale  = scale;
+      if (g_atlas_stats.rasterized > 0)
+        g_atlas_stats.rescales++;
       mtl_atlas_reset ();
     }
 
@@ -3235,6 +3257,12 @@ static void
 mtl_color_glyph_cache_clear (void)
 {
   [g_color_glyph_cache removeAllObjects];
+}
+
+static NSUInteger
+mtl_color_glyph_count (void)
+{
+  return g_color_glyph_cache.count;
 }
 
 /* The cached texture of color glyph G of FONT.  SLANT is the font's
