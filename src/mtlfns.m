@@ -329,6 +329,37 @@ and never its minibuffer window; call this or
   return opacity;
 }
 
+DEFUN ("gpu-window-flash", Fmtl_window_flash, Smtl_window_flash, 1, 2, 0,
+       doc: /* Let a window flash for SECONDS when it becomes the selected one.
+The flash is an overlay in the frame's foreground color that starts
+with OPACITY, a number between 0.0 and 1.0, and fades out.  SECONDS is
+a number from 0 to 2; with zero or nil, or without OPACITY, no window
+flashes.  The window is the one that `gpu-selected-window-border'
+marks, so a flash starts only in the frame with the input focus and
+using the minibuffer starts none.  A flash that is running keeps the
+values it started with.  */)
+  (Lisp_Object seconds, Lisp_Object opacity)
+{
+  double d = 0, o = 0;
+  if (!NILP (seconds))
+    {
+      CHECK_NUMBER (seconds);
+      d = XFLOATINT (seconds);
+      if (! (d >= 0.0 && d <= 2.0))
+        error ("gpu-window-flash: SECONDS must be 0.0-2.0");
+    }
+  if (!NILP (opacity))
+    {
+      CHECK_NUMBER (opacity);
+      o = XFLOATINT (opacity);
+      if (! (o >= 0.0 && o <= 1.0))
+        error ("gpu-window-flash: OPACITY must be 0.0-1.0");
+    }
+  g_mtl_window_flash = (float) d;
+  g_mtl_window_flash_opacity = (float) o;
+  return seconds;
+}
+
 DEFUN ("gpu-child-frame-fade", Fmtl_child_frame_fade, Smtl_child_frame_fade,
        1, 1, 0,
        doc: /* Let a child frame fade in over SECONDS when it is shown.
@@ -696,7 +727,7 @@ REASONS is a list of what, besides that drawing, made the present due:
 `request': something other than drawing changed, such as the
 selected-window border or a video.
 `effect': a cursor effect was running.
-`fade': the cross-fade was running.
+`fade': the cross-fade or a window flash was running.
 `video': a video had a new frame.
 
 GPU-START and GPU-END are when the graphics processor began and
@@ -741,6 +772,7 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_device_name);
   defsubr (&Smtl_enable_for_frame);
   defsubr (&Smtl_cursor_mode);
+  defsubr (&Smtl_window_flash);
   defsubr (&Smtl_child_frame_fade);
   defsubr (&Smtl_trail_length);
   defsubr (&Smtl_smear_duration);
