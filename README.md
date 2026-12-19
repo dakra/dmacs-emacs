@@ -411,6 +411,11 @@ In order, oldest first:
 - **Metal: fade in child frames**:
   A child frame, such as the popup of a completion package, fades in
   over `gpu-child-frame-fade-in` seconds when it is shown.
+- **Metal: flash the newly selected window**:
+  With `gpu-window-flash`, the window that becomes the selected one
+  flashes for the given number of seconds: an overlay in the
+  foreground color that starts with the opacity
+  `gpu-window-flash-opacity` and fades out.
 
 ## Building
 
@@ -493,6 +498,7 @@ below and in `M-x customize-group RET gpu`.  For example:
           gpu-window-border-width 2       ; nil for no border
           gpu-window-border-color 'link   ; a face or a color name
           gpu-inactive-window-dim 0.15    ; nil for no dimming
+          gpu-window-flash 0.4            ; nil for no flash
           gpu-child-frame-fade-in 0.1))   ; nil for no fade
 
 ;; Translucent, blurred background with opaque text.
@@ -541,12 +547,14 @@ Windows and frames:
 | `gpu-window-border-color` | `link` | Color of that border: a color name, or a face whose foreground is used. |
 | `gpu-inactive-window-dim` | `nil` | Opacity of the overlay that dims the windows other than the selected one, nil for none. |
 | `gpu-inactive-window-dim-color` | `nil` | Color of that overlay, nil for the frame's background color. |
+| `gpu-window-flash` | `0.4` | Time a window flashes when it becomes the selected one, at most 2, nil for no flash. |
+| `gpu-window-flash-opacity` | `0.1` | Opacity the flash starts with. |
 | `gpu-child-frame-fade-in` | `0.1` | Time a child frame takes to fade in when it is shown, at most 2, nil for no fade.  The fade runs only while Emacs is idle: a child frame shown before a long computation appears after it. |
 | `gpu-buffer-transitions` | `t` | Whether the old contents fade out when a window shows another buffer. |
 | `gpu-buffer-transition-duration` | `0.15` | Time that cross-fade takes. |
 
-The border and the dimming appear only in the frame that has the input
-focus.
+The border, the dimming and the flash appear only in the frame that has
+the input focus.
 
 Text:
 

@@ -228,6 +228,7 @@ The NS backend still handles events, menus, and scrollbars."
       (add-hook 'disable-theme-functions #'gpu--update-window-border)
       (gpu--update-window-dim)
       (gpu--update-window-border))
+    (gpu--update-window-flash)
     (gpu--update-child-frame-fade)
     ;; Cursor effects and the animation layer.
     (when (fboundp 'gpu-cursor-mode)
@@ -421,6 +422,42 @@ gives an overlay of that color.  See `gpu-inactive-window-dim'."
     (with-demoted-errors "GPU window dim: %S"
       (gpu-window-dim gpu-inactive-window-dim
                       gpu-inactive-window-dim-color))))
+
+(declare-function gpu-window-flash "mtlfns.m" (seconds &optional opacity))
+
+(defun gpu--set-window-flash (symbol value)
+  "Set SYMBOL to VALUE and update the flash of the selected window."
+  (set-default symbol value)
+  (gpu--update-window-flash))
+
+(defcustom gpu-window-flash 0.4
+  "Seconds a window flashes when it becomes the selected one, or nil.
+A number of at most 2.  The flash is an overlay in the frame's
+foreground color that starts with the opacity
+`gpu-window-flash-opacity' and fades out; on a translucent frame it also
+makes the window more opaque for that time.  The window is the one that
+the selected-window border marks: a flash starts only in the frame that
+has the input focus, and the window that the minibuffer was entered
+from does not flash when the minibuffer is left."
+  :type '(choice (const :tag "No flash" nil)
+                 (number :tag "Seconds"))
+  :initialize #'custom-initialize-default
+  :set #'gpu--set-window-flash
+  :group 'gpu)
+
+(defcustom gpu-window-flash-opacity 0.1
+  "Opacity that the flash of a newly selected window starts with.
+A number between 0.0 and 1.0.  See `gpu-window-flash'."
+  :type 'number
+  :initialize #'custom-initialize-default
+  :set #'gpu--set-window-flash
+  :group 'gpu)
+
+(defun gpu--update-window-flash ()
+  "Apply the window flash options."
+  (when (fboundp 'gpu-window-flash)
+    (with-demoted-errors "GPU window flash: %S"
+      (gpu-window-flash gpu-window-flash gpu-window-flash-opacity))))
 
 (declare-function gpu-child-frame-fade "mtlfns.m" (seconds))
 
