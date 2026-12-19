@@ -321,6 +321,10 @@ float           g_mtl_smear_duration  = 0.12f;
    background color.  */
 float           g_mtl_window_dim      = 0;
 long            g_mtl_window_dim_color = -1;
+/* Seconds a window flashes when it becomes the selected one, 0 for no
+   flash, and the opacity that the flash starts with.  */
+float           g_mtl_window_flash    = 0;
+float           g_mtl_window_flash_opacity = 0;
 
 /* Seconds a child frame takes to fade in when it is shown, 0 for no
    fade.  */
@@ -1703,6 +1707,10 @@ struct mtl_scene
   float dim;                    /* g_mtl_window_dim */
   unsigned long dimColor;       /* of the overlay */
   NSRect dimRect, litRect;
+  NSRect flashRect;             /* see the flashRect property */
+  double flashStart, flashDuration;
+  float flashOpacity;
+  unsigned long flashColor;     /* the frame's foreground color */
   struct mtl_cursor cursor;
   double interval;              /* least time between animation frames */
   double latencyInput, latencyDraw;     /* see struct mtl_latency_sample */
@@ -1757,6 +1765,7 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   BOOL dirty;                   /* the scene was not presented yet */
   BOOL effects;                 /* cursor effects are in flight */
   BOOL fading;                  /* the last present showed the cross-fade */
+  BOOL flashing;                /* the last present showed a window flash */
 
   /* The scene was published without new drawing since the last
      present.  */
@@ -2387,6 +2396,14 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
                     : 0);
   scene.dimRect = self.dimRect;
   scene.litRect = self.litRect;
+  scene.flashRect = self.flashRect;
+  scene.flashStart = self.flashStart;
+  scene.flashDuration = self.flashDuration;
+  scene.flashOpacity = self.flashOpacity;
+  scene.flashColor = (self.flashDuration > 0 && self.emacsFrame
+                      ? ns_color_to_pixel (FRAME_FOREGROUND_COLOR
+                                           (self.emacsFrame))
+                      : 0);
   scene.cursor = cursor;
 
   NSInteger fps = 0;
@@ -2490,7 +2507,8 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
 - (double)due
 {
   if (dead || !scene.staticTexture
-      || !(dirty || effects || fading || self.videoPlayer.playing))
+      || !(dirty || effects || fading || flashing
+           || self.videoPlayer.playing))
     return INFINITY;
   double t = wake;
   if (held > 0)
@@ -2504,7 +2522,8 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
    not, look again one animation frame later.  */
 - (BOOL)changedAt:(double)now
 {
-  if (dirty || effects || fading || [self.videoPlayer hasNewFrame])
+  if (dirty || effects || fading || flashing
+      || [self.videoPlayer hasNewFrame])
     return YES;
   wake = now + scene.interval;
   return NO;
@@ -2524,7 +2543,7 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
   /* What made the frame due, for the latency log.  */
   unsigned why = ((requested ? MTL_PRESENT_REQUEST : 0)
                   | (effects ? MTL_PRESENT_EFFECT : 0)
-                  | (fading ? MTL_PRESENT_FADE : 0)
+                  | (fading || flashing ? MTL_PRESENT_FADE : 0)
                   | ([self.videoPlayer hasNewFrame] ? MTL_PRESENT_VIDEO : 0));
   requested = NO;
 
@@ -2742,6 +2761,23 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
                                sw, sh);
       mtl_fill_rect_alpha_enc (enc, lx1, ly0, x1 - lx1, ly1 - ly0, c, a,
                                sw, sh);
+    }
+
+  /* Flash of the window that became the selected one: an overlay that
+     fades out, fast at first.  */
+  flashing = NO;
+  if (scene.flashDuration > 0 && !NSIsEmptyRect (scene.flashRect))
+    {
+      float p = (float) ((now - scene.flashStart) / scene.flashDuration);
+      if (p < 1.0f)
+        {
+          NSRect r = scene.flashRect;
+          float a = scene.flashOpacity * (1.0f - p) * (1.0f - p);
+          mtl_fill_rect_alpha_enc (enc, NSMinX (r), NSMinY (r), NSWidth (r),
+                                   NSHeight (r), scene.flashColor, a,
+                                   sz.width, sz.height);
+          flashing = YES;
+        }
     }
 
   /* Selected-window border.  */
@@ -4224,6 +4260,10 @@ mtl_window_rect (struct frame *f, struct window *w, int outset)
   return NSMakeRect (x0, y0, x1 - x0, y1 - y0);
 }
 
+/* The window that mtl_marked_window returned last for any frame, NULL
+   results aside.  To compare with only: it may have been deleted.  */
+static struct window *mtl_marked_last;
+
 void
 mtl_update_window_border (struct frame *f, bool force)
 {
@@ -4231,7 +4271,7 @@ mtl_update_window_border (struct frame *f, bool force)
   if (!fd) return;
 
   bool dim = g_mtl_window_dim > 0;
-  struct window *w = fd.borderWidth > 0 || dim ? mtl_marked_window (f) : NULL;
+  struct window *w = mtl_marked_window (f);
   NSRect r = NSZeroRect, d = NSZeroRect, lit = NSZeroRect;
   /* The border uses the frame's internal border where the window touches
      it, so that less of the window is covered.  */
@@ -4242,8 +4282,38 @@ mtl_update_window_border (struct frame *f, bool force)
       d = mtl_window_rect (f, XWINDOW (FRAME_ROOT_WINDOW (f)), INT_MAX);
       lit = mtl_window_rect (f, w, INT_MAX);
     }
+  /* A window flashes when it is marked instead of another one, and the
+     flash follows a change of the window's position or size.  */
+  bool flash = false;
+  double now = CACurrentMediaTime ();
+  if (w && w != mtl_marked_last)
+    {
+      if (g_mtl_window_flash > 0 && g_mtl_window_flash_opacity > 0
+          && mtl_marked_last)
+        {
+          fd.flashRect = mtl_window_rect (f, w, INT_MAX);
+          fd.flashStart = now;
+          fd.flashDuration = g_mtl_window_flash;
+          fd.flashOpacity = g_mtl_window_flash_opacity;
+          flash = true;
+        }
+      else if (now < fd.flashStart + fd.flashDuration)
+        {
+          /* End the flash of the window that was marked before.  */
+          fd.flashDuration = 0;
+          flash = true;
+        }
+      mtl_marked_last = w;
+    }
+  else if (w && now < fd.flashStart + fd.flashDuration)
+    {
+      NSRect fr = mtl_window_rect (f, w, INT_MAX);
+      flash = !NSEqualRects (fr, fd.flashRect);
+      fd.flashRect = fr;
+    }
   if (NSEqualRects (r, fd.borderRect) && NSEqualRects (d, fd.dimRect)
-      && NSEqualRects (lit, fd.litRect) && (!force || !w))
+      && NSEqualRects (lit, fd.litRect)
+      && (!force || !(w && (fd.borderWidth > 0 || dim))) && !flash)
     return;
   fd.borderRect = r;
   fd.dimRect = d;
