@@ -322,6 +322,10 @@ float           g_mtl_smear_duration  = 0.12f;
 float           g_mtl_window_dim      = 0;
 long            g_mtl_window_dim_color = -1;
 
+/* Seconds a child frame takes to fade in when it is shown, 0 for no
+   fade.  */
+double          g_mtl_child_fade      = 0;
+
 /* Master switch for the GPU animation layer (cursor effects and
    particles).  When off, the cursor is drawn directly into the static
    texture (like NS) and no cursor overlay is drawn.  Toggle from Lisp
@@ -3781,6 +3785,72 @@ mtl_delete_frame (struct frame *f)
     mtl_orig_delete_frame_hook (f);
 }
 
+static void (*mtl_orig_frame_visible_invisible_hook) (struct frame *, bool)
+  = NULL;
+
+/* The opacity that NS gives the window of F: the one that
+   ns_set_frame_alpha computes from F's `alpha' parameter, or 1 for a
+   frame without that parameter.  */
+static CGFloat
+mtl_frame_alpha (struct frame *f)
+{
+  bool highlighted = FRAME_DISPLAY_INFO (f)->highlight_frame == f;
+  double alpha = f->alpha[highlighted ? 0 : 1];
+  double alpha_min = 1.0;
+
+  if (FLOATP (Vframe_alpha_lower_limit))
+    alpha_min = XFLOAT_DATA (Vframe_alpha_lower_limit);
+  else if (FIXNUMP (Vframe_alpha_lower_limit))
+    alpha_min = XFIXNUM (Vframe_alpha_lower_limit) / 100.0;
+
+  if (alpha < 0.0 || alpha > 1.0)
+    return 1;
+  if (alpha < alpha_min && alpha_min <= 1.0)
+    return alpha_min;
+  return alpha;
+}
+
+/* Show or hide F as NS does.  A child frame that becomes visible fades
+   in over g_mtl_child_fade seconds, from transparent to the opacity
+   that its `alpha' parameter gives it.  */
+static void
+mtl_frame_visible_invisible (struct frame *f, bool visible)
+{
+  NSWindow *window = nil;
+
+  if (visible && g_mtl_child_fade > 0 && FRAME_PARENT_FRAME (f)
+      && !FRAME_VISIBLE_P (f))
+    {
+      block_input ();
+      window = [FRAME_NS_VIEW (f) window];
+      /* End a fade that is still running.  */
+      [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = 0;
+        [[window animator] setAlphaValue:0];
+      }];
+      window.alphaValue = 0;
+      unblock_input ();
+    }
+
+  if (mtl_orig_frame_visible_invisible_hook)
+    mtl_orig_frame_visible_invisible_hook (f, visible);
+
+  if (window)
+    {
+      CGFloat alpha = mtl_frame_alpha (f);
+
+      block_input ();
+      /* The original hook sets the opacity of a frame that takes the
+         focus; the fade starts from 0.  */
+      window.alphaValue = 0;
+      [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+        context.duration = g_mtl_child_fade;
+        [[window animator] setAlphaValue:alpha];
+      }];
+      unblock_input ();
+    }
+}
+
 /* The NS scroll bars are transparent NSScroller overlays, so the gutter
    behind them shows whatever is in the static texture.  ns_set_*_scroll_bar
    clears that area with ns_clear_frame_area, which targets CoreGraphics, not the
@@ -4260,6 +4330,13 @@ mtl_patch_terminal_rif (struct frame *f)
     {
       mtl_orig_delete_frame_hook = term->delete_frame_hook;
       term->delete_frame_hook = mtl_delete_frame;
+    }
+
+  if (term->frame_visible_invisible_hook != mtl_frame_visible_invisible)
+    {
+      mtl_orig_frame_visible_invisible_hook
+        = term->frame_visible_invisible_hook;
+      term->frame_visible_invisible_hook = mtl_frame_visible_invisible;
     }
 
   /* Wrap the scroll bar hooks so the gutter is cleared in the Metal static
