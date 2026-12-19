@@ -301,25 +301,50 @@ recording after the report.
 present of the first drawing redisplay does after it, and \"Redisplay
 to screen\" from the end of that drawing.  \"Frame interval\" is the
 time between consecutive presents, of any frame, that are less than 0.1
-seconds apart.  Presents for which the system reported no time on the
-screen are only counted; see `gpu-latency-samples'."
+seconds apart.  \"Present to GPU done\" counts from the start of a
+present until the graphics processor had finished it, and \"GPU done
+to screen\" from then until it was on the screen, as a rule at the
+second or third refresh of the display after that.  Presents for which
+the system reported no time on the screen are only counted.
+\"Presents\" counts the presents by what made them due: drawing, after
+an input event or not, and the reasons that `gpu-latency-samples'
+describes.  A present with several reasons counts for each."
   (interactive "P")
-  (let ((untimed 0) input draw interval last)
-    (pcase-dolist (`(,i ,d ,_queued ,p) (gpu-latency-samples))
+  (let ((untimed 0) (causes nil) input draw interval last gpu shown)
+    (pcase-dolist (`(,i ,d ,q ,p ,reasons ,_gpu-start ,g)
+                   (gpu-latency-samples))
+      (dolist (cause (append (and d (list (if i "after input"
+                                            "other drawing")))
+                             reasons))
+        (incf (alist-get cause causes 0 nil #'equal)))
       (if (not p)
           (setq untimed (1+ untimed))
         (when i (push (- p i) input))
         (when d (push (- p d) draw))
+        (when g
+          (push (- g q) gpu)
+          (push (- p g) shown))
         (when (and last (< (- p last) 0.1)) (push (- p last) interval))
         (setq last p)))
     (gpu-latency-log (not stop))
     (let ((lines (delq nil (list
                             (gpu--latency-line "Input to screen:" input)
                             (gpu--latency-line "Redisplay to screen:" draw)
+                            (gpu--latency-line "Present to GPU done:" gpu)
+                            (gpu--latency-line "GPU done to screen:" shown)
                             (gpu--latency-line "Frame interval:" interval)
                             (and (> untimed 0)
                                  (format "%-20s %5d presents"
-                                         "No time reported:" untimed))))))
+                                         "No time reported:" untimed))
+                            (and causes
+                                 (format "%-20s %s" "Presents:"
+                                         (mapconcat
+                                          (lambda (cause)
+                                            (format "%s %d" (car cause)
+                                                    (cdr cause)))
+                                          (sort causes :key #'cdr
+                                                :reverse t)
+                                          ", ")))))))
       (message "%s" (cond (lines (string-join lines "\n"))
                           (stop "No presents recorded")
                           (t "Recording presents"))))))
