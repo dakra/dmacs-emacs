@@ -403,6 +403,11 @@ In order, oldest first:
   cross-fade, a video frame or a change outside redisplay), and shows
   how long the graphics processor took for a present and how long the
   present then waited for the display.
+- **Metal: report the state of the glyph atlas**:
+  `M-x gpu-status` and `gpu-draw-stats` tell how full the texture
+  with the rasterized glyphs is, and how often it started over because
+  it was full or because a frame on a display with another scale
+  factor was drawn.
 
 ## Building
 
