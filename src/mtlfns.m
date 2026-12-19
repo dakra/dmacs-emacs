@@ -383,14 +383,35 @@ Returns t when animations are enabled, nil otherwise.  */)
 
 DEFUN ("gpu-draw-stats", Fmtl_draw_stats, Smtl_draw_stats, 0, 0, 0,
        doc: /* Return diagnostic counters for Metal glyph rendering.
-Returns an alist with: total-calls, no-fd (no encoder), no-font, glyphs-drawn.  */)
+Returns an alist with: total-calls, no-fd (no encoder), no-font,
+glyphs-drawn, and these about the glyph atlas, the texture that holds
+the rasterized glyphs, and the glyph caches:
+`atlas-glyphs': the bitmaps in the atlas, glyphs and box-drawing
+characters.
+`atlas-fill': the part of its rows that is in use, from 0.0 to 1.0.
+`atlas-overflows': how often it was full and started over, after which
+every glyph is rasterized again when it is next drawn.
+`atlas-rescales': how often it started over because a frame on a
+display with another scale factor was drawn.
+`glyphs-rasterized': the bitmaps put into an atlas since startup.
+`cache-evictions': how often a glyph lost its cache entry to another.
+`color-glyphs': the color glyphs, which have textures of their own.  */)
   (void)
 {
-  return list4 (
+  struct mtl_atlas_stats a = mtl_get_atlas_stats ();
+  return CALLN (Flist,
     Fcons (intern ("total-calls"),   make_fixnum (mtl_dgs_call_count)),
     Fcons (intern ("no-fd"),         make_fixnum (mtl_dgs_nofd_count)),
     Fcons (intern ("no-font"),       make_fixnum (mtl_dgs_nofont_count)),
-    Fcons (intern ("glyphs-drawn"),  make_fixnum (mtl_dgs_drawn_count)));
+    Fcons (intern ("glyphs-drawn"),  make_fixnum (mtl_dgs_drawn_count)),
+    Fcons (intern ("atlas-glyphs"),  make_fixnum (a.glyphs)),
+    Fcons (intern ("atlas-fill"),
+           make_float ((double) a.used_height / MTL_ATLAS_HEIGHT)),
+    Fcons (intern ("atlas-overflows"), make_fixnum (a.overflows)),
+    Fcons (intern ("atlas-rescales"), make_fixnum (a.rescales)),
+    Fcons (intern ("glyphs-rasterized"), make_fixnum (a.rasterized)),
+    Fcons (intern ("cache-evictions"), make_fixnum (a.evictions)),
+    Fcons (intern ("color-glyphs"),  make_fixnum (a.color_glyphs)));
 }
 
 DEFUN ("gpu-animation-status", Fmtl_animation_status, Smtl_animation_status,
