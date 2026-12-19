@@ -329,6 +329,25 @@ and never its minibuffer window; call this or
   return opacity;
 }
 
+DEFUN ("gpu-child-frame-fade", Fmtl_child_frame_fade, Smtl_child_frame_fade,
+       1, 1, 0,
+       doc: /* Let a child frame fade in over SECONDS when it is shown.
+SECONDS is a number from 0 to 2; with zero or nil the frame shows at
+once.  */)
+  (Lisp_Object seconds)
+{
+  double d = 0;
+  if (!NILP (seconds))
+    {
+      CHECK_NUMBER (seconds);
+      d = XFLOATINT (seconds);
+      if (!(d >= 0.0 && d <= 2.0))
+        error ("gpu-child-frame-fade: must be 0.0-2.0");
+    }
+  g_mtl_child_fade = d;
+  return seconds;
+}
+
 DEFUN ("gpu-trail-length", Fmtl_trail_length, Smtl_trail_length, 1, 1, 0,
        doc: /* Set torpedo cursor trail length (1-40, default 20).  */)
   (Lisp_Object len)
@@ -722,6 +741,7 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_device_name);
   defsubr (&Smtl_enable_for_frame);
   defsubr (&Smtl_cursor_mode);
+  defsubr (&Smtl_child_frame_fade);
   defsubr (&Smtl_trail_length);
   defsubr (&Smtl_smear_duration);
   defsubr (&Smtl_selected_window_border);
