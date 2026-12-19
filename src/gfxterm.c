@@ -58,7 +58,8 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 struct gfx_driver *gfx_drv = NULL;
 
 /* Original platform implementations for frames the GPU backend is NOT
-   enabled on (tooltips, child frames, frames made without mtl-enable):
+   enabled on (tooltips, frames made without gpu-enable-for-frame and their child
+   frames):
    the patched rif/hooks are terminal-wide, so without this delegation
    those frames would render nothing at all.  Captured by the platform
    glue before patching (mtl_patch_terminal_rif).  */
@@ -162,8 +163,8 @@ gfx_free_frame_state (struct frame *f)
 }
 
 /* Driver available and enabled on F?  Every entry point checks this: the
-   patched rif is terminal-wide, but only frames the user enabled the GPU
-   backend on have driver data.  */
+   patched rif is terminal-wide, but only frames the GPU backend is
+   enabled on have driver data.  */
 static bool
 gfx_ready (struct frame *f)
 {
@@ -1588,7 +1589,11 @@ gfx_update_end (struct frame *f)
      would flash a blank frame for the tens of ms the follow-up cycle
      needs to realize faces/fonts and repaint (seen on the first switch
      to a new tab).  The deferred present is picked up by the next cycle
-     or by flush_display.  */
+     or by flush_display.  The cycle of redraw_frame counts as one that
+     cleared the frame, although redraw_frame does not clear a child
+     frame.  */
+  if (FRAME_GARBAGED_P (f))
+    gfx_state (f)->cycle_saw_clear = true;
   bool clear_only = gfx_clear_only_p (f);
   GFX_SEQ ("update_end%s", clear_only ? " (clear-only, present deferred)" : "");
 

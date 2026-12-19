@@ -217,10 +217,10 @@ extern struct gfx_driver *gfx_drv;
 
 /* Original platform implementations, captured before the rif/terminal
    hooks were patched.  The patched hooks are TERMINAL-wide, but only
-   frames the user enabled the GPU backend on have driver data: every
-   other frame on the terminal (tooltips, child frames like posframe,
-   frames created later without mtl-enable) must keep rendering through
-   the platform's own backend, or they come up blank.  */
+   frames the GPU backend is enabled on have driver data: every other
+   frame on the terminal (tooltips, frames without gpu-enable-for-frame
+   and their child frames) must keep rendering through the platform's
+   own backend, or they come up blank.  */
 struct gfx_fallback_fns
 {
   struct redisplay_interface *rif;

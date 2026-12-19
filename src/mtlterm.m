@@ -3846,13 +3846,20 @@ mtl_frame_alpha (struct frame *f)
   return alpha;
 }
 
-/* Show or hide F as NS does.  A child frame that becomes visible fades
+/* Show or hide F as NS does.  A child frame that becomes visible gets
+   the backend if its root frame has it: Lisp enables the backend from
+   `after-make-frame-functions', which does not run for a child frame
+   that is created with that hook bound to nil.  The child frame fades
    in over g_mtl_child_fade seconds, from transparent to the opacity
    that its `alpha' parameter gives it.  */
 static void
 mtl_frame_visible_invisible (struct frame *f, bool visible)
 {
   NSWindow *window = nil;
+
+  if (visible && FRAME_PARENT_FRAME (f) && !mtl_get_frame_data (f)
+      && mtl_get_frame_data (root_frame (f)))
+    mtl_enable_frame (f);
 
   if (visible && g_mtl_child_fade > 0 && FRAME_PARENT_FRAME (f)
       && !FRAME_VISIBLE_P (f))
@@ -4350,7 +4357,7 @@ mtl_patch_terminal_rif (struct frame *f)
     {
       /* Capture the ORIGINAL NS implementations first: the policy
          delegates to them for frames the GPU backend is not enabled on
-         (tooltips, child frames, frames without mtl-enable).  */
+         (tooltips, frames without gpu-enable-for-frame and their child frames).  */
       gfx_fallback.rif = term->rif;
 
       mtl_ns_rif_copy = xmalloc (sizeof (struct redisplay_interface));
@@ -4459,6 +4466,35 @@ mtl_patch_terminal_rif (struct frame *f)
                name:NSWindowDidChangeBackingPropertiesNotification
              object:nil];
     }
+}
+
+/* Make F draw with Metal.  Return false if the Metal layer cannot be
+   set up.  */
+bool
+mtl_enable_frame (struct frame *f)
+{
+  block_input ();
+  MtlFrameData *fd = mtl_setup_frame (f);
+  unblock_input ();
+  if (!fd)
+    return false;
+
+  /* Redirect the drawing of F's terminal (draw_glyph_string,
+     draw_window_cursor and so on) from NS to the Metal driver.  The NS
+     terminal still handles events, menus and scroll bars.  */
+  mtl_patch_terminal_rif (f);
+
+  [fd beginFrame];
+  [fd endFrame];
+
+  /* Warm the glyph atlas with printable ASCII for the default face, so
+     that the first big redraw does not rasterize everything at once.
+     This follows the first beginFrame, which sets the scale the glyphs
+     are rasterized at.  */
+  mtl_warm_glyph_cache (f);
+
+  SET_FRAME_GARBAGED (f);
+  return true;
 }
 
 static void

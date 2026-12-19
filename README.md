@@ -417,6 +417,11 @@ In order, oldest first:
   flashes for the given number of seconds: an overlay in the
   foreground color that starts with the opacity
   `gpu-window-flash-opacity` and fades out.  Off by default.
+- **Metal: use the backend for child frames**:
+  A child frame of a frame that uses the backend uses it as well, also
+  when a package such as posframe or corfu creates it with
+  `after-make-frame-functions` bound to nil.  Its `alpha-background`
+  then takes effect.
 
 ## Building
 
