@@ -397,6 +397,12 @@ In order, oldest first:
   font, fills the padded cell.  `gpu-builtin-box-drawing` turns this
   off.  Wavy underlines are drawn by the same rasterizer, as the
   zigzag that NS strokes.
+- **Metal: add causes and GPU times to the latency log**:
+  `M-x gpu-latency-report` also counts the presents by what caused
+  them (drawing after input, other drawing, a cursor effect, the
+  cross-fade, a video frame or a change outside redisplay), and shows
+  how long the graphics processor took for a present and how long the
+  present then waited for the display.
 
 ## Building
 
@@ -487,7 +493,7 @@ below and in `M-x customize-group RET gpu`.  For example:
 
 `M-x gpu-latency-report` starts recording how long presents take to
 reach the screen; call it again to see the numbers since the last
-report.
+report and a count of the presents by cause.
 
 ### Options
 
