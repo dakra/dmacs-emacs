@@ -1221,6 +1221,26 @@ mtl_latency_record (struct mtl_latency_sample s)
   os_unfair_lock_unlock (&mtl_latency_lock);
 }
 
+/* A sample that waits for its presented time and its GPU times, which
+   two handlers on different threads supply.  */
+struct mtl_latency_pending
+{
+  struct mtl_latency_sample sample;
+  atomic_int parts;             /* how many of the two it has */
+};
+
+/* One of the two handlers has filled in its part of P.  After the
+   second one, store the sample and free P.  */
+static void
+mtl_latency_finish (struct mtl_latency_pending *p)
+{
+  if (atomic_fetch_add (&p->parts, 1) == 1)
+    {
+      mtl_latency_record (p->sample);
+      free (p);
+    }
+}
+
 bool
 mtl_latency_log (bool on)
 {
@@ -1713,6 +1733,10 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   BOOL dirty;                   /* the scene was not presented yet */
   BOOL effects;                 /* cursor effects are in flight */
   BOOL fading;                  /* the last present showed the cross-fade */
+
+  /* The scene was published without new drawing since the last
+     present.  */
+  BOOL requested;
 
   /* When the main thread committed drawing without publishing it, or 0.
      The scene does not go with the static texture until the next
@@ -2367,6 +2391,8 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
   if (self.encoder)
     return;
   pthread_mutex_lock (&mtl_comp_mutex);
+  if (!self.needsPresent)
+    requested = YES;
   [self publish];
   pthread_mutex_unlock (&mtl_comp_mutex);
 }
@@ -2412,8 +2438,8 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
       && c.color == cursor.color)
     return;
   cursor = c;
-  /* Cursor-only motion takes redisplay's fast path, which opens no
-     render cycle.  */
+  /* Outside a render cycle, as when a focus change redraws the
+     cursor, nothing else publishes the change.  */
   [self requestPresent];
 }
 
@@ -2468,6 +2494,14 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
 - (void)presentOn:(id<CAMetalDrawable>)drawable at:(double)now
 {
   NSSize sz = scene.size;
+
+  /* What made the frame due, for the latency log.  */
+  unsigned why = ((requested ? MTL_PRESENT_REQUEST : 0)
+                  | (effects ? MTL_PRESENT_EFFECT : 0)
+                  | (fading ? MTL_PRESENT_FADE : 0)
+                  | ([self.videoPlayer hasNewFrame] ? MTL_PRESENT_VIDEO : 0));
+  requested = NO;
+
   MTL_SEQ ("PRESENT layer=%.0fx%.0f drawable=%lux%lu static=%lux%lu",
            sz.width, sz.height,
            (unsigned long) drawable.texture.width,
@@ -2503,22 +2537,43 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
   uint64_t serial = ++presentSerial;
   presentTime = now;
   struct mtl_latency_sample sample
-    = { scene.latencyInput, scene.latencyDraw, now, 0 };
+    = { scene.latencyInput, scene.latencyDraw, now, 0, why };
   scene.latencyInput = scene.latencyDraw = 0;
   if (@available (macOS 10.15.4, *))
-    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-      struct mtl_latency_sample s = sample;
-      s.presented = d.presentedTime;
-      mtl_latency_record (s);
-      dispatch_async (dispatch_get_global_queue (QOS_CLASS_USER_INTERACTIVE,
-                                                 0), ^{
-        pthread_mutex_lock (&mtl_comp_mutex);
-        if (presentedSerial < serial)
-          presentedSerial = serial;
-        pthread_cond_signal (&mtl_comp_cond);
-        pthread_mutex_unlock (&mtl_comp_mutex);
-      });
-    }];
+    {
+      /* With the latency log on, the sample is stored once the
+         drawable was presented and the command buffer has completed,
+         in whichever order.  */
+      struct mtl_latency_pending *pending
+        = atomic_load (&mtl_latency_on) ? calloc (1, sizeof *pending) : NULL;
+      if (pending)
+        {
+          pending->sample = sample;
+          [cmd addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            if (buffer.status == MTLCommandBufferStatusCompleted)
+              {
+                pending->sample.gpu_start = buffer.GPUStartTime;
+                pending->sample.gpu_end = buffer.GPUEndTime;
+              }
+            mtl_latency_finish (pending);
+          }];
+        }
+      [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+        if (pending)
+          {
+            pending->sample.presented = d.presentedTime;
+            mtl_latency_finish (pending);
+          }
+        dispatch_async (dispatch_get_global_queue
+                        (QOS_CLASS_USER_INTERACTIVE, 0), ^{
+          pthread_mutex_lock (&mtl_comp_mutex);
+          if (presentedSerial < serial)
+            presentedSerial = serial;
+          pthread_cond_signal (&mtl_comp_cond);
+          pthread_mutex_unlock (&mtl_comp_mutex);
+        });
+      }];
+    }
   else
     presentedSerial = serial;
 

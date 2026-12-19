@@ -636,20 +636,31 @@ Lisp.  */)
 DEFUN ("gpu-latency-samples", Fmtl_latency_samples, Smtl_latency_samples,
        0, 0, 0,
        doc: /* Return the presents recorded by `gpu-latency-log' and clear the log.
-The value is a list with one element (INPUT DRAW QUEUED PRESENTED) per
-present of any frame, oldest first, of times in seconds on a common
-clock:
+The value is a list with one element (INPUT DRAW QUEUED PRESENTED
+REASONS GPU-START GPU-END) per present of any frame, oldest first.  All
+but REASONS are times in seconds on a common clock:
 
 INPUT is the oldest key press or scroll event that redisplay had not
 drawn anything after yet, or nil if there was none.  The first drawing
 within a second of the event counts, on any frame; after a second the
 event is dropped.
 DRAW is when redisplay finished drawing the oldest change the present
-shows, or nil for a present that shows only an animation step.
-QUEUED is when the present was handed to the display.
+shows, or nil for a present that shows no new drawing.
+QUEUED is when the present was started, before its commands went to
+the graphics processor.
 PRESENTED is when it reached the screen, or nil if the system did not
 report that.  It does not for a window that is not visible, nor for the
 first present after about a second without one.
+
+REASONS is a list of what, besides that drawing, made the present due:
+`request': something other than drawing changed, such as the
+selected-window border or a video.
+`effect': a cursor effect was running.
+`fade': the cross-fade was running.
+`video': a video had a new frame.
+
+GPU-START and GPU-END are when the graphics processor began and
+finished the commands of the present, or nil if that is not known.
 
 The log keeps the last 4096 presents.  */)
   (void)
@@ -657,13 +668,27 @@ The log keeps the last 4096 presents.  */)
   struct mtl_latency_sample *v;
   unsigned n = mtl_latency_take_samples (&v);
   Lisp_Object result = Qnil;
+  static const char *const reason_names[]
+    = { "request", "effect", "fade", "video" };
   while (n-- > 0)
-    result = Fcons (list4 (v[n].input > 0 ? make_float (v[n].input) : Qnil,
-                           v[n].draw > 0 ? make_float (v[n].draw) : Qnil,
-                           make_float (v[n].queued),
-                           (v[n].presented > 0
-                            ? make_float (v[n].presented) : Qnil)),
-                    result);
+    {
+      Lisp_Object reasons = Qnil;
+      for (int i = countof (reason_names) - 1; i >= 0; i--)
+        if (v[n].reasons & (1u << i))
+          reasons = Fcons (intern (reason_names[i]), reasons);
+      result
+        = Fcons (CALLN (Flist,
+                        v[n].input > 0 ? make_float (v[n].input) : Qnil,
+                        v[n].draw > 0 ? make_float (v[n].draw) : Qnil,
+                        make_float (v[n].queued),
+                        (v[n].presented > 0
+                         ? make_float (v[n].presented) : Qnil),
+                        reasons,
+                        (v[n].gpu_start > 0
+                         ? make_float (v[n].gpu_start) : Qnil),
+                        v[n].gpu_end > 0 ? make_float (v[n].gpu_end) : Qnil),
+                 result);
+    }
   xfree (v);
   return result;
 }
