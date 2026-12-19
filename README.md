@@ -408,6 +408,9 @@ In order, oldest first:
   with the rasterized glyphs is, and how often it started over because
   it was full or because a frame on a display with another scale
   factor was drawn.
+- **Metal: fade in child frames**:
+  A child frame, such as the popup of a completion package, fades in
+  over `gpu-child-frame-fade-in` seconds when it is shown.
 
 ## Building
 
@@ -489,7 +492,8 @@ below and in `M-x customize-group RET gpu`.  For example:
           gpu-cursor-effects-while-typing t
           gpu-window-border-width 2       ; nil for no border
           gpu-window-border-color 'link   ; a face or a color name
-          gpu-inactive-window-dim 0.15))  ; nil for no dimming
+          gpu-inactive-window-dim 0.15    ; nil for no dimming
+          gpu-child-frame-fade-in 0.1))   ; nil for no fade
 
 ;; Translucent, blurred background with opaque text.
 (add-to-list 'default-frame-alist '(alpha-background . 0.8))
@@ -537,6 +541,7 @@ Windows and frames:
 | `gpu-window-border-color` | `link` | Color of that border: a color name, or a face whose foreground is used. |
 | `gpu-inactive-window-dim` | `nil` | Opacity of the overlay that dims the windows other than the selected one, nil for none. |
 | `gpu-inactive-window-dim-color` | `nil` | Color of that overlay, nil for the frame's background color. |
+| `gpu-child-frame-fade-in` | `0.1` | Time a child frame takes to fade in when it is shown, at most 2, nil for no fade.  The fade runs only while Emacs is idle: a child frame shown before a long computation appears after it. |
 | `gpu-buffer-transitions` | `t` | Whether the old contents fade out when a window shows another buffer. |
 | `gpu-buffer-transition-duration` | `0.15` | Time that cross-fade takes. |
 

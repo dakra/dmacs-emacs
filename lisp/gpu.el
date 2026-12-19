@@ -228,6 +228,7 @@ The NS backend still handles events, menus, and scrollbars."
       (add-hook 'disable-theme-functions #'gpu--update-window-border)
       (gpu--update-window-dim)
       (gpu--update-window-border))
+    (gpu--update-child-frame-fade)
     ;; Cursor effects and the animation layer.
     (when (fboundp 'gpu-cursor-mode)
       (gpu-cursor-mode (gpu--cursor-mode-number gpu-cursor-animation))
@@ -420,6 +421,30 @@ gives an overlay of that color.  See `gpu-inactive-window-dim'."
     (with-demoted-errors "GPU window dim: %S"
       (gpu-window-dim gpu-inactive-window-dim
                       gpu-inactive-window-dim-color))))
+
+(declare-function gpu-child-frame-fade "mtlfns.m" (seconds))
+
+(defun gpu--set-child-frame-fade (symbol value)
+  "Set SYMBOL to VALUE and update the fade of child frames."
+  (set-default symbol value)
+  (gpu--update-child-frame-fade))
+
+(defcustom gpu-child-frame-fade-in 0.1
+  "Seconds a child frame takes to fade in when it is shown.
+A number of at most 2; if nil, child frames show at once.  The fade
+advances only while Emacs is idle, so a child frame shown before a long
+computation appears only after it."
+  :type '(choice (const :tag "No fade" nil)
+                 (number :tag "Seconds"))
+  :initialize #'custom-initialize-default
+  :set #'gpu--set-child-frame-fade
+  :group 'gpu)
+
+(defun gpu--update-child-frame-fade ()
+  "Apply `gpu-child-frame-fade-in'."
+  (when (fboundp 'gpu-child-frame-fade)
+    (with-demoted-errors "GPU child frame fade: %S"
+      (gpu-child-frame-fade gpu-child-frame-fade-in))))
 
 (defcustom gpu-builtin-box-drawing t
   "Whether the GPU backend draws box-drawing characters itself.
