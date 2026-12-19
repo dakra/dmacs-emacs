@@ -310,8 +310,20 @@ struct mtl_latency_sample
 {
   double input;      /* oldest input event the present shows */
   double draw;       /* end of the oldest render cycle it shows */
-  double queued;     /* the present was queued */
+  double queued;     /* the present was started */
   double presented;  /* it reached the screen; 0 if not reported */
+  unsigned reasons;  /* MTL_PRESENT_* bits */
+  double gpu_start;  /* the GPU began the present's command buffer */
+  double gpu_end;    /* it finished the buffer; both 0 if not known */
+};
+
+/* What, besides drawing, made a present due.  */
+enum
+{
+  MTL_PRESENT_REQUEST = 1 << 0,  /* a publish without new drawing */
+  MTL_PRESENT_EFFECT = 1 << 1,   /* a cursor effect was in flight */
+  MTL_PRESENT_FADE = 1 << 2,     /* a cross-fade or flash was in flight */
+  MTL_PRESENT_VIDEO = 1 << 3,    /* a video had a new frame */
 };
 
 /* Start or stop the latency log; return ON.  */
