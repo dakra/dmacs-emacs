@@ -2164,8 +2164,8 @@ a buffer or a string.  But this is deprecated.  */)
   if (early_abort)
     {
       Lisp_Object src = CALLN (Fvector, source_buffer,
-			       make_fixnum (BUF_BEGV (b)),
-			       make_fixnum (BUF_ZV (b)));
+			       make_fixnum (min_b),
+			       make_fixnum (min_b + size_b));
       replace_range (min_a, min_a + size_a, src, true, inh, false);
       return unbind_to (count, Qnil);
     }

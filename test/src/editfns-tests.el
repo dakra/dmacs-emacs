@@ -708,6 +708,20 @@ sufficiently large to avoid truncation."
         (replace-region-contents 1 1 (vector buf m2 m1))
         (should (string-equal (buffer-string) "1234"))))))
 
+(ert-deftest editfns-tests--replace-region-vector-source-timeout ()
+  "Test `replace-region-contents' with a vector SOURCE after a timeout."
+  (with-temp-buffer
+    (insert "0123456789")
+    (narrow-to-region 2 10)
+    (let ((buf (current-buffer)))
+      (dolist (source (list (vector buf 3 6) (vector buf 6 3)))
+        (with-temp-buffer
+          (insert "abcd")
+          ;; A negative MAX-SECS makes the comparison time out at its
+          ;; first check.
+          (should-not (replace-region-contents 2 4 source -1))
+          (should (string-equal (buffer-string) "a234d")))))))
+
 (ert-deftest editfns-tests--insert-via-replace ()
   (with-temp-buffer
     (insert "bar")
