@@ -89,31 +89,8 @@ FRAME must be a live graphical NS frame.  */)
   if (!FRAME_NS_P (f))
     error ("gpu-enable-for-frame: FRAME must be an NS (macOS) frame");
 
-  block_input ();
-  MtlFrameData *fd = mtl_setup_frame (f);
-  unblock_input ();
-
-  if (!fd)
+  if (!mtl_enable_frame (f))
     error ("gpu-enable-for-frame: failed to set up Metal layer (Metal not available?)");
-
-  /* Replace the terminal's redisplay_interface (rif) with our Metal rif.
-     This redirects all rendering calls (draw_glyph_string, draw_window_cursor,
-     etc.) from NS CoreGraphics to our Metal pipeline.
-     The NS terminal still handles events, menus, and scrollbars. */
-  mtl_patch_terminal_rif (f);
-
-  /* Begin Metal rendering for this frame */
-  [fd beginFrame];
-  [fd endFrame];
-
-  /* Warm the glyph atlas with printable ASCII for the default face so the
-     first big redraw (e.g. first tab switch) doesn't rasterize everything at
-     once, which showed as a visible blink.  This follows the first
-     beginFrame, which sets the scale the glyphs are rasterized at.  */
-  mtl_warm_glyph_cache (f);
-
-  /* Trigger full redisplay so the new rif is used immediately */
-  SET_FRAME_GARBAGED (f);
 
   return Qt;
 }

@@ -351,6 +351,7 @@ extern unsigned mtl_latency_take_samples (struct mtl_latency_sample **out);
 extern void mtl_update_window_border (struct frame *f, bool force);
 
 extern void mtl_patch_terminal_rif (struct frame *f);
+extern bool mtl_enable_frame (struct frame *f);
 
 /* Device/queue accessors for mtlfns.m (g_device and g_queue are file-static) */
 extern id<MTLDevice>       mtl_get_device (void);
