@@ -147,6 +147,81 @@ Skip the current test if there is no pseudo terminal."
     (should (string-search "\e[1mxfaces-tests" (nth 3 output)))
     (should-not (string-search "\e[7m\e[1mxfaces-tests" (nth 3 output)))))
 
+(ert-deftest xfaces-test-face-change-odd-references ()
+  "Test changing a face while unusual face references are in effect.
+The change must neither signal an error nor hang."
+  (dolist (face '(xfaces-tests-a xfaces-tests-b xfaces-tests-c))
+    (make-face face))
+  ;; A loop through a list is accepted.
+  (set-face-attribute 'xfaces-tests-a nil :inherit '(xfaces-tests-b))
+  (set-face-attribute 'xfaces-tests-b nil
+                      :inherit '(xfaces-tests-a xfaces-tests-undefined))
+  ;; A long chain.
+  (dotimes (i 40)
+    (let ((face (intern (format "xfaces-tests-chain-%d" i))))
+      (make-face face)
+      (when (> i 0)
+        (set-face-attribute
+         face nil
+         :inherit (intern (format "xfaces-tests-chain-%d" (1- i)))))))
+  ;; An alias and a loop of aliases.
+  (put 'xfaces-tests-alias 'face-alias 'xfaces-tests-a)
+  (put 'xfaces-tests-alias-a 'face-alias 'xfaces-tests-alias-b)
+  (put 'xfaces-tests-alias-b 'face-alias 'xfaces-tests-alias-a)
+  (let ((circular (list 'bold)))
+    (nconc circular circular)
+    (dolist (remapping `(((default xfaces-tests-a))
+                         ((default xfaces-tests-chain-39))
+                         ((default xfaces-tests-alias))
+                         ((default xfaces-tests-alias-a))
+                         ((default :height 1.2) (bold . italic))
+                         ((default (:foreground "red") "bold" [bold] 2
+                                   (:filtered (:window x t) bold)))
+                         ((default . ,circular))
+                         ,circular
+                         bold))
+      ;; Starting a display iterator takes note of the changes made so
+      ;; far, which makes the next change examine the references.
+      (ignore (line-pixel-height))
+      (with-temp-buffer
+        (setq-local face-remapping-alist remapping)
+        (set-face-inverse-video
+         'xfaces-tests-c (not (face-inverse-video-p 'xfaces-tests-c)))))))
+
+(ert-deftest xfaces-test-face-change-redraws-its-text ()
+  "Test that changing a face redraws only the text that has it."
+  (skip-when (memq system-type '(windows-nt ms-dos)))
+  (let ((output
+         (xfaces-tests--terminal-output
+          '(progn
+             (defface xfaces-tests-used '((t :background "red")) "")
+             (defface xfaces-tests-unused '((t :background "red")) "")
+             (switch-to-buffer "xfaces-tests")
+             (insert (propertize "used" 'face 'xfaces-tests-used)
+                     " text\nother text\n"))
+          '(set-face-background 'xfaces-tests-unused "blue")
+          '(set-face-background 'xfaces-tests-used "blue"))))
+    ;; The change of the face that no text has.
+    (should-not (string-search "text" (nth 1 output)))
+    ;; The change of the face of "used".
+    (should (string-search "\e[44mused" (nth 2 output)))
+    (should-not (string-search "text" (nth 2 output)))))
+
+(ert-deftest xfaces-test-face-change-aliased-basic-face ()
+  "Test changing a face that a basic face with an alias inherits from."
+  (skip-when (memq system-type '(windows-nt ms-dos)))
+  (let ((output
+         (xfaces-tests--terminal-output
+          '(progn
+             (make-face 'xfaces-tests-inherited)
+             (make-face 'xfaces-tests-target)
+             (set-face-attribute 'mode-line-active nil
+                                 :inherit 'xfaces-tests-inherited)
+             (put 'mode-line-active 'face-alias 'xfaces-tests-target))
+          '(set-face-background 'xfaces-tests-inherited "green"))))
+    ;; The mode line.
+    (should (string-search "\e[42m" (nth 1 output)))))
+
 (provide 'xfaces-tests)
 
 ;;; xfaces-tests.el ends here
