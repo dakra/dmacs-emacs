@@ -132,5 +132,195 @@
     (should-error
      (next-single-char-property-change (point) 'foo nil -1))))
 
+(defun textprop-tests--single-changes (prop &optional object)
+  "Return the positions where PROP changes in OBJECT, in both directions.
+The value is a list of two lists: the positions that
+`next-single-char-property-change' visits from the start of
+OBJECT, and those that `previous-single-char-property-change'
+visits from its end."
+  (let* ((string (stringp object))
+         (beg (cond (string 0)
+                    (object (with-current-buffer object (point-min)))
+                    (t (point-min))))
+         (end (cond (string (length object))
+                    (object (with-current-buffer object (point-max)))
+                    (t (point-max))))
+         (pos beg) next prev)
+    (while (< pos end)
+      (setq pos (next-single-char-property-change pos prop object))
+      (push pos next))
+    (while (> pos beg)
+      (setq pos (previous-single-char-property-change pos prop object))
+      (push pos prev))
+    (list (nreverse next) (nreverse prev))))
+
+(defmacro textprop-tests--with-noise (&rest body)
+  "Run BODY in a buffer of 200 characters whose `face' changes often."
+  (declare (indent 0) (debug t))
+  `(with-temp-buffer
+     (insert (make-string 200 ?x))
+     (let ((pos 1))
+       (while (< pos 200)
+         (put-text-property pos (+ pos 2) 'face 'bold)
+         (put-text-property (+ pos 2) (+ pos 3) 'textprop-tests-noise pos)
+         (setq pos (+ pos 5))))
+     ,@body))
+
+(ert-deftest textprop-tests-single-char-property-change-text ()
+  "Test the single property scans with text properties."
+  (textprop-tests--with-noise
+    (put-text-property 20 60 'foo 'a)
+    (put-text-property 60 90 'foo 'b)
+    (put-text-property 90 120 'foo 'a)
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((20 60 90 120 201) (120 90 60 20 1))))
+    ;; A property that is not there, and one that changes often.
+    (should (equal (textprop-tests--single-changes 'bar) '((201) (1))))
+    (should (= (next-single-char-property-change 1 'face) 3))
+    (should (= (next-single-char-property-change 3 'face) 6))
+    (should (= (previous-single-char-property-change 8 'face) 6))
+    ;; LIMIT before, at and after the change, and beyond the buffer.
+    (should (= (next-single-char-property-change 25 'foo nil 40) 40))
+    (should (= (next-single-char-property-change 25 'foo nil 60) 60))
+    (should (= (next-single-char-property-change 25 'foo nil 70) 60))
+    (should (= (next-single-char-property-change 130 'foo nil 500) 201))
+    (should (= (next-single-char-property-change 25 'foo nil 10) 10))
+    (should (= (next-single-char-property-change
+                25 'foo nil (copy-marker 40))
+               40))
+    (should (= (previous-single-char-property-change 100 'foo nil 95) 95))
+    (should (= (previous-single-char-property-change 100 'foo nil 90) 90))
+    (should (= (previous-single-char-property-change 100 'foo nil 70) 90))
+    (should (= (previous-single-char-property-change 100 'foo nil 150) 150))
+    (should (= (previous-single-char-property-change
+                100 'foo nil (copy-marker 95))
+               95))
+    ;; The buffer as OBJECT, from another buffer.
+    (let ((buffer (current-buffer)))
+      (with-temp-buffer
+        (should (equal (textprop-tests--single-changes 'foo buffer)
+                       '((20 60 90 120 201) (120 90 60 20 1))))))
+    ;; Narrowing.
+    (narrow-to-region 25 100)
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((60 90 100) (90 60 25))))))
+
+(ert-deftest textprop-tests-single-char-property-change-overlays ()
+  "Test the single property scans with overlays."
+  (textprop-tests--with-noise
+    (put-text-property 20 60 'foo 'a)
+    (put-text-property 60 90 'foo 'b)
+    (put-text-property 90 120 'foo 'a)
+    ;; An overlay that hides the text property, one above it, one with
+    ;; the value of the text below it, one with a nil value, and
+    ;; overlays without the property.
+    (overlay-put (make-overlay 30 70) 'foo 'c)
+    (let ((ov (make-overlay 40 50)))
+      (overlay-put ov 'foo 'd)
+      (overlay-put ov 'priority 5))
+    (overlay-put (make-overlay 100 110) 'foo 'a)
+    (overlay-put (make-overlay 75 80) 'foo nil)
+    (overlay-put (make-overlay 10 150) 'face 'italic)
+    (overlay-put (make-overlay 130 130) 'before-string "x")
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((20 30 40 50 70 90 120 201)
+                     (120 90 70 50 40 30 20 1))))
+    (should (= (next-single-char-property-change 30 'foo nil 35) 35))
+    (should (= (next-single-char-property-change 30 'foo nil 45) 40))
+    (should (= (previous-single-char-property-change 70 'foo nil 60) 60))
+    (should (= (previous-single-char-property-change 70 'foo nil 45) 50))
+    (narrow-to-region 35 65)
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((40 50 65) (50 40 35))))))
+
+(ert-deftest textprop-tests-single-char-property-change-far ()
+  "Test the single property scans with changes that are far away."
+  (with-temp-buffer
+    (insert (make-string 5000 ?x))
+    (cl-loop for pos from 1 to 4990 by 10
+             do (overlay-put (make-overlay pos (+ pos 15)) 'face 'bold))
+    (should (equal (textprop-tests--single-changes 'foo) '((5001) (1))))
+    (put-text-property 1000 3000 'foo 'a)
+    (overlay-put (make-overlay 2000 4000) 'foo 'b)
+    (overlay-put (make-overlay 4000 4500) 'foo 'b)
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((1000 2000 4500 5001) (4500 2000 1000 1))))
+    (should (= (next-single-char-property-change 2500 'foo nil 4100) 4100))
+    (should (= (previous-single-char-property-change 4400 'foo nil 2100)
+               2100))))
+
+(ert-deftest textprop-tests-single-char-property-change-indirect ()
+  "Test the single property scans with properties found indirectly.
+These are a `category' symbol, `char-property-alias-alist' and
+`default-text-properties'."
+  (textprop-tests--with-noise
+    (put 'textprop-tests-category 'foo 'a)
+    (put-text-property 20 40 'category 'textprop-tests-category)
+    (put-text-property 40 60 'foo 'a)
+    (put-text-property 60 80 'foo 'b)
+    (overlay-put (make-overlay 100 120) 'category 'textprop-tests-category)
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((20 60 80 100 120 201) (120 100 80 60 20 1))))
+    (setq-local char-property-alias-alist '((foo textprop-tests-alias)))
+    (put-text-property 130 140 'textprop-tests-alias 'b)
+    (put-text-property 140 150 'textprop-tests-alias 'c)
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((20 60 80 100 120 130 140 150 201)
+                     (150 140 130 120 100 80 60 20 1))))
+    (setq-local default-text-properties '(foo c))
+    (should (equal (textprop-tests--single-changes 'foo)
+                   '((20 60 80 100 120 130 140 201)
+                     (140 130 120 100 80 60 20 1))))))
+
+(ert-deftest textprop-tests-single-char-property-change-string ()
+  "Test the single property scans in a string."
+  (let ((string (concat "abc" (propertize "def" 'foo 1 'face 'bold)
+                        (propertize "ghi" 'foo 1 'face 'italic)
+                        (propertize "jkl" 'foo 2) "mno")))
+    (should (equal (textprop-tests--single-changes 'foo string)
+                   '((3 9 12 15) (12 9 3 0))))
+    (should (equal (textprop-tests--single-changes 'face string)
+                   '((3 6 9 15) (9 6 3 0))))
+    (should (= (next-single-char-property-change 4 'foo string 7) 7))
+    (should (= (next-single-char-property-change 4 'foo string 9) 9))
+    (should (= (next-single-char-property-change 4 'foo string 11) 9))
+    (should (= (next-single-char-property-change 13 'foo string 99) 99))
+    (should (= (previous-single-char-property-change 8 'foo string 5) 5))
+    (should (= (previous-single-char-property-change 8 'foo string 3) 3))
+    (should (= (previous-single-char-property-change 8 'foo string 1) 3))))
+
+(ert-deftest textprop-tests-single-char-property-change-cost ()
+  "Test that the single property scans skip changes of other properties."
+  :tags '(:expensive-test)
+  (with-temp-buffer
+    (dotimes (i 40000)
+      (insert (propertize "some text " 'face (if (evenp i) 'bold 'italic))))
+    (put-text-property 11 (- (point-max) 10) 'foo t)
+    (let* ((beg 11) (end (- (point-max) 10))
+           (time (lambda (fn)
+                   (let ((best most-positive-fixnum))
+                     (dotimes (_ 5)
+                       (let ((start (float-time)))
+                         (funcall fn)
+                         (setq best (min best (- (float-time) start)))))
+                     best)))
+           ;; The scan of the text property alone, as the reference.
+           (reference
+            (funcall time
+                     (lambda ()
+                       (should (= (next-single-property-change beg 'foo)
+                                  end))
+                       (should (= (previous-single-property-change end 'foo)
+                                  beg))))))
+      (should (< (funcall time
+                          (lambda ()
+                            (should (= (next-single-char-property-change
+                                        beg 'foo)
+                                       end))
+                            (should (= (previous-single-char-property-change
+                                        end 'foo)
+                                       beg))))
+                 (* 4 reference))))))
+
 (provide 'textprop-tests)
 ;;; textprop-tests.el ends here
