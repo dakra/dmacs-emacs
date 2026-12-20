@@ -221,4 +221,120 @@ int main () {
   (kill-buffer "*scratch*")
   (should-error (buffer-text-pixel-size "*scratch*")))
 
+(defmacro xdisp-tests--with-hidden-lines (nlines noise &rest body)
+  "Run BODY in a window with a buffer that has NLINES lines to hide.
+The buffer is \"head\", NLINES lines of 50 characters and \"tail\".
+BODY can use the variable `end', the position after the last of the
+NLINES lines.  If NOISE is non-nil, the `face' property changes on
+every one of these lines."
+  (declare (indent 2) (debug t))
+  `(save-window-excursion
+     (with-temp-buffer
+       (insert "head\n")
+       (dotimes (i ,nlines)
+         (insert (make-string 49 ?x) "\n")
+         (when ,noise
+           (put-text-property (- (point) 50) (point)
+                              'face (if (= (% i 2) 0) 'bold 'italic))))
+       (let ((end (point)))
+         (insert "tail\n")
+         (setq-local truncate-lines t)
+         (set-window-buffer nil (current-buffer))
+         ,@body))))
+
+(defun xdisp-tests--text-size (from to)
+  "Return the size of the text from FROM to TO in character cells.
+The value is a cons (COLUMNS . LINES)."
+  (let ((size (window-text-pixel-size nil from to)))
+    (cons (/ (car size) (frame-char-width))
+          (/ (cdr size) (frame-char-height)))))
+
+(ert-deftest xdisp-tests--hidden-lines ()
+  "Test the size of text with hidden lines.
+The hidden text ends with a newline, so \"head\" and \"tail\" are on
+one screen line."
+  (pcase-dolist
+      (`(,name ,hide ,all ,tail)
+       `((text
+          ,(lambda (beg end) (put-text-property beg end 'invisible t))
+          (8 . 1) (8 . 1))
+         (overlay
+          ,(lambda (beg end)
+             (overlay-put (make-overlay beg end) 'invisible t))
+          (8 . 1) (8 . 1))
+         (two-values
+          ,(lambda (beg end)
+             (put-text-property beg 480 'invisible 'foo)
+             (overlay-put (make-overlay 480 end) 'invisible 'bar))
+          (8 . 1) (8 . 1))
+         (ellipsis
+          ,(lambda (beg end)
+             (setq buffer-invisibility-spec '((foo . t)))
+             (put-text-property beg end 'invisible 'foo))
+          (11 . 1) (11 . 1))
+         (not-in-spec
+          ,(lambda (beg end)
+             (setq buffer-invisibility-spec '((foo . t)))
+             (put-text-property beg end 'invisible 'bar))
+          (49 . 22) (4 . 1))
+         (this-window
+          ,(lambda (beg end)
+             (let ((ov (make-overlay beg end)))
+               (overlay-put ov 'invisible t)
+               (overlay-put ov 'window (selected-window))))
+          (8 . 1) (8 . 1))
+         (other-window
+          ,(lambda (beg end)
+             (let ((ov (make-overlay beg end)))
+               (overlay-put ov 'invisible t)
+               (overlay-put ov 'window (minibuffer-window))))
+          (49 . 22) (4 . 1))))
+    (dolist (noise '(nil t))
+      (ert-info ((format "%s, noise %s" name noise))
+        (xdisp-tests--with-hidden-lines 20 noise
+          (funcall hide 5 end)
+          (should (equal (xdisp-tests--text-size 1 (point-max)) all))
+          ;; The width includes the text before the position on its
+          ;; screen line.
+          (should (equal (xdisp-tests--text-size (+ end 2) (point-max)) tail))
+          (goto-char (+ end 2))
+          (should (= (line-pixel-height) (frame-char-height))))))))
+
+(defun xdisp-tests--min-time (function)
+  "Return the shortest of five timings of a call of FUNCTION, in seconds."
+  (let ((best most-positive-fixnum))
+    (dotimes (_ 5)
+      (let ((start (float-time)))
+        (funcall function)
+        (setq best (min best (- (float-time) start)))))
+    best))
+
+(ert-deftest xdisp-tests--hidden-lines-cost ()
+  "Test the cost of crossing hidden lines in the display code.
+`window-text-pixel-size' over hidden lines must not take much longer
+than a search for the end of their `invisible' property, although
+`face' changes on every hidden line.  `line-pixel-height' after
+hidden lines, which goes back to the start of the screen line, must
+not depend on their number."
+  :tags '(:expensive-test)
+  (xdisp-tests--with-hidden-lines 20000 t
+    (put-text-property 5 end 'invisible t)
+    (should (< (xdisp-tests--min-time
+                (lambda ()
+                  (window-text-pixel-size nil 1 (point-max))))
+               (* 4 (xdisp-tests--min-time
+                     (lambda ()
+                       (next-single-property-change 5 'invisible)))))))
+  (let ((times
+         (mapcar (lambda (nlines)
+                   (xdisp-tests--with-hidden-lines nlines nil
+                     (put-text-property 5 end 'invisible t)
+                     (goto-char (+ end 2))
+                     (xdisp-tests--min-time
+                      (lambda ()
+                        (dotimes (_ 100)
+                          (ignore (line-pixel-height)))))))
+                 '(1000 100000))))
+    (should (< (cadr times) (* 20 (car times))))))
+
 ;;; xdisp-tests.el ends here
