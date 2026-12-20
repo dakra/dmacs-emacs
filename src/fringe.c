@@ -1705,6 +1705,21 @@ If FACE is nil, reset face to default fringe face.  */)
   return Qnil;
 }
 
+/* Return a list of the faces that `set-fringe-bitmap-face' has given
+   to fringe bitmaps.  */
+
+Lisp_Object
+fringe_bitmap_faces (void)
+{
+  Lisp_Object faces = Qnil;
+
+  for (int i = 0; i < max_used_fringe_bitmap; i++)
+    if (!NILP (fringe_faces[i]))
+      faces = Fcons (fringe_faces[i], faces);
+
+  return faces;
+}
+
 DEFUN ("fringe-bitmaps-at-pos", Ffringe_bitmaps_at_pos, Sfringe_bitmaps_at_pos,
        0, 2, 0,
        doc: /* Return fringe bitmaps of row containing position POS in window WINDOW.
