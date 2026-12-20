@@ -41,6 +41,7 @@ struct position *vmotion (ptrdiff_t from, ptrdiff_t from_byte,
 			  EMACS_INT vtarget, struct window *);
 ptrdiff_t skip_invisible (ptrdiff_t pos, ptrdiff_t *next_boundary_p,
                           ptrdiff_t to, Lisp_Object window);
+ptrdiff_t invisible_stretch_start (ptrdiff_t pos);
 
 /* Value of point when current_column was called */
 extern ptrdiff_t last_known_column_point;

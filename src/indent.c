@@ -207,9 +207,9 @@ width_run_cache_on_off (void)
    If WINDOW is non-nil, and this buffer is displayed in WINDOW,
    take account of overlays that apply only in WINDOW.
 
-   We don't necessarily skip all the invisible characters after POS
-   because that could take a long time.  We skip a reasonable number
-   which can be skipped quickly.  If there might be more invisible
+   We don't necessarily skip all the invisible characters after POS:
+   we stop where the `invisible' text property changes and where an
+   overlay starts or ends.  If there might be more invisible
    characters immediately following, then *NEXT_BOUNDARY_P
    will equal the return value.  */
 
@@ -220,9 +220,18 @@ skip_invisible (ptrdiff_t pos, ptrdiff_t *next_boundary_p, ptrdiff_t to, Lisp_Ob
   Lisp_Object buffer, tmp;
   ptrdiff_t end;
   int inv_p;
+  bool skip_p;
 
   XSETFASTINT (position, pos);
   XSETBUFFER (buffer, current_buffer);
+
+  prop = Fget_char_property (position, Qinvisible,
+			     (!NILP (window)
+			      && EQ (XWINDOW (window)->contents, buffer))
+			     ? window : buffer);
+  inv_p = TEXT_PROP_MEANS_INVISIBLE (prop);
+  /* When counting columns (window == nil), don't skip over ellipsis text.  */
+  skip_p = NILP (window) ? inv_p == 1 : inv_p;
 
   /* We must not advance farther than the next overlay change.
      The overlay change might change the invisible property;
@@ -235,14 +244,17 @@ skip_invisible (ptrdiff_t pos, ptrdiff_t *next_boundary_p, ptrdiff_t to, Lisp_Ob
     proplimit = overlay_limit;
   /* PROPLIMIT is now a lower bound for the next change
      in invisible status.  If that is plenty far away,
-     use that lower bound.  */
-  if (XFIXNAT (proplimit) > pos + 100 || XFIXNAT (proplimit) >= to)
+     use that lower bound.  Over text that is skipped, scan for the
+     end of the `invisible' property, however often other properties
+     change in it.  */
+  if (XFIXNAT (proplimit) >= to
+      || (!skip_p && XFIXNAT (proplimit) > pos + 100))
     *next_boundary_p = XFIXNAT (proplimit);
   /* Otherwise, scan for the next `invisible' property change.  */
   else
     {
-      /* Don't scan terribly far.  */
-      XSETFASTINT (proplimit, min (pos + 100, to));
+      /* Don't scan terribly far over text that is not skipped.  */
+      XSETFASTINT (proplimit, skip_p ? to : min (pos + 100, to));
       /* No matter what, don't go past next overlay change.  */
       if (XFIXNAT (overlay_limit) < XFIXNAT (proplimit))
 	proplimit = overlay_limit;
@@ -262,15 +274,23 @@ skip_invisible (ptrdiff_t pos, ptrdiff_t *next_boundary_p, ptrdiff_t to, Lisp_Ob
     }
   /* if the `invisible' property is set, we can skip to
      the next property change */
-  prop = Fget_char_property (position, Qinvisible,
-			     (!NILP (window)
-			      && EQ (XWINDOW (window)->contents, buffer))
-			     ? window : buffer);
-  inv_p = TEXT_PROP_MEANS_INVISIBLE (prop);
-  /* When counting columns (window == nil), don't skip over ellipsis text.  */
-  if (NILP (window) ? inv_p == 1 : inv_p)
-    return *next_boundary_p;
-  return pos;
+  return skip_p ? *next_boundary_p : pos;
+}
+
+/* Return the start of the stretch of text that ends with the
+   character at POS and in which neither the `invisible' text property
+   nor the set of overlays changes.  */
+
+ptrdiff_t
+invisible_stretch_start (ptrdiff_t pos)
+{
+  Lisp_Object position, buffer;
+
+  XSETFASTINT (position, pos + 1);
+  XSETBUFFER (buffer, current_buffer);
+  return XFIXNAT (Fprevious_single_property_change
+		  (position, Qinvisible, buffer,
+		   Fprevious_overlay_change (position)));
 }
 
 /* Set variables WIDTH and BYTES for a multibyte sequence starting at P.
@@ -2048,17 +2068,23 @@ vmotion (ptrdiff_t from, ptrdiff_t from_byte,
 	  dec_both (&prevline, &bytepos);
 	  prevline = find_newline_no_quit (prevline, bytepos, -1, &bytepos);
 
-	  while (prevline > BEGV
-		 && ((selective > 0
-		      && indented_beyond_p (prevline, bytepos, selective))
-		     /* Watch out for newlines with `invisible' property.
-			When moving upward, check the newline before.  */
-		     || (propval = Fget_char_property (make_fixnum (prevline - 1),
-						       Qinvisible,
-						       text_prop_object),
-			 TEXT_PROP_MEANS_INVISIBLE (propval))))
+	  while (prevline > BEGV)
 	    {
-	      dec_both (&prevline, &bytepos);
+	      if (selective > 0
+		  && indented_beyond_p (prevline, bytepos, selective))
+		dec_both (&prevline, &bytepos);
+	      else
+		{
+		  /* Watch out for newlines with `invisible' property.
+		     When moving upward, check the newline before.  */
+		  propval = Fget_char_property (make_fixnum (prevline - 1),
+						Qinvisible, text_prop_object);
+		  if (!TEXT_PROP_MEANS_INVISIBLE (propval))
+		    break;
+		  /* No newline in this stretch of text is visible.  */
+		  prevline = invisible_stretch_start (prevline - 1);
+		  bytepos = CHAR_TO_BYTE (prevline);
+		}
 	      prevline = find_newline_no_quit (prevline, bytepos, -1, &bytepos);
 	    }
 	  pos = *compute_motion (prevline, bytepos, 0, lmargin, 0, from,
@@ -2098,17 +2124,25 @@ vmotion (ptrdiff_t from, ptrdiff_t from_byte,
       Lisp_Object propval;
 
       prevline = find_newline_no_quit (from, from_byte, -1, &bytepos);
-      while (prevline > BEGV
-	     && ((selective > 0
-		  && indented_beyond_p (prevline, bytepos, selective))
-		 /* Watch out for newlines with `invisible' property.
-		    When moving downward, check the newline after.  */
-		 || (propval = Fget_char_property (make_fixnum (prevline),
-						   Qinvisible,
-						   text_prop_object),
-		     TEXT_PROP_MEANS_INVISIBLE (propval))))
+      while (prevline > BEGV)
 	{
-	  dec_both (&prevline, &bytepos);
+	  if (selective > 0
+	      && indented_beyond_p (prevline, bytepos, selective))
+	    dec_both (&prevline, &bytepos);
+	  else
+	    {
+	      /* Watch out for newlines with `invisible' property.
+		 When moving downward, check the newline after.  */
+	      propval = Fget_char_property (make_fixnum (prevline),
+					    Qinvisible, text_prop_object);
+	      if (!TEXT_PROP_MEANS_INVISIBLE (propval))
+		break;
+	      /* No line start in this stretch of text is visible.  */
+	      prevline = invisible_stretch_start (prevline);
+	      bytepos = CHAR_TO_BYTE (prevline);
+	      if (prevline > BEGV)
+		dec_both (&prevline, &bytepos);
+	    }
 	  prevline = find_newline_no_quit (prevline, bytepos, -1, &bytepos);
 	}
       pos = *compute_motion (prevline, bytepos, 0, lmargin, 0, from,

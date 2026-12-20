@@ -8248,7 +8248,8 @@ If NOERROR, don't signal an error if we can't move that many lines."
 		;; If the following character is currently invisible,
 		;; skip all characters with that same `invisible' property value.
 		(while (and (not (eobp)) (invisible-p (point)))
-		  (goto-char (next-char-property-change (point))))
+		  (goto-char (next-single-char-property-change
+			      (point) 'invisible)))
 		;; Move a line.
 		;; We don't use `end-of-line', since we want to escape
 		;; from field boundaries occurring exactly at point.
@@ -8307,7 +8308,8 @@ If NOERROR, don't signal an error if we can't move that many lines."
 			  (or (zerop (or goal-column temporary-goal-column))
 			      (< arg 0))
 			  (not (bobp)) (invisible-p (1- (point))))
-		    (goto-char (previous-char-property-change (point))))))))
+		    (goto-char (previous-single-char-property-change
+				(point) 'invisible)))))))
 	  ;; This is the value the function returns.
 	  (= arg 0))
 
@@ -8346,7 +8348,8 @@ If NOERROR, don't signal an error if we can't move that many lines."
 	       ;; Like end-of-line but ignores fields.
 	       (skip-chars-forward "^\n")
 	       (while (and (not (eobp)) (invisible-p (point)))
-		 (goto-char (next-char-property-change (point)))
+		 (goto-char (next-single-char-property-change
+			     (point) 'invisible))
 		 (skip-chars-forward "^\n"))
 	       (point))))
 
@@ -8444,7 +8447,7 @@ and `current-column' to be able to ignore invisible text."
       ;; skip all characters with that same `invisible' property value.
       (while (and (not (eobp))
 		  (invisible-p (point)))
-	(goto-char (next-char-property-change (point))))
+	(goto-char (next-single-char-property-change (point) 'invisible)))
       ;; Have we advanced to a larger column position?
       (if (> (current-column) normal-column)
 	  ;; We have made some progress towards the desired column.
@@ -8461,7 +8464,8 @@ and `current-column' to be able to ignore invisible text."
                (let ((inhibit-field-text-motion t))
                  (line-beginning-position))))
 	  (while (and (not (bolp)) (invisible-p (1- (point))))
-	    (goto-char (previous-char-property-change (point) line-beg))))))))
+	    (goto-char (previous-single-char-property-change
+			(point) 'invisible nil line-beg))))))))
 
 (defun move-end-of-line (arg)
   "Move point to end of current line as displayed.
@@ -8539,12 +8543,13 @@ For motion by visual lines, see `beginning-of-visual-line'."
     (let ((inhibit-field-text-motion t))
       (goto-char (line-beginning-position))
       (while (and (not (bobp)) (invisible-p (1- (point))))
-        (goto-char (previous-char-property-change (point)))
+        (goto-char (previous-single-char-property-change (point) 'invisible))
         (goto-char (line-beginning-position))))
 
     ;; Now find first visible char in the line.
     (while (and (< (point) orig) (invisible-p (point)))
-      (goto-char (next-char-property-change (point) orig)))
+      (goto-char (next-single-char-property-change
+                  (point) 'invisible nil orig)))
     (setq first-vis (point))
 
     ;; See if fields would stop us from reaching FIRST-VIS.
