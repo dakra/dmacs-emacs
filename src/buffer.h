@@ -1259,6 +1259,10 @@ extern void reset_buffer (struct buffer *);
 extern void compact_buffer (struct buffer *);
 extern ptrdiff_t overlays_at (ptrdiff_t, bool, Lisp_Object **, ptrdiff_t *, ptrdiff_t *);
 extern ptrdiff_t next_overlay_change (ptrdiff_t);
+extern ptrdiff_t next_overlay_property_change (ptrdiff_t, ptrdiff_t,
+					       Lisp_Object);
+extern ptrdiff_t previous_overlay_property_change (ptrdiff_t, ptrdiff_t,
+						   Lisp_Object);
 extern ptrdiff_t sort_overlays (Lisp_Object *, ptrdiff_t, struct window *);
 extern void recenter_overlay_lists (struct buffer *, ptrdiff_t);
 extern ptrdiff_t overlay_strings (ptrdiff_t, struct window *, unsigned char **);
