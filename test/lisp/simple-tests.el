@@ -1319,5 +1319,118 @@ See Bug#21722."
                      (simple-test--get-buffer-text-point-mark)))
       (should (equal "\nA" (car kill-ring))))))
 
+;;; Line motion over invisible text
+
+(defmacro simple-tests--with-hidden-lines (nlines noise &rest body)
+  "Run BODY in a window with a buffer that has NLINES lines to hide.
+The buffer is \"head\", NLINES lines of 50 characters and \"tail\".
+If NOISE is non-nil, the `face' property changes on every one of
+these lines."
+  (declare (indent 2) (debug t))
+  `(save-window-excursion
+     (with-temp-buffer
+       (insert "head\n")
+       (dotimes (i ,nlines)
+         (insert (make-string 49 ?x) "\n")
+         (when ,noise
+           (put-text-property (- (point) 50) (point)
+                              'face (if (= (% i 2) 0) 'bold 'italic))))
+       (insert "tail\n")
+       (setq-local truncate-lines t)
+       (set-window-buffer nil (current-buffer))
+       ,@body)))
+
+(ert-deftest simple-tests-line-motion-invisible ()
+  "Test where the line commands land around invisible lines.
+The invisible text is from the end of \"head\" at 5 to the end of
+the last line before \"tail\" at 1005."
+  (pcase-dolist
+      (`(,name ,hide . ,expected)
+       `((text
+          ,(lambda () (put-text-property 5 1005 'invisible t))
+          1006 1008 1 4 1005 1005 1 1 1 956 1011 3)
+         (overlay
+          ,(lambda () (overlay-put (make-overlay 5 1005) 'invisible t))
+          1006 1008 1 4 1005 1005 1 1 1 956 1011 3)
+         (two-values
+          ,(lambda ()
+             (put-text-property 5 480 'invisible 'foo)
+             (overlay-put (make-overlay 480 1005) 'invisible 'bar))
+          1006 1008 1 4 1005 1005 1 1 1 956 1011 3)
+         (ellipsis
+          ,(lambda ()
+             (setq buffer-invisibility-spec '((foo . t)))
+             (put-text-property 5 1005 'invisible 'foo))
+          1006 1008 1 4 1005 1005 1 1 1 5 1011 3)
+         (not-in-spec
+          ,(lambda ()
+             (setq buffer-invisibility-spec '((foo . t)))
+             (put-text-property 5 1005 'invisible 'bar))
+          6 8 956 959 5 505 956 456 956 5 56 958)))
+    (dolist (noise '(nil t))
+      (ert-info ((format "%s, noise %s" name noise))
+        (simple-tests--with-hidden-lines 20 noise
+          (funcall hide)
+          (should
+           (equal
+            (mapcar
+             (lambda (start-command)
+               (goto-char (car start-command))
+               (setq last-command nil
+                     temporary-goal-column 0)
+               (funcall (cdr start-command))
+               (point))
+             `((1 . ,(lambda () (with-no-warnings (next-line 1))))
+               (3 . ,(lambda () (with-no-warnings (next-line 1))))
+               (1006 . ,(lambda () (with-no-warnings (previous-line 1))))
+               (1009 . ,(lambda () (with-no-warnings (previous-line 1))))
+               (1 . ,(lambda () (move-end-of-line 1)))
+               (500 . ,(lambda () (move-end-of-line 1)))
+               (1005 . ,(lambda () (move-beginning-of-line 1)))
+               (500 . ,(lambda () (move-beginning-of-line 1)))
+               (1008 . ,(lambda () (move-beginning-of-line 0)))
+               (1 . ,(lambda () (line-move-to-column 10)))
+               (1 . ,(lambda () (with-no-warnings (next-line 2))))
+               (1009 . ,(lambda ()
+                          (let ((goal-column 2))
+                            (with-no-warnings (previous-line 1)))))))
+            expected)))))))
+
+(ert-deftest simple-tests-line-motion-invisible-steps ()
+  "Test that the line commands cross invisible text in one step.
+Each command must search for a property change once, however often
+other properties change in the invisible text."
+  (let ((searches '(next-char-property-change
+                    previous-char-property-change
+                    next-single-char-property-change
+                    previous-single-char-property-change))
+        (count 0)
+        counts)
+    (dolist (nlines '(20 500))
+      (simple-tests--with-hidden-lines nlines t
+        (let ((end (- (point-max) 6))
+              (counter (lambda (&rest _) (setq count (1+ count)))))
+          (put-text-property 5 end 'invisible t)
+          (dolist (search searches)
+            (advice-add search :before counter
+                        '((name . simple-tests-count))))
+          (unwind-protect
+              (push (mapcar
+                     (lambda (start-command)
+                       (goto-char (car start-command))
+                       (setq last-command nil
+                             temporary-goal-column 0
+                             count 0)
+                       (funcall (cdr start-command))
+                       count)
+                     `((,(1+ end)
+                        . ,(lambda () (with-no-warnings (previous-line 1))))
+                       (5 . ,(lambda () (with-no-warnings (next-line 1))))
+                       (,end . ,(lambda () (move-beginning-of-line 1)))))
+                    counts)
+            (dolist (search searches)
+              (advice-remove search 'simple-tests-count))))))
+    (should (equal counts '((1 1 1) (1 1 1))))))
+
 (provide 'simple-test)
 ;;; simple-tests.el ends here

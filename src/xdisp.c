@@ -7838,7 +7838,19 @@ back_to_previous_visible_line_start (struct it *it)
 	prop = Fget_char_property (make_fixnum (IT_CHARPOS (*it) - 1),
 				   Qinvisible, it->window);
 	if (TEXT_PROP_MEANS_INVISIBLE (prop) != 0)
-	  continue;
+	  {
+	    /* No newline in this stretch of text is visible: go on
+	       with the last line start before it.  With long-line
+	       optimizations the line starts that are found depend on
+	       where the search begins, so go back line by line.  */
+	    if (!it->medium_narrowing_begv)
+	      {
+		IT_CHARPOS (*it)
+		  = 1 + invisible_stretch_start (IT_CHARPOS (*it) - 1);
+		IT_BYTEPOS (*it) = CHAR_TO_BYTE (IT_CHARPOS (*it));
+	      }
+	    continue;
+	  }
       }
 
       if (IT_CHARPOS (*it) <= BEGV)
