@@ -769,6 +769,10 @@ than (point-min).  */)
 }
 
 
+/* The number of characters in which the next two functions look first
+   for overlays and text properties.  */
+enum { SCAN_DISTANCE = 100 };
+
 DEFUN ("next-single-char-property-change", Fnext_single_char_property_change,
        Snext_single_char_property_change, 2, 4, 0,
        doc: /* Return the position of next text property or overlay change for a specific property.
@@ -836,9 +840,21 @@ The property values are compared with `eq'.  */)
 	    XSETFASTINT (position, ZV);
 	}
       else
-	while (true)
+	for (ptrdiff_t distance = SCAN_DISTANCE; ; )
 	  {
-	    position = Fnext_char_property_change (position, limit);
+	    /* The value can change only where the text property PROP
+	       changes or where an overlay with PROP starts or ends.
+	       Look for both in the same limited range, because one of
+	       them may be near and the other one far away.  */
+	    ptrdiff_t pos = XFIXNUM (position);
+	    ptrdiff_t end = min (ZV, XFIXNUM (limit));
+	    end = max (pos, min (end, pos + distance));
+	    Lisp_Object stop
+	      = make_fixnum (next_overlay_property_change (pos, end, prop));
+	    position = Fnext_single_property_change (position, prop,
+						     object, stop);
+	    distance = (XFIXNUM (position) < end
+			? SCAN_DISTANCE : min (2 * distance, ZV));
 	    if (XFIXNAT (position) >= XFIXNAT (limit))
 	      {
 		position = limit;
@@ -932,9 +948,19 @@ first valid position in OBJECT.  */)
 					       - (0 <= XFIXNUM (position))),
 				  prop, object);
 
-	  while (true)
+	  for (ptrdiff_t distance = SCAN_DISTANCE; ; )
 	    {
-	      position = Fprevious_char_property_change (position, limit);
+	      /* As in Fnext_single_char_property_change.  */
+	      ptrdiff_t pos = XFIXNUM (position);
+	      ptrdiff_t beg = max (BEGV, XFIXNUM (limit));
+	      beg = min (pos, max (beg, pos - distance));
+	      Lisp_Object stop
+		= make_fixnum (previous_overlay_property_change (pos, beg,
+								 prop));
+	      position = Fprevious_single_property_change (position, prop,
+							   object, stop);
+	      distance = (XFIXNUM (position) > beg
+			  ? SCAN_DISTANCE : min (2 * distance, ZV));
 
 	      if (XFIXNAT (position) <= XFIXNAT (limit))
 		{

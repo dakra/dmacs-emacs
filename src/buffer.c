@@ -3233,6 +3233,52 @@ previous_overlay_change (ptrdiff_t pos)
   return prev;
 }
 
+/* Return the first position after POS where an overlay whose property
+   PROP is not nil starts or ends, or LIMIT if there is none before
+   LIMIT.  */
+
+ptrdiff_t
+next_overlay_property_change (ptrdiff_t pos, ptrdiff_t limit, Lisp_Object prop)
+{
+  struct itree_node *node;
+
+  ITREE_FOREACH (node, current_buffer->overlays, pos, limit, ASCENDING)
+    {
+      if (NILP (Foverlay_get (node->data, prop)))
+	continue;
+      if (node->begin > pos)
+	return node->begin;
+      if (node->begin < node->end && node->end < limit)
+	{
+	  limit = node->end;
+	  ITREE_FOREACH_NARROW (pos, limit);
+	}
+    }
+
+  return limit;
+}
+
+/* Return the last position before POS where an overlay whose property
+   PROP is not nil starts or ends, or LIMIT if there is none after
+   LIMIT.  */
+
+ptrdiff_t
+previous_overlay_property_change (ptrdiff_t pos, ptrdiff_t limit,
+				  Lisp_Object prop)
+{
+  struct itree_node *node;
+
+  ITREE_FOREACH (node, current_buffer->overlays, limit, pos, DESCENDING)
+    {
+      if (NILP (Foverlay_get (node->data, prop)))
+	continue;
+      limit = max (limit, node->end < pos ? node->end : node->begin);
+      ITREE_FOREACH_NARROW (limit, pos);
+    }
+
+  return limit;
+}
+
 /* Return true if there exists an overlay with a non-nil
    `mouse-face' property overlapping OVERLAY.  */
 
