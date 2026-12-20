@@ -3728,7 +3728,10 @@ FRAME 0 means change the face on all frames, and change the default
       if (EQ (value, face) || face_inheritance_cycle (f, value, face))
 	signal_error ("Face inheritance results in inheritance cycle", value);
       else if (NILP (tail))
-	ASET (lface, LFACE_INHERIT_INDEX, value);
+	{
+	  old_value = LFACE_INHERIT (lface);
+	  ASET (lface, LFACE_INHERIT_INDEX, value);
+	}
       else
 	signal_error ("Invalid face inheritance", value);
     }
