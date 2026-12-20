@@ -5324,17 +5324,49 @@ lock machinery calls us again."
            (eglot--semtok-request beg end))))
   nil)
 
+(defconst eglot--semtok-checkpoint-spacing 256
+  "Least number of semantic tokens between two checkpoints.")
+
+(defun eglot--semtok-checkpoints (data)
+  "Return the checkpoints for the token vector DATA and the buffer text.
+The value is a cons (KEY . CHECKPOINTS) kept in `eglot--semtok-state'.
+CHECKPOINTS is a list of conses (INDEX . POS), the last one made first:
+a scan that skips every token before the one at INDEX in DATA reaches
+that token with point at POS.  KEY is a list of DATA,
+`buffer-chars-modified-tick' and `enable-multibyte-characters'.  When
+one of them is not `eql' to what it was, the value is a new cons
+without checkpoints, so the contents of DATA must not change."
+  (let ((key (list data (buffer-chars-modified-tick)
+                   enable-multibyte-characters))
+        (table (plist-get eglot--semtok-state :checkpoints)))
+    (unless (and table (cl-every #'eql key (car table)))
+      (setq table (list key))
+      (setf (cl-getf eglot--semtok-state :checkpoints) table))
+    table))
+
 (defun eglot--semtok-font-lock-1 (beg end data)
   "Do the face-painting work for `eglot--semtok-font-lock'."
   (eglot--widening
    (with-silent-modifications
      (remove-list-of-text-properties beg end '(eglot--semtok-token
                                                eglot--semtok-faces))
-     (goto-char (point-min))
      (cl-loop
       with column = 0 with p-beg = 0 with p-end = 0
-      for i from 0 below (length data) by 5
+      with table = (eglot--semtok-checkpoints data)
+      ;; Start at the last checkpoint before BEG, or at the first token.
+      with (start . pos) = (or (cl-loop for cp in (cdr table)
+                                        when (< (cdr cp) beg) return cp)
+                               (cons 0 (point-min)))
+      with step = (* 5 eglot--semtok-checkpoint-spacing)
+      with next = (+ step (or (car (cadr table)) 0))
+      initially (goto-char pos)
+      for i from start below (length data) by 5
+      for napplied from (/ start 5)
       when (> (aref data i) 0) do
+        ;; P-END is 0 as long as every token was skipped.
+        (when (and (>= i next) (zerop p-end))
+          (push (cons i (point)) (cdr table))
+          (setq next (+ i step)))
         (setq column 0)
         (forward-line (aref data i))
       unless (< (point) beg) do
@@ -5353,7 +5385,6 @@ lock machinery calls us again."
           (put-text-property p-beg p-end 'eglot--semtok-faces (cdr decoded))
           (dolist (f (cdr decoded))
             (add-face-text-property p-beg p-end f)))
-      count 1 into napplied
       finally (cl-return (cons napplied 'normal))))))
 
 (defun eglot--semtok-font-lock-2 (beg end)
