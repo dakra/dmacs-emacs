@@ -380,6 +380,7 @@ static struct face *realize_tty_face (struct face_cache *,
 static bool realize_basic_faces (struct frame *);
 static bool realize_default_face (struct frame *);
 static void realize_named_face (struct frame *, Lisp_Object, int);
+static Lisp_Object basic_face_name (int);
 static struct face_cache *make_face_cache (struct frame *);
 static void free_face_cache (struct face_cache *);
 static bool merge_face_ref (struct window *w,
@@ -3208,6 +3209,126 @@ The value is TO.  */)
 }
 
 
+/* The number of realized faces in a frame's face cache above which a
+   change of a named face frees them all.  */
+
+#define FACE_CACHE_FLUSH_LIMIT 4000
+
+/* Limits of face_ref_reaches: how deep it follows nested lists and
+   inheritance, and how many references it examines for one change of
+   a face.  */
+
+#define FACE_REF_MAX_DEPTH 20
+#define FACE_REF_MAX_STEPS 5000
+
+/* Return true if REF names FACE or a face that inherits from FACE on
+   frame F.  REF is a face name or any list structure with face names
+   in it, such as the value of an :inherit attribute or of
+   `face-remapping-alist'; whatever else it contains is ignored.
+   FACE is a face name with aliases resolved.
+
+   REF can be malformed, and inheritance and aliases can contain
+   loops.  This function neither signals nor quits.  It counts *STEPS
+   down, and returns true when that reaches zero or when REF is nested
+   deeper than DEPTH.  */
+
+static bool
+face_ref_reaches (struct frame *f, Lisp_Object ref, Lisp_Object face,
+		  int depth, int *steps)
+{
+  if (depth == 0 || *steps == 0)
+    return true;
+  --*steps;
+
+  FOR_EACH_TAIL_SAFE (ref)
+    if (face_ref_reaches (f, XCAR (ref), face, depth - 1, steps))
+      return true;
+
+  if (STRINGP (ref))
+    ref = Fintern_soft (ref, Qnil);
+  if (NILP (ref) || !SYMBOLP (ref))
+    return false;
+
+  ref = resolve_face_name (ref, false);
+  if (EQ (ref, face))
+    return true;
+
+  Lisp_Object lface = lface_from_face_name_no_resolve (f, ref, false);
+  return (!NILP (lface)
+	  && face_ref_reaches (f, LFACE_INHERIT (lface), face, depth - 1,
+			       steps));
+}
+
+/* Return true if a change of an attribute of the named face FACE on
+   frame F requires that the realized faces of F be freed.
+
+   A realized face stays valid for the attributes it was realized
+   from, and redisplaying the windows of F looks their faces up by
+   name again.  The realized faces must be freed when something that
+   redisplay does not look up again depends on FACE: the basic faces,
+   which have fixed face ids, the faces of the fringe, which are
+   looked up when the fringe is drawn, and the face of a mouse
+   highlight.  They are also freed when the change is made during
+   redisplay, which could miss it otherwise, and when the face cache
+   has grown large.  */
+
+static bool
+face_change_needs_flush (struct frame *f, Lisp_Object face)
+{
+  struct face_cache *c = FRAME_FACE_CACHE (f);
+  int steps = FACE_REF_MAX_STEPS;
+
+  for (int id = 0; id < BASIC_FACE_ID_SENTINEL; id++)
+    {
+      Lisp_Object name = basic_face_name (id);
+      Lisp_Object lface;
+
+      /* A basic face is realized from the definition under its own
+	 name, while other uses of a name that is an alias take the
+	 definition of the alias's target.  */
+      if (EQ (name, face) || !EQ (resolve_face_name (name, false), name))
+	return true;
+      lface = lface_from_face_name_no_resolve (f, name, false);
+      if (!NILP (lface)
+	  && face_ref_reaches (f, LFACE_INHERIT (lface), face,
+			       FACE_REF_MAX_DEPTH, &steps))
+	return true;
+    }
+
+#ifdef HAVE_WINDOW_SYSTEM
+  if (face_ref_reaches (f, fringe_bitmap_faces (), face,
+			FACE_REF_MAX_DEPTH, &steps))
+    return true;
+#endif
+
+  /* The face of a fringe is looked up with the face remappings of
+     the buffer that is current when the fringe is drawn, which for
+     the fringes of a window is the window's buffer.
+     buffer_local_value signals an error for a variable without a
+     default value.  */
+  if (NILP (Fdefault_boundp (Qface_remapping_alist))
+      || face_ref_reaches (f, Vface_remapping_alist, face,
+			   FACE_REF_MAX_DEPTH, &steps))
+    return true;
+  for (Lisp_Object tail = window_list (); CONSP (tail); tail = XCDR (tail))
+    {
+      struct window *w = XWINDOW (XCAR (tail));
+
+      if (WINDOW_XFRAME (w) == f
+	  && BUFFERP (w->contents)
+	  && face_ref_reaches (f, buffer_local_value (Qface_remapping_alist,
+						      w->contents),
+			       face, FACE_REF_MAX_DEPTH, &steps))
+	return true;
+    }
+
+  return (redisplaying_p
+	  || FRAME_INITIAL_P (f)
+	  || !c
+	  || c->used > FACE_CACHE_FLUSH_LIMIT
+	  || !NILP (MOUSE_HL_INFO (f)->mouse_face_window));
+}
+
 #define HANDLE_INVALID_NIL_VALUE(A,F)					\
   if (NILP (value))							\
     {									\
@@ -3769,16 +3890,22 @@ FRAME 0 means change the face on all frames, and change the default
     }
 
   /* Changing a named face means that all realized faces depending on
-     that face are invalid.  Since we cannot tell which realized faces
-     depend on the face, make sure they are all removed.  This is done
-     by setting face_change.  The next call to init_iterator will then
-     free realized faces.  */
+     that face are invalid.  Redisplaying the frame replaces them in
+     its windows.  Where that is not enough, make sure all realized
+     faces are removed.  This is done by setting face_change.  The
+     next call to init_iterator will then free realized faces.  */
   if (!EQ (frame, Qt)
       && NILP (Fget (face, Qface_no_inherit))
       && NILP (Fequal (old_value, value)))
     {
-      f->face_change = true;
       fset_redisplay (f);
+      if (!f->face_change)
+	{
+	  if (face_change_needs_flush (f, face))
+	    f->face_change = true;
+	  else
+	    forget_escape_and_glyphless_faces ();
+	}
     }
 
   if (!UNSPECIFIEDP (value) && !IGNORE_DEFFACE_P (value)
@@ -5224,20 +5351,12 @@ lookup_named_face (struct window *w, struct frame *f,
 }
 
 
-/* Return the display face-id of the basic face whose canonical face-id
-   is FACE_ID.  The return value will usually simply be FACE_ID, unless that
-   basic face has been remapped via Vface_remapping_alist.  This function is
-   conservative: if something goes wrong, it will simply return FACE_ID
-   rather than signal an error.  Window W, if non-NULL, is used to filter
-   face specifications for remapping.  */
-int
-lookup_basic_face (struct window *w, struct frame *f, int face_id)
-{
-  Lisp_Object name, mapping;
-  int remapped_face_id;
+/* Return the name of the basic face whose face-id is FACE_ID.  */
 
-  if (NILP (Vface_remapping_alist))
-    return face_id;		/* Nothing to do.  */
+static Lisp_Object
+basic_face_name (int face_id)
+{
+  Lisp_Object name;
 
   switch (face_id)
     {
@@ -5267,6 +5386,26 @@ lookup_basic_face (struct window *w, struct frame *f, int face_id)
     default:
       emacs_abort (); /* the caller is supposed to pass us a basic face id */
     }
+
+  return name;
+}
+
+/* Return the display face-id of the basic face whose canonical face-id
+   is FACE_ID.  The return value will usually simply be FACE_ID, unless that
+   basic face has been remapped via Vface_remapping_alist.  This function is
+   conservative: if something goes wrong, it will simply return FACE_ID
+   rather than signal an error.  Window W, if non-NULL, is used to filter
+   face specifications for remapping.  */
+int
+lookup_basic_face (struct window *w, struct frame *f, int face_id)
+{
+  Lisp_Object name, mapping;
+  int remapped_face_id;
+
+  if (NILP (Vface_remapping_alist))
+    return face_id;		/* Nothing to do.  */
+
+  name = basic_face_name (face_id);
 
   /* Do a quick scan through Vface_remapping_alist, and return immediately
      if there is no remapping for face NAME.  This is just an optimization

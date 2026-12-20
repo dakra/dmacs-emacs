@@ -3705,6 +3705,7 @@ void draw_fringe_bitmap (struct window *, struct glyph_row *, int);
 void draw_row_fringe_bitmaps (struct window *, struct glyph_row *);
 bool draw_window_fringes (struct window *, bool);
 bool update_window_fringes (struct window *, bool);
+Lisp_Object fringe_bitmap_faces (void);
 
 void gui_init_fringe (struct redisplay_interface *);
 
