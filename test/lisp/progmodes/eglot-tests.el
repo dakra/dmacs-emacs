@@ -1801,6 +1801,116 @@ GUESSED-MAJOR-MODES-SYM are bound to the useful return values of
       (search-forward "int y")
       (should (memq 'eglot-semantic-variable (eglot--semtok-faces))))))
 
+(defun eglot--tests-semtok-fill (nlines)
+  "Insert NLINES lines of text and return semantic tokens for them.
+Every seventh line is empty.  The others hold a variable, a function
+and another variable, of six characters each."
+  (let ((gap 0) (data nil))
+    (dotimes (k nlines)
+      (if (zerop (% k 7))
+          (insert "\n")
+        (insert (format "v%05d = f%05d (w%05d);\n" k k k))
+        (dolist (int (list gap 0 6 0 0  0 9 6 1 0  0 8 6 0 0))
+          (push int data))
+        (setq gap 0))
+      (setq gap (1+ gap)))
+    (vconcat (nreverse data))))
+
+(defun eglot--tests-semtok-chunks (size)
+  "Return the buffer as a list of regions (BEG . END) of whole lines.
+A region ends at the first line start that is more than SIZE
+characters after its start, or at the end of the buffer."
+  (let ((chunks nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((beg (point)))
+          (forward-char (min size (- (point-max) (point))))
+          (forward-line 1)
+          (push (cons beg (point)) chunks))))
+    (nreverse chunks)))
+
+(defun eglot--tests-semtok-paint (chunks data)
+  "Paint the tokens of DATA in CHUNKS, one region after the other.
+Return the buffer text with the text properties that it has then."
+  (with-silent-modifications
+    (set-text-properties (point-min) (point-max) nil))
+  (cl-letf (((symbol-function 'eglot--semtok-decode-token)
+             (lambda (tok)
+               (if (zerop (car tok))
+                   '(("variable") eglot-semantic-variable)
+                 '(("function") eglot-semantic-function)))))
+    (cl-loop for (beg . end) in chunks
+             do (eglot--semtok-font-lock-1 beg end data)))
+  (buffer-string))
+
+(defun eglot--tests-semtok-alike-p (chunks data)
+  "Return non-nil if CHUNKS paint DATA like one region for the whole buffer."
+  (equal-including-properties
+   (eglot--tests-semtok-paint chunks data)
+   (eglot--tests-semtok-paint (list (cons (point-min) (point-max))) data)))
+
+(defun eglot--tests-semtok-painted-p ()
+  "Return non-nil if the text of `eglot--tests-semtok-fill' is painted.
+That is, if its names have the text properties of their tokens and
+the rest of the buffer has none."
+  (let ((painted (buffer-string)))
+    (with-silent-modifications
+      (set-text-properties (point-min) (point-max) nil)
+      (save-excursion
+        (goto-char (point-min))
+        (while (re-search-forward "[fvw][0-9]+" nil t)
+          (let* ((name (if (eq (char-after (match-beginning 0)) ?f)
+                           "function"
+                         "variable"))
+                 (face (intern (concat "eglot-semantic-" name))))
+            (add-text-properties
+             (match-beginning 0) (match-end 0)
+             `(eglot--semtok-names (,name) eglot--semtok-faces (,face)
+               face ,face))))))
+    (equal-including-properties painted (buffer-string))))
+
+(ert-deftest eglot-test-semtok-chunk-order ()
+  "Test that semantic tokens are painted alike in any order of chunks."
+  (with-temp-buffer
+    (let* ((data (eglot--tests-semtok-fill 3000))
+           (chunks (eglot--tests-semtok-chunks 1500))
+           (zigzag (cl-loop for a in chunks for b in (reverse chunks)
+                            collect a collect b))
+           (lines (eglot--tests-semtok-chunks 0))
+           (other (copy-sequence data)))
+      (eglot--tests-semtok-paint (list (cons (point-min) (point-max))) data)
+      (should (eglot--tests-semtok-painted-p))
+      (dolist (fresh '(t nil))
+        (dolist (order (list chunks (reverse chunks) zigzag (reverse lines)))
+          (when fresh (setq eglot--semtok-state nil))
+          (should (eglot--tests-semtok-alike-p order data))))
+      ;; Also after a change of the text, of the token vector and of
+      ;; the text representation.
+      (aset other 0 (1+ (aref other 0)))
+      (dolist (change (list (lambda () (goto-char (point-min)) (insert "é"))
+                            (lambda () (setq data other))
+                            (lambda () (set-buffer-multibyte nil))))
+        (funcall change)
+        (should (eglot--tests-semtok-alike-p
+                 (reverse (eglot--tests-semtok-chunks 1500)) data))))))
+
+(ert-deftest eglot-test-semtok-chunk-cost ()
+  "Test that a chunk near the buffer end is not much slower to paint.
+Painting it takes less than five times as long as the first chunk."
+  :tags '(:expensive-test)
+  (with-temp-buffer
+    (let* ((data (eglot--tests-semtok-fill 100000))
+           (chunks (eglot--tests-semtok-chunks 1500))
+           (time (lambda (chunk)
+                   (cl-loop repeat 5 minimize
+                            (car (benchmark-run 20
+                                   (eglot--semtok-font-lock-1
+                                    (car chunk) (cdr chunk) data)))))))
+      (cl-letf (((symbol-function 'eglot--semtok-decode-token) #'ignore))
+        (should (< (funcall time (car (last chunks 2)))
+                   (* 5 (funcall time (car chunks)))))))))
+
 (provide 'eglot-tests)
 
 ;; Local Variables:
