@@ -639,6 +639,10 @@ shown in the frame."
 (declare-function gpu-video-seek "mtlfns.m" (seconds &optional frame))
 (declare-function gpu-video-playing-p "mtlfns.m" (&optional frame))
 (declare-function gpu-video-size "mtlfns.m" (&optional frame))
+(declare-function gpu-video-set-speed "mtlfns.m" (rate &optional frame))
+(declare-function gpu-video-set-volume "mtlfns.m" (volume &optional frame))
+(declare-function gpu-video-mute "mtlfns.m" (muted &optional frame))
+(declare-function gpu-video-step "mtlfns.m" (n &optional frame))
 
 (defcustom gpu-video-file-extensions '("mp4" "mov" "m4v" "3gp")
   "File extensions opened in `gpu-video-mode'.
@@ -651,6 +655,19 @@ effect on the next call to `gpu-video-register-auto-mode'."
   "Seconds to jump with `gpu-video-seek-forward' and `gpu-video-seek-backward'."
   :type 'number
   :group 'gpu)
+
+(defcustom gpu-video-seek-long-step 60
+  "Seconds to jump with the long seek commands.
+These are `gpu-video-seek-long-forward' and `gpu-video-seek-long-backward'."
+  :type 'number
+  :group 'gpu)
+
+(defvar gpu-video--speed 1.0
+  "Playback rate of the videos in `gpu-video-mode' buffers.")
+(defvar gpu-video--volume 1.0
+  "Audio volume of the videos in `gpu-video-mode' buffers, 0.0 to 1.0.")
+(defvar gpu-video--muted nil
+  "Non-nil when the videos in `gpu-video-mode' buffers are muted.")
 
 (defvar-local gpu-video--file nil
   "Path of the video played in this buffer.")
@@ -733,8 +750,14 @@ effect on the next call to `gpu-video-register-auto-mode'."
                                 'help-echo "Play/pause (SPC)"))
             (insert "   "
                     (gpu-video--format-time pos) " / "
-                    (gpu-video--format-time dur)
-                    "\n")
+                    (gpu-video--format-time dur))
+            (let ((speed (format "%.2f×" gpu-video--speed))
+                  (volume (round (* 100 gpu-video--volume))))
+              (unless (equal speed "1.00×")
+                (insert "   " speed))
+              (cond (gpu-video--muted (insert "   muted"))
+                    ((< volume 100) (insert (format "   vol %d%%" volume)))))
+            (insert "\n")
             (if (and (display-graphic-p) (image-type-available-p 'svg))
                 (let ((start (point)))
                   (insert-image (gpu-video--bar-svg gpu-video--width frac) "-")
@@ -798,12 +821,102 @@ EVENT is the initiating down-mouse event."
   (interactive "p")
   (gpu-video--relative-seek (- (* (or n 1) gpu-video-seek-step))))
 
+(defun gpu-video-seek-long-forward (&optional n)
+  "Jump forward N times `gpu-video-seek-long-step' seconds (N defaults to 1)."
+  (interactive "p")
+  (gpu-video--relative-seek (* (or n 1) gpu-video-seek-long-step)))
+
+(defun gpu-video-seek-long-backward (&optional n)
+  "Jump backward N times `gpu-video-seek-long-step' seconds (N defaults to 1)."
+  (interactive "p")
+  (gpu-video--relative-seek (- (* (or n 1) gpu-video-seek-long-step))))
+
+(defun gpu-video-seek-short-forward (&optional n)
+  "Jump forward by N seconds (N defaults to 1)."
+  (interactive "p")
+  (gpu-video--relative-seek (or n 1)))
+
+(defun gpu-video-seek-short-backward (&optional n)
+  "Jump backward by N seconds (N defaults to 1)."
+  (interactive "p")
+  (gpu-video--relative-seek (- (or n 1))))
+
 (defun gpu-video-seek-start ()
   "Seek to the beginning of the video."
   (interactive)
   (when (frame-live-p gpu-video--frame)
     (gpu-video-seek 0 gpu-video--frame)
     (gpu-video--draw-controls (current-buffer))))
+
+(defun gpu-video--set-speed (rate)
+  "Set the playback rate to RATE, kept between 1/32 and 32."
+  (setq gpu-video--speed (max (/ 1.0 32) (min 32.0 rate)))
+  (when (frame-live-p gpu-video--frame)
+    (gpu-video-set-speed gpu-video--speed gpu-video--frame))
+  (gpu-video--draw-controls (current-buffer)))
+
+(defun gpu-video-faster ()
+  "Multiply the playback rate by 1.1."
+  (interactive)
+  (gpu-video--set-speed (* gpu-video--speed 1.1)))
+
+(defun gpu-video-slower ()
+  "Divide the playback rate by 1.1."
+  (interactive)
+  (gpu-video--set-speed (/ gpu-video--speed 1.1)))
+
+(defun gpu-video-double-speed ()
+  "Double the playback rate."
+  (interactive)
+  (gpu-video--set-speed (* gpu-video--speed 2)))
+
+(defun gpu-video-halve-speed ()
+  "Halve the playback rate."
+  (interactive)
+  (gpu-video--set-speed (/ gpu-video--speed 2)))
+
+(defun gpu-video-reset-speed ()
+  "Play at normal speed."
+  (interactive)
+  (gpu-video--set-speed 1.0))
+
+(defun gpu-video--set-volume (volume)
+  "Set the audio volume to VOLUME, kept between 0.0 and 1.0."
+  (setq gpu-video--volume (max 0.0 (min 1.0 volume)))
+  (when (frame-live-p gpu-video--frame)
+    (gpu-video-set-volume gpu-video--volume gpu-video--frame))
+  (gpu-video--draw-controls (current-buffer)))
+
+(defun gpu-video-volume-up ()
+  "Raise the audio volume by 2% of the maximum."
+  (interactive)
+  (gpu-video--set-volume (+ gpu-video--volume 0.02)))
+
+(defun gpu-video-volume-down ()
+  "Lower the audio volume by 2% of the maximum."
+  (interactive)
+  (gpu-video--set-volume (- gpu-video--volume 0.02)))
+
+(defun gpu-video-toggle-mute ()
+  "Mute or unmute the audio."
+  (interactive)
+  (setq gpu-video--muted (not gpu-video--muted))
+  (when (frame-live-p gpu-video--frame)
+    (gpu-video-mute gpu-video--muted gpu-video--frame))
+  (gpu-video--draw-controls (current-buffer)))
+
+(defun gpu-video-step-forward (&optional n)
+  "Pause and step N frames forward (N defaults to 1)."
+  (interactive "p")
+  (when (and (frame-live-p gpu-video--frame)
+             (gpu-video-step (or n 1) gpu-video--frame))
+    (setq gpu-video--paused t))
+  (gpu-video--draw-controls (current-buffer)))
+
+(defun gpu-video-step-backward (&optional n)
+  "Pause and step N frames backward (N defaults to 1)."
+  (interactive "p")
+  (gpu-video-step-forward (- (or n 1))))
 
 (defun gpu-video--fit (buf win frame)
   "Size and position BUF's video rectangle inside WIN on FRAME.
@@ -850,6 +963,9 @@ If the video cannot be opened, stop BUF's playback and say so."
                         (max 1 gpu-video--width) (max 1 gpu-video--height)
                         t frame)
         (progn
+          (gpu-video-set-speed gpu-video--speed frame)
+          (gpu-video-set-volume gpu-video--volume frame)
+          (gpu-video-mute gpu-video--muted frame)
           (set-frame-parameter frame 'gpu-video-owner buf)
           (setq gpu-video--paused nil))
       ;; Opening closed the frame's previous player.
@@ -953,8 +1069,25 @@ several video buffers visible, the one selected last plays."
     (define-key m (kbd "SPC") #'gpu-video-toggle-play)
     (define-key m (kbd "<left>") #'gpu-video-seek-backward)
     (define-key m (kbd "<right>") #'gpu-video-seek-forward)
+    (define-key m (kbd "<up>") #'gpu-video-seek-long-forward)
+    (define-key m (kbd "<down>") #'gpu-video-seek-long-backward)
+    (define-key m (kbd "S-<right>") #'gpu-video-seek-short-forward)
+    (define-key m (kbd "S-<left>") #'gpu-video-seek-short-backward)
     (define-key m (kbd "<") #'gpu-video-seek-start)
     (define-key m (kbd "M-<") #'gpu-video-seek-start)
+    (define-key m (kbd "<home>") #'gpu-video-seek-start)
+    (define-key m (kbd "p") #'gpu-video-toggle-play)
+    (define-key m (kbd "f") #'toggle-frame-fullscreen)
+    (define-key m (kbd "]") #'gpu-video-faster)
+    (define-key m (kbd "[") #'gpu-video-slower)
+    (define-key m (kbd "}") #'gpu-video-double-speed)
+    (define-key m (kbd "{") #'gpu-video-halve-speed)
+    (define-key m (kbd "DEL") #'gpu-video-reset-speed)
+    (define-key m (kbd "0") #'gpu-video-volume-up)
+    (define-key m (kbd "9") #'gpu-video-volume-down)
+    (define-key m (kbd "m") #'gpu-video-toggle-mute)
+    (define-key m (kbd ".") #'gpu-video-step-forward)
+    (define-key m (kbd ",") #'gpu-video-step-backward)
     m)
   "Keymap for `gpu-video-mode'.")
 

@@ -421,6 +421,12 @@ In order, oldest first:
   when a package such as posframe or corfu creates it with
   `after-make-frame-functions` bound to nil.  Its `alpha-background`
   then takes effect.
+- **Metal: control speed, volume and frame steps in gpu-video-mode**:
+  keys as in mpv: the up and down arrows jump by
+  `gpu-video-seek-long-step` seconds, Shift with the left and right
+  arrows by one second, `[`, `]`, `{`, `}` and DEL change the playback
+  speed, `9`, `0` and `m` the volume, `.` and `,` step one frame, `p`
+  pauses and `f` toggles fullscreen.
 
 ## Building
 
@@ -573,6 +579,7 @@ Video files open in `gpu-video-mode`, which plays them in the buffer:
 | --- | --- | --- |
 | `gpu-video-file-extensions` | `("mp4" "mov" "m4v" "3gp")` | Extensions of the files to open in that mode.  Call `gpu-video-register-auto-mode` after a change. |
 | `gpu-video-seek-step` | `5` | Seconds that the left and right arrow keys jump. |
+| `gpu-video-seek-long-step` | `60` | Seconds that the up and down arrow keys jump. |
 
 `gpu-enable-on-startup` is set to t at startup, after the init file, so
 it cannot be used to turn the backend off; use `EMACS_GPU_DISABLE` for
