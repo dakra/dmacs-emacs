@@ -148,4 +148,47 @@ protocol EXTENSION (see `xterm-mouse-event').  The value has an element
                    '((down-mouse-1 2 2) (drag-mouse-1 2 5))))
     (should (eq (get 'drag-mouse-1 'event-kind) 'mouse-click))))
 
+(ert-deftest xt-mouse-wheel-while-button-held ()
+  "A wheel event leaves the press of a held button alone."
+  (skip-unless noninteractive)
+  (dolist (wheel '(wheel-up mouse-4))
+    (let ((track-mouse nil)
+          (mouse-wheel-buttons (and (eq wheel 'wheel-up)
+                                    '((4 . wheel-up)))))
+      ;; At the position of the press, then at another one.
+      (should (equal (xt-mouse-tests--translate
+                      1006 "0;3;4M" "64;3;4M" "0;6;4m")
+                     `((down-mouse-1 2 2) (,wheel 2 2) (drag-mouse-1 2 5))))
+      (should (equal (xt-mouse-tests--translate
+                      1006 "0;3;4M" "64;4;4M" "0;6;4m")
+                     `((down-mouse-1 2 2) (,wheel 3 3) (drag-mouse-1 2 5))))))
+  (let ((track-mouse t)
+        (mouse-wheel-buttons '((4 . wheel-up))))
+    (should (equal (xt-mouse-tests--translate
+                    1006 "0;3;4M" "64;4;4M" "0;6;4m")
+                   '((down-mouse-1 2 2) (wheel-up 3 3)
+                     (mouse-movement 5 5) (drag-mouse-1 2 5))))))
+
+(ert-deftest xt-mouse-wheel-while-button-held-default-protocol ()
+  "The release after a wheel event is that of the button pressed.
+In the default protocol a release report does not name the button."
+  (skip-unless noninteractive)
+  (let ((track-mouse nil)
+        (mouse-wheel-buttons '((4 . wheel-up))))
+    (should (equal (xt-mouse-tests--translate nil "\"#$" "`$$" "#&$")
+                   '((down-mouse-3 2 2) (wheel-up 3 3) (drag-mouse-3 2 5))))))
+
+(ert-deftest xt-mouse-wheel-without-button ()
+  "A wheel report is translated to one event."
+  (skip-unless noninteractive)
+  (let ((mouse-wheel-buttons '((4 . wheel-up) (5 . wheel-down)
+                               (6 . wheel-left) (7 . wheel-right))))
+    (should (equal (xt-mouse-tests--translate
+                    1006 "64;3;4M" "65;3;4M" "66;3;4M" "67;3;4M" "84;3;4M")
+                   '((wheel-up 2 2) (wheel-down 2 2) (wheel-left 2 2)
+                     (wheel-right 2 2) (C-S-wheel-up 2 2)))))
+  (let ((mouse-wheel-buttons nil))
+    (should (equal (xt-mouse-tests--translate 1006 "64;3;4M" "67;3;4M")
+                   '((mouse-4 2 2) (mouse-7 2 2))))))
+
 ;;; xt-mouse-tests.el ends here
