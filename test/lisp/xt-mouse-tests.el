@@ -113,4 +113,39 @@
         (cl-destructuring-bind (_ _ xy . rest) position
           (should (equal xy '(1568 . 271))))))))
 
+;; The tests below call `xterm-mouse-translate-1' directly, which needs no
+;; terminal and works in the window of the batch frame.
+
+(defun xt-mouse-tests--translate (extension &rest reports)
+  "Return the events that mouse REPORTS are translated to.
+REPORTS are strings without the prefix that introduces a report, in the
+protocol EXTENSION (see `xterm-mouse-event').  The value has an element
+\(TYPE START-COLUMN END-COLUMN) for each event."
+  (with-temp-buffer
+    (dotimes (_ 8) (insert "abcdefgh\n"))
+    (save-window-excursion
+      (delete-other-windows)
+      (set-window-buffer nil (current-buffer))
+      (cl-letf (((terminal-parameter nil 'xterm-mouse-last-down) nil)
+                ((terminal-parameter nil 'xterm-mouse-last-click) nil))
+        (mapcan
+         (lambda (report)
+           (let ((unread-command-events (append report nil)))
+             (mapcar (lambda (event)
+                       (list (car event)
+                             (car (posn-col-row (event-start event)))
+                             (car (posn-col-row (event-end event)))))
+                     (append (xterm-mouse-translate-1 extension)
+                             unread-command-events))))
+         reports)))))
+
+(ert-deftest xt-mouse-drag-event-kind ()
+  "The symbol of a drag event has the property `event-kind'."
+  (skip-unless noninteractive)
+  (cl-letf (((get 'drag-mouse-1 'event-kind) nil)
+            (track-mouse nil))
+    (should (equal (xt-mouse-tests--translate 1006 "0;3;4M" "0;6;4m")
+                   '((down-mouse-1 2 2) (drag-mouse-1 2 5))))
+    (should (eq (get 'drag-mouse-1 'event-kind) 'mouse-click))))
+
 ;;; xt-mouse-tests.el ends here
