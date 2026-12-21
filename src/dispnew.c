@@ -3435,7 +3435,8 @@ DEFUN ("frame--z-order-lessp", Fframe__z_order_lessp, Sframe__z_order_lessp,
        2, 2, 0, doc: /* Internal frame sorting function A < B.  */)
   (Lisp_Object a, Lisp_Object b)
 {
-  eassert (FRAMEP (a) && FRAMEP (b));
+  CHECK_FRAME (a);
+  CHECK_FRAME (b);
   return frame_z_order_cmp (XFRAME (a), XFRAME (b)) < 0 ? Qt : Qnil;
 }
 
@@ -4228,9 +4229,12 @@ rely on input events such as updating display for mouse-face
 properties or updating the help echo text.  */)
   (Lisp_Object mouse_frame, Lisp_Object mouse_x, Lisp_Object mouse_y)
 {
-  CHECK_FRAME (mouse_frame);
+  CHECK_LIVE_FRAME (mouse_frame);
   CHECK_FIXNUM (mouse_x);
   CHECK_FIXNUM (mouse_y);
+
+  if (FRAME_INITIAL_P (XFRAME (mouse_frame)))
+    return Qnil;
 
   update_mouse_position (XFRAME (mouse_frame), XFIXNUM (mouse_x),
                          XFIXNUM (mouse_y));

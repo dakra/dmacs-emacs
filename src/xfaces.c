@@ -4128,6 +4128,7 @@ ordinary `x-get-resource' doesn't take a frame argument.  */)
   CHECK_STRING (resource);
   CHECK_STRING (class);
   f = decode_live_frame (frame);
+  check_window_system (f);
   block_input ();
   value = gui_display_get_resource (FRAME_DISPLAY_INFO (f),
                                     resource, class, Qnil, Qnil);

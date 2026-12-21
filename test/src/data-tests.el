@@ -1021,4 +1021,27 @@ comparing the subr with a much slower Lisp implementation."
       (should-error (setq overwrite-mode 'foo))
       (should (equal overwrite-mode 'overwrite-mode-binary)))))
 
+(ert-deftest data-tests-argument-types ()
+  "Test that some primitives check the type of their arguments."
+  (dolist (form `((get-variable-watchers "foo")
+                  (internal--define-uninitialized-variable "foo")
+                  (command-error-default-function (make-marker) "" nil)
+                  (frame--z-order-lessp nil nil)
+                  (menu-bar-menu-at-x-y nil nil)
+                  (lread--substitute-object-in-subtree (list 1) 1 nil)
+                  (window-discard-buffer-from-window nil (selected-window))
+                  ,@(when (fboundp 'fringe-bitmaps-at-pos)
+                      '((fringe-bitmaps-at-pos
+                         1 (let ((window (split-window)))
+                             (delete-window window)
+                             window))))))
+    (ert-info ((format "%S" form))
+      (should-error (eval form t) :type 'wrong-type-argument))))
+
+(ert-deftest data-tests-frame-without-window-system ()
+  "Test primitives that need a window system or a terminal."
+  (skip-unless noninteractive)
+  (should-error (internal-face-x-get-resource "foo" "Foo"))
+  (should-not (display--update-for-mouse-movement (selected-frame) 1 1)))
+
 ;;; data-tests.el ends here
