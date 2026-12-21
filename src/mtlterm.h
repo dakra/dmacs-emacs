@@ -162,6 +162,12 @@ typedef struct mtl_spring {
 /* Window-interior clip (logical px); NSZeroRect = no clipping.  Keeps a
    half-scrolled video from bleeding over the mode line. */
 @property (nonatomic, assign) NSRect                    clipRect;
+/* Playback rate used whenever playback runs; 1.0 is normal speed.  */
+@property (nonatomic, assign) float                     speed;
+/* Until this CACurrentMediaTime, the compositor looks for a new frame
+   at every refresh, so that a seek or step shows while paused.  Guarded
+   by mtl_comp_mutex.  */
+@property (nonatomic, assign) double                    settleUntil;
 /* Whether playback is running, so that new frames are to be expected.
    The main thread sets it, the compositor thread reads it.  */
 @property (atomic, assign) BOOL                         playing;
@@ -309,6 +315,10 @@ extern double mtl_video_position (struct frame *f);
 extern bool mtl_video_seek (struct frame *f, double secs);
 extern int mtl_video_playing (struct frame *f);
 extern bool mtl_video_size (struct frame *f, double *w, double *h);
+extern bool mtl_video_set_speed (struct frame *f, double rate);
+extern bool mtl_video_set_volume (struct frame *f, double volume);
+extern bool mtl_video_set_muted (struct frame *f, bool muted);
+extern bool mtl_video_step (struct frame *f, int count);
 
 /* Buffer-switch crossfade: snapshot current content, fade it out over
    DURATION seconds while the new content shows underneath. */
