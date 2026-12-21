@@ -3520,11 +3520,11 @@ FUNCTION must be a function of one argument, and must return a value
 	  goto concat;
 	}
     }
-  ptrdiff_t nmapped = mapcar1 (leni, args, function, sequence);
-  eassert (nmapped == leni);
+  /* FUNCTION may have made SEQUENCE shorter.  */
+  leni = mapcar1 (leni, args, function, sequence);
 
  concat: ;
-  ptrdiff_t nargs = args_alloc;
+  ptrdiff_t nargs = 2 * leni - 1;
   if (NILP (separator) || (STRINGP (separator) && SCHARS (separator) == 0))
     nargs = leni;
   else
