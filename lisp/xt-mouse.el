@@ -125,6 +125,10 @@ https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)."
 					 "\\`\\([ACMHSs]-\\)*" "\\&drag-"
 					 (symbol-name ev-command) t))
 				down-data ev-data))))
+	      ;; Without an `event-kind', a drag that starts on a mode line
+	      ;; or a window border is taken for one in the text area.
+	      (when (consp drag)
+		(put (car drag) 'event-kind 'mouse-click))
 	      (if (null track-mouse)
 		  (vector drag)
 		(push drag unread-command-events)
