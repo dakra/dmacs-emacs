@@ -2644,6 +2644,11 @@ encode_coding_emacs_mule (struct coding_system *coding)
 		}
 	      CODING_CHAR_CHARSET (coding, dst, dst_end, c, charset_list,
 				   &code, charset);
+	      if (! charset)
+		{
+		  EMIT_ONE_ASCII_BYTE (CODING_INHIBIT_CHARACTER_SUBSTITUTION);
+		  continue;
+		}
 	    }
 	  dimension = CHARSET_DIMENSION (charset);
 	  emacs_mule_id = CHARSET_EMACS_MULE_ID (charset);
@@ -4501,19 +4506,16 @@ encode_coding_iso_2022 (struct coding_system *coding)
 	  else
 	    CODING_CHAR_CHARSET (coding, dst, dst_end, c, charset_list,
 				 NULL, charset);
+	  if (!charset && !(coding->mode & CODING_MODE_SAFE_ENCODING))
+	    {
+	      c = coding->default_char;
+	      CODING_CHAR_CHARSET (coding, dst, dst_end, c,
+				   charset_list, NULL, charset);
+	    }
 	  if (!charset)
 	    {
-	      if (coding->mode & CODING_MODE_SAFE_ENCODING)
-		{
-		  c = CODING_INHIBIT_CHARACTER_SUBSTITUTION;
-		  charset = CHARSET_FROM_ID (charset_ascii);
-		}
-	      else
-		{
-		  c = coding->default_char;
-		  CODING_CHAR_CHARSET (coding, dst, dst_end, c,
-				       charset_list, NULL, charset);
-		}
+	      c = CODING_INHIBIT_CHARACTER_SUBSTITUTION;
+	      charset = CHARSET_FROM_ID (charset_ascii);
 	    }
 	  ENCODE_ISO_CHARACTER (charset, c);
 	}
@@ -4935,19 +4937,16 @@ encode_coding_sjis (struct coding_system *coding)
 	  CODING_CHAR_CHARSET (coding, dst, dst_end, c, charset_list,
 			       &code, charset);
 
+	  if (!charset && !(coding->mode & CODING_MODE_SAFE_ENCODING))
+	    {
+	      c = coding->default_char;
+	      CODING_CHAR_CHARSET (coding, dst, dst_end, c,
+				   charset_list, &code, charset);
+	    }
 	  if (!charset)
 	    {
-	      if (coding->mode & CODING_MODE_SAFE_ENCODING)
-		{
-		  code = CODING_INHIBIT_CHARACTER_SUBSTITUTION;
-		  charset = CHARSET_FROM_ID (charset_ascii);
-		}
-	      else
-		{
-		  c = coding->default_char;
-		  CODING_CHAR_CHARSET (coding, dst, dst_end, c,
-				       charset_list, &code, charset);
-		}
+	      code = CODING_INHIBIT_CHARACTER_SUBSTITUTION;
+	      charset = CHARSET_FROM_ID (charset_ascii);
 	    }
 	  if (code == CHARSET_INVALID_CODE (charset))
 	    emacs_abort ();
@@ -5025,19 +5024,16 @@ encode_coding_big5 (struct coding_system *coding)
 	  CODING_CHAR_CHARSET (coding, dst, dst_end, c, charset_list,
 			       &code, charset);
 
+	  if (! charset && !(coding->mode & CODING_MODE_SAFE_ENCODING))
+	    {
+	      c = coding->default_char;
+	      CODING_CHAR_CHARSET (coding, dst, dst_end, c,
+				   charset_list, &code, charset);
+	    }
 	  if (! charset)
 	    {
-	      if (coding->mode & CODING_MODE_SAFE_ENCODING)
-		{
-		  code = CODING_INHIBIT_CHARACTER_SUBSTITUTION;
-		  charset = CHARSET_FROM_ID (charset_ascii);
-		}
-	      else
-		{
-		  c = coding->default_char;
-		  CODING_CHAR_CHARSET (coding, dst, dst_end, c,
-				       charset_list, &code, charset);
-		}
+	      code = CODING_INHIBIT_CHARACTER_SUBSTITUTION;
+	      charset = CHARSET_FROM_ID (charset_ascii);
 	    }
 	  if (code == CHARSET_INVALID_CODE (charset))
 	    emacs_abort ();
@@ -10571,6 +10567,7 @@ Return the corresponding character.  */)
 {
   Lisp_Object spec, attrs, val;
   struct charset *charset_roman, *charset_kanji, *charset_kana, *charset;
+  struct charset *charset_kanji2;
   EMACS_INT ch;
   int c;
 
@@ -10586,14 +10583,15 @@ Return the corresponding character.  */)
   val = CODING_ATTR_CHARSET_LIST (attrs);
   charset_roman = CHARSET_FROM_ID (XFIXNUM (XCAR (val))), val = XCDR (val);
   charset_kana = CHARSET_FROM_ID (XFIXNUM (XCAR (val))), val = XCDR (val);
-  charset_kanji = CHARSET_FROM_ID (XFIXNUM (XCAR (val)));
+  charset_kanji = CHARSET_FROM_ID (XFIXNUM (XCAR (val))), val = XCDR (val);
+  charset_kanji2 = CONSP (val) ? CHARSET_FROM_ID (XFIXNUM (XCAR (val))) : NULL;
 
   if (ch <= 0x7F)
     {
       c = ch;
       charset = charset_roman;
     }
-  else if (ch >= 0xA0 && ch < 0xDF)
+  else if (ch >= 0xA0 && ch <= 0xDF)
     {
       c = ch - 0x80;
       charset = charset_kana;
@@ -10603,12 +10601,21 @@ Return the corresponding character.  */)
       EMACS_INT c1 = ch >> 8;
       int c2 = ch & 0xFF;
 
-      if (c1 < 0x81 || (c1 > 0x9F && c1 < 0xE0) || c1 > 0xEF
+      if (c1 < 0x81 || (c1 > 0x9F && c1 < 0xE0)
+	  || c1 > (charset_kanji2 ? 0xFC : 0xEF)
 	  || c2 < 0x40 || c2 == 0x7F || c2 > 0xFC)
 	error ("Invalid code: %"pI"d", ch);
       c = ch;
-      SJIS_TO_JIS (c);
-      charset = charset_kanji;
+      if (c1 <= 0xEF)
+	{
+	  SJIS_TO_JIS (c);
+	  charset = charset_kanji;
+	}
+      else
+	{
+	  SJIS_TO_JIS2 (c);
+	  charset = charset_kanji2;
+	}
     }
   c = DECODE_CHAR (charset, c);
   if (c < 0)
@@ -10638,9 +10645,17 @@ Return the corresponding code in SJIS.  */)
 
   charset_list = CODING_ATTR_CHARSET_LIST (attrs);
   charset = char_charset (c, charset_list, &code);
-  if (code == CHARSET_INVALID_CODE (charset))
+  if (!charset)
     error ("Can't encode by shift_jis encoding: %c", c);
-  JIS_TO_SJIS (code);
+  charset_list = XCDR (charset_list);
+  if (charset == CHARSET_FROM_ID (XFIXNUM (XCAR (charset_list))))
+    /* JISX0201-kana.  */
+    code |= 0x80;
+  else if (charset == CHARSET_FROM_ID (XFIXNUM (XCAR (XCDR (charset_list)))))
+    JIS_TO_SJIS (code);
+  else if (CHARSET_DIMENSION (charset) == 2)
+    /* JISX0213-2.  */
+    JIS_TO_SJIS2 (code);
 
   return make_fixnum (code);
 }
@@ -10676,7 +10691,7 @@ Return the corresponding character.  */)
   else
     {
       EMACS_INT b1 = ch >> 8;
-      int b2 = ch & 0x7F;
+      int b2 = ch & 0xFF;
       if (b1 < 0xA1 || b1 > 0xFE
 	  || b2 < 0x40 || (b2 > 0x7E && b2 < 0xA1) || b2 > 0xFE)
 	error ("Invalid code: %"pI"d", ch);
@@ -10709,7 +10724,7 @@ Return the corresponding character code in Big5.  */)
 
   charset_list = CODING_ATTR_CHARSET_LIST (attrs);
   charset = char_charset (c, charset_list, &code);
-  if (code == CHARSET_INVALID_CODE (charset))
+  if (!charset)
     error ("Can't encode by Big5 encoding: %c", c);
 
   return make_fixnum (code);
