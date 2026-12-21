@@ -27015,6 +27015,8 @@ See also `bidi-paragraph-direction'.  */)
     {
       CHECK_BUFFER (buffer);
       buf = XBUFFER (buffer);
+      if (!BUFFER_LIVE_P (buf))
+	error ("Selecting deleted buffer");
     }
 
   if (NILP (BVAR (buf, bidi_display_reordering))
@@ -27141,7 +27143,11 @@ useful in similar circumstances as this function.  */)
   if (!NILP (object))
     {
       if (BUFFERP (object))
-	buf = XBUFFER (object);
+	{
+	  buf = XBUFFER (object);
+	  if (!BUFFER_LIVE_P (buf))
+	    error ("Selecting deleted buffer");
+	}
       else if (WINDOWP (object))
 	{
 	  w = decode_live_window (object);

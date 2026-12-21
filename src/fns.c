@@ -6178,6 +6178,8 @@ extract_data_from_object (Lisp_Object spec,
       record_unwind_current_buffer ();
 
       struct buffer *bp = XBUFFER (object);
+      if (!BUFFER_LIVE_P (bp))
+	error ("Selecting deleted buffer");
       set_buffer_internal (bp);
 
       b = !NILP (start) ? fix_position (start) : BEGV;
@@ -6484,6 +6486,8 @@ It should not be used for anything security-related.  See
     nsberror (buffer_or_name);
 
   b = XBUFFER (buffer);
+  if (!BUFFER_LIVE_P (b))
+    error ("Selecting deleted buffer");
   sha1_init_ctx (&ctx);
 
   /* Process the first part of the buffer. */
@@ -6525,6 +6529,8 @@ characters.  */ )
     nsberror (buffer_or_name);
 
   b = XBUFFER (buffer);
+  if (!BUFFER_LIVE_P (b))
+    error ("Selecting deleted buffer");
 
   unsigned char *start = BUF_BEG_ADDR (b);
   ptrdiff_t area = BUF_GPT_BYTE (b) - BUF_BEG_BYTE (b), pre_gap = 0;
