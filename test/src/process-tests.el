@@ -1134,5 +1134,18 @@ should also run to completion, printing out the line of text it read."
   (process-test--check-pipe-process (:name "test" :buffer "test") t)
   (process-test--check-pipe-process (:name "test" :buffer nil) nil))
 
+(ert-deftest process-tests-undefined-coding-system ()
+  "A process with an undefined coding system signals an error.
+It is not created, whether its buffer is unibyte or multibyte."
+  (dolist (multibyte '(nil t))
+    (with-temp-buffer
+      (set-buffer-multibyte multibyte)
+      (should-error (make-pipe-process :name "undefined-coding"
+                                       :buffer (current-buffer)
+                                       :coding 'no-such-coding-system)
+                    :type 'coding-system-error)
+      (should-not (get-process "undefined-coding"))
+      (should-not (get-buffer-process (current-buffer))))))
+
 (provide 'process-tests)
 ;;; process-tests.el ends here
