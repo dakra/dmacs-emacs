@@ -734,6 +734,21 @@
   (should-error (mapconcat #'identity [nil nil t])
                 :type 'wrong-type-argument))
 
+(ert-deftest fns-tests-mapconcat-shortened-list ()
+  "Test a function that makes the list shorter."
+  (dolist (length '(3 5000))
+    (dolist (separator '(nil "-"))
+      (let ((list (number-sequence 1 length)))
+        (should (equal (mapconcat (lambda (_) (setcdr list nil) "a")
+                                  list separator)
+                       "a")))
+      (let ((list (number-sequence 1 length)))
+        (should (equal (mapconcat (lambda (n)
+                                    (when (= n 2) (setcdr (cdr list) nil))
+                                    "a")
+                                  list separator)
+                       (concat "a" separator "a")))))))
+
 (ert-deftest fns-tests-mapcan ()
   (should-error (mapcan))
   (should-error (mapcan #'identity))
