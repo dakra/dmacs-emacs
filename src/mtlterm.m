@@ -1595,6 +1595,7 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
   self.textureCache = cache;
   self.rect = rect;
   self.clipRect = NSZeroRect;
+  self.speed = 1.0f;
   self.playing = YES;
   [self.player play];
   return self;
@@ -2508,7 +2509,8 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
 {
   if (dead || !scene.staticTexture
       || !(dirty || effects || fading || flashing
-           || self.videoPlayer.playing))
+           || self.videoPlayer.playing
+           || wake < self.videoPlayer.settleUntil))
     return INFINITY;
   double t = wake;
   if (held > 0)
@@ -3998,7 +4000,7 @@ mtl_video_set_paused (struct frame *f, bool paused)
   if (paused)
     [fd.videoPlayer.player pause];
   else
-    [fd.videoPlayer.player play];
+    fd.videoPlayer.player.rate = fd.videoPlayer.speed;
   fd.videoPlayer.playing = !paused;
   /* Have the compositor thread notice.  */
   [fd requestPresent];
@@ -4063,8 +4065,20 @@ mtl_video_position (struct frame *f)
   return CMTimeGetSeconds (t);
 }
 
-/* Seek the inline video to SECS seconds.  Pulls a fresh frame so the
-   picture updates even while paused.  Returns false if no video. */
+/* Have the compositor show FD's next video frame as soon as it is
+   decoded, also while the video is paused.  AVFoundation seeks and steps
+   asynchronously, so look for the frame during the next quarter second.  */
+static void
+mtl_video_settle (MtlFrameData *fd)
+{
+  pthread_mutex_lock (&mtl_comp_mutex);
+  fd.videoPlayer.settleUntil = CACurrentMediaTime () + 0.25;
+  pthread_mutex_unlock (&mtl_comp_mutex);
+  [fd requestPresent];
+}
+
+/* Seek the inline video to SECS seconds.  The new frame shows even while
+   the video is paused.  Returns false if no video. */
 bool
 mtl_video_seek (struct frame *f, double secs)
 {
@@ -4076,7 +4090,7 @@ mtl_video_seek (struct frame *f, double secs)
      (and expensive) frame-accurate seek on every drag step. */
   CMTime tol = CMTimeMakeWithSeconds (0.05, NSEC_PER_SEC);
   [fd.videoPlayer.player seekToTime:t toleranceBefore:tol toleranceAfter:tol];
-  [fd requestPresent];
+  mtl_video_settle (fd);
   return true;
 }
 
@@ -4087,6 +4101,58 @@ mtl_video_playing (struct frame *f)
   MtlFrameData *fd = mtl_get_frame_data (f);
   if (!fd || !fd.videoPlayer) return -1;
   return [fd.videoPlayer isPlaying] ? 1 : 0;
+}
+
+/* Set the playback rate of the inline video to RATE, which applies at
+   once if it is playing and on the next resume if it is paused.  */
+bool
+mtl_video_set_speed (struct frame *f, double rate)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  if (!fd || !fd.videoPlayer) return false;
+  fd.videoPlayer.speed = rate;
+  if (fd.videoPlayer.playing)
+    fd.videoPlayer.player.rate = rate;
+  return true;
+}
+
+/* Set the audio volume of the inline video, 0.0 to 1.0.  */
+bool
+mtl_video_set_volume (struct frame *f, double volume)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  if (!fd || !fd.videoPlayer) return false;
+  fd.videoPlayer.player.volume = volume;
+  return true;
+}
+
+/* Mute (MUTED true) or unmute the audio of the inline video.  */
+bool
+mtl_video_set_muted (struct frame *f, bool muted)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  if (!fd || !fd.videoPlayer) return false;
+  fd.videoPlayer.player.muted = muted;
+  return true;
+}
+
+/* Pause the inline video and move it COUNT frames forward, or backward
+   if COUNT is negative.  Returns false if there is no video or it does
+   not support stepping in that direction.  */
+bool
+mtl_video_step (struct frame *f, int count)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  if (!fd || !fd.videoPlayer) return false;
+  AVPlayerItem *item = fd.videoPlayer.player.currentItem;
+  if (!item || count == 0
+      || (count > 0 ? !item.canStepForward : !item.canStepBackward))
+    return false;
+  [fd.videoPlayer.player pause];
+  fd.videoPlayer.playing = NO;
+  [item stepByCount:count];
+  mtl_video_settle (fd);
+  return true;
 }
 
 /* Natural (presentation) size of the inline video in pixels.  Returns

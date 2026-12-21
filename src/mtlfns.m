@@ -628,6 +628,76 @@ frame.  */)
   return ok ? Fcons (make_float (w), make_float (h)) : Qnil;
 }
 
+DEFUN ("gpu-video-set-speed", Fmtl_video_set_speed, Smtl_video_set_speed,
+       1, 2, 0,
+       doc: /* Set the playback rate of the inline video on FRAME to RATE.
+RATE runs from 1/32 to 32; 1.0 is normal speed.  A paused video keeps
+RATE for when it resumes.  FRAME defaults to the selected frame.
+Returns t if a video is open.  */)
+  (Lisp_Object rate, Lisp_Object frame)
+{
+  CHECK_NUMBER (rate);
+  if (!(XFLOATINT (rate) >= 1.0 / 32 && XFLOATINT (rate) <= 32))
+    args_out_of_range_3 (rate, make_float (1.0 / 32), make_fixnum (32));
+  if (NILP (frame)) frame = Fselected_frame ();
+  CHECK_LIVE_FRAME (frame);
+  bool ok;
+  block_input ();
+  ok = mtl_video_set_speed (XFRAME (frame), XFLOATINT (rate));
+  unblock_input ();
+  return ok ? Qt : Qnil;
+}
+
+DEFUN ("gpu-video-set-volume", Fmtl_video_set_volume, Smtl_video_set_volume,
+       1, 2, 0,
+       doc: /* Set the audio volume of the inline video on FRAME to VOLUME.
+VOLUME runs from 0.0 (silent) to 1.0 (full).  FRAME defaults to the
+selected frame.  Returns t if a video is open.  */)
+  (Lisp_Object volume, Lisp_Object frame)
+{
+  CHECK_NUMBER (volume);
+  if (!(XFLOATINT (volume) >= 0 && XFLOATINT (volume) <= 1))
+    args_out_of_range_3 (volume, make_fixnum (0), make_fixnum (1));
+  if (NILP (frame)) frame = Fselected_frame ();
+  CHECK_LIVE_FRAME (frame);
+  bool ok;
+  block_input ();
+  ok = mtl_video_set_volume (XFRAME (frame), XFLOATINT (volume));
+  unblock_input ();
+  return ok ? Qt : Qnil;
+}
+
+DEFUN ("gpu-video-mute", Fmtl_video_mute, Smtl_video_mute, 1, 2, 0,
+       doc: /* Mute (MUTED non-nil) or unmute the inline video on FRAME.
+FRAME defaults to the selected frame.  Returns t if a video is open.  */)
+  (Lisp_Object muted, Lisp_Object frame)
+{
+  if (NILP (frame)) frame = Fselected_frame ();
+  CHECK_LIVE_FRAME (frame);
+  bool ok;
+  block_input ();
+  ok = mtl_video_set_muted (XFRAME (frame), !NILP (muted));
+  unblock_input ();
+  return ok ? Qt : Qnil;
+}
+
+DEFUN ("gpu-video-step", Fmtl_video_step, Smtl_video_step, 1, 2, 0,
+       doc: /* Pause the inline video on FRAME and step N frames.
+A negative N steps backward.  FRAME defaults to the selected frame.
+Returns nil if there is no video, N is 0, or the video does not
+support stepping in that direction, t otherwise.  */)
+  (Lisp_Object n, Lisp_Object frame)
+{
+  int count = check_integer_range (n, INT_MIN, INT_MAX);
+  if (NILP (frame)) frame = Fselected_frame ();
+  CHECK_LIVE_FRAME (frame);
+  bool ok;
+  block_input ();
+  ok = mtl_video_step (XFRAME (frame), count);
+  unblock_input ();
+  return ok ? Qt : Qnil;
+}
+
 DEFUN ("gpu-transition-start", Fmtl_transition_start, Smtl_transition_start,
        1, 2, 0,
        doc: /* Crossfade the current frame content over the next redraw.
@@ -770,6 +840,10 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_video_seek);
   defsubr (&Smtl_video_playing_p);
   defsubr (&Smtl_video_size);
+  defsubr (&Smtl_video_set_speed);
+  defsubr (&Smtl_video_set_volume);
+  defsubr (&Smtl_video_mute);
+  defsubr (&Smtl_video_step);
   defsubr (&Smtl_transition_start);
   defsubr (&Smtl_transition_active_p);
   defsubr (&Smtl_latency_log);
