@@ -1909,6 +1909,7 @@ DEFUN ("get-variable-watchers", Fget_variable_watchers, Sget_variable_watchers,
        doc: /* Return a list of SYMBOL's active watchers.  */)
   (Lisp_Object symbol)
 {
+  CHECK_SYMBOL (symbol);
   return (SYMBOL_TRAPPED_WRITE_P (symbol) == SYMBOL_TRAPPED_WRITE)
     ? Fget (Findirect_variable (symbol), Qwatchers)
     : Qnil;

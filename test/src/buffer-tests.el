@@ -8717,4 +8717,15 @@ Finally, kill the buffer and its temporary file."
         (should-error (eval form t))))
     (should-not (bury-buffer-internal buffer))))
 
+(ert-deftest test-kill-buffer-malformed-prev-buffers ()
+  "Killing a buffer works when a window's list of buffers is malformed."
+  (let ((prev-buffers (window-prev-buffers))
+        (buffer (generate-new-buffer " *foo*")))
+    (unwind-protect
+        (progn
+          (set-window-prev-buffers nil (list 'a (list buffer 1 1)))
+          (kill-buffer buffer)
+          (should (equal (window-prev-buffers) '(a))))
+      (set-window-prev-buffers nil prev-buffers))))
+
 ;;; buffer-tests.el ends here

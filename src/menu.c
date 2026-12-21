@@ -1071,7 +1071,9 @@ into menu items.  */)
   int row, col;
   struct frame *f = decode_any_frame (frame);
 
-  if (!FRAME_LIVE_P (f))
+  CHECK_FIXNUM (x);
+  CHECK_FIXNUM (y);
+  if (!FRAME_LIVE_P (f) || !VECTORP (FRAME_MENU_BAR_ITEMS (f)))
     return Qnil;
 
   pixel_to_glyph_coords (f, XFIXNUM (x), XFIXNUM (y), &col, &row, NULL, 1);
