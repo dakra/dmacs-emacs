@@ -1659,6 +1659,18 @@
     (insert "fóo")
     (should (approx-equal (buffer-line-statistics) '(1002 50 49.9)))))
 
+(ert-deftest test-buffer-line-stats-gap-positions ()
+  "The statistics do not depend on where the gap is."
+  (dolist (text '("aaaa\nbbbbbbbbbb\ncc" "\n\nab\n" "abc" "a\nbb\nccc\n"))
+    (with-temp-buffer
+      (insert text)
+      (let ((stats (buffer-line-statistics)))
+        (dotimes (i (1+ (length text)))
+          (goto-char (1+ i))
+          (insert "X")
+          (delete-char -1)
+          (should (equal (buffer-line-statistics) stats)))))))
+
 (ert-deftest test-line-number-at-position ()
   (with-temp-buffer
     (insert (make-string 10 ?\n))
