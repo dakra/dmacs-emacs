@@ -6564,15 +6564,16 @@ characters.  */ )
       while (area > 0)
 	{
 	  unsigned char *n = memchr (start, '\n', area);
-	  ptrdiff_t this_line = n? n - start + pre_gap: area + pre_gap;
+	  ptrdiff_t post_gap = n ? n - start : area;
+	  ptrdiff_t this_line = pre_gap + post_gap;
 
 	  if (this_line > longest)
 	    longest = this_line;
 	  lines++;
 	  /* Blame Knuth again. */
 	  mean = mean + (this_line - mean) / lines;
-	  area = area - this_line - 1;
-	  start += this_line + 1;
+	  area = area - post_gap - 1;
+	  start += post_gap + 1;
 	  pre_gap = 0;
 	}
     }
