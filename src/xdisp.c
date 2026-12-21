@@ -27132,8 +27132,8 @@ Also see the `highlight-confusing-reorderings' function, which can be
 useful in similar circumstances as this function.  */)
   (Lisp_Object from, Lisp_Object to, Lisp_Object object, Lisp_Object base_dir)
 {
+  specpdl_ref count = SPECPDL_INDEX ();
   struct buffer *buf = current_buffer;
-  struct buffer *old = buf;
   struct window *w = NULL;
   bool frame_window_p = FRAME_WINDOW_P (SELECTED_FRAME ());
   struct bidi_it itb;
@@ -27197,12 +27197,13 @@ useful in similar circumstances as this function.  */)
 	  || redisplay__inhibit_bidi)
 	return Qnil;
 
+      record_unwind_current_buffer ();
       set_buffer_temp (buf);
       validate_region (&from, &to);
       from_pos = XFIXNUM (from);
       to_pos = XFIXNUM (to);
       if (from_pos >= ZV)
-	return Qnil;
+	return unbind_to (count, Qnil);
 
       /* Set up the bidi iterator.  */
       itb_data = bidi_shelve_cache ();
@@ -27239,9 +27240,9 @@ useful in similar circumstances as this function.  */)
   } while (found == ZV && itb.ch == '\n' && itb.charpos < to_pos);
 
   bidi_unshelve_cache (itb_data, false);
-  set_buffer_temp (old);
 
-  return (from_pos <= found && found < to_pos) ? make_fixnum (found) : Qnil;
+  return unbind_to (count, (from_pos <= found && found < to_pos
+			    ? make_fixnum (found) : Qnil));
 }
 
 DEFUN ("move-point-visually", Fmove_point_visually,
