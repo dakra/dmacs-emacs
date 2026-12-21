@@ -300,7 +300,7 @@ init_source (source_t *src, Lisp_Object readcharfun)
       src->get = source_marker_get;
       src->unget = source_marker_unget;
       struct buffer *buf = XMARKER (readcharfun)->buffer;
-      src->multibyte = (BUFFER_LIVE_P (buf)
+      src->multibyte = (buf
 			&& !NILP (BVAR (buf, enable_multibyte_characters)));
     }
   else if (STRINGP (readcharfun))
