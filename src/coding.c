@@ -5936,7 +5936,7 @@ raw_text_coding_system (Lisp_Object coding_system)
 
   if (NILP (coding_system))
     return Qraw_text;
-  spec = CODING_SYSTEM_SPEC (coding_system);
+  CHECK_CODING_SYSTEM_GET_SPEC (coding_system, spec);
   attrs = AREF (spec, 0);
 
   if (EQ (CODING_ATTR_TYPE (attrs), Qraw_text))
