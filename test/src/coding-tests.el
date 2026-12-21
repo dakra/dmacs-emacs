@@ -430,5 +430,46 @@
                  '((iso-latin-1 3) (us-ascii 1 3))))
   (should-error (check-coding-systems-region "å" nil '(bad-coding-system))))
 
+(ert-deftest coding-encode-char-not-in-charset ()
+  "Encoding a character that the coding system lacks signals an error."
+  (should (= (encode-big5-char ?一) #xa440))
+  (should (= (encode-sjis-char ?一) #x88ea))
+  ;; Halfwidth katakana.
+  (should (= (encode-sjis-char #xff71) #xb1))
+  (should (= (decode-sjis-char #xb1) #xff71))
+  (should (= (decode-sjis-char (encode-sjis-char #xff9f)) #xff9f))
+  ;; Plane 2 of JISX0213.
+  (should (= (encode-sjis-char #x3406) #xf04c))
+  (should (= (decode-sjis-char #xf04c) #x3406))
+  (dolist (char '(?一 ?中))
+    (should (= (decode-big5-char (encode-big5-char char)) char)))
+  (dolist (char '(#x1f600 #x3fff80))
+    (should-error (encode-big5-char char))
+    (should-error (encode-sjis-char char))))
+
+(ert-deftest coding-default-char-not-encodable ()
+  "Test coding systems that cannot encode their default character."
+  (unwind-protect
+      (pcase-dolist (`(,type ,charsets)
+                     '((big5 (ascii big5))
+                       (shift-jis (ascii katakana-jisx0201 japanese-jisx0208))
+                       (emacs-mule emacs-mule)
+                       (iso-2022 (ascii))))
+        (define-coding-system 'coding-tests-default "Test."
+          :coding-type type :mnemonic ?T :charset-list charsets
+          :designation [ascii nil nil nil] :default-char #x1f600)
+        (should (equal (encode-coding-string "a\U0001f601b"
+                                             'coding-tests-default)
+                       "a?b")))
+    ;; `encode-big5-char' and `encode-sjis-char' use the coding system
+    ;; that was defined last.
+    (dolist (name '(chinese-big5 japanese-shift-jis-2004))
+      (let ((props (coding-system-plist name))
+            (aliases (cdr (coding-system-aliases name))))
+        (apply #'define-coding-system name (plist-get props :docstring)
+               props)
+        (dolist (alias aliases)
+          (define-coding-system-alias alias name))))))
+
 (provide 'coding-tests)
 ;;; coding-tests.el ends here
