@@ -63,7 +63,10 @@ https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)."
 	   (last-window (terminal-parameter nil 'xterm-mouse-last-window))
 	   (vec (vector event))
 	   (is-move (eq 'mouse-movement ev-command))
-	   (is-down (string-match "down-" (symbol-name ev-command))))
+	   (is-down (string-match "down-" (symbol-name ev-command)))
+	   ;; `mouse-wheel-buttons' may leave wheel events their button name.
+	   (is-wheel (string-match "wheel-\\|mouse-[4-7]\\'"
+				   (symbol-name ev-command))))
 
       ;; Mouse events symbols must have an 'event-kind property set.
       ;; Most of them use the value 'mouse-click, but 'mouse-movement has
@@ -85,6 +88,9 @@ https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)."
               ;; to guard against that.
               (copy-sequence event))
 	vec)
+       ;; A wheel event has no press or release of its own, and a button
+       ;; may be held while it happens.
+       (is-wheel vec)
        (is-move
         (xterm-mouse--handle-mouse-movement)
         ;; after mouse movement autoselect the mouse window, but ...
