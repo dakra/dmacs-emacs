@@ -88,6 +88,7 @@ static struct print_buffer print_buffer;
    N has to be strictly larger than 0 since we need to distinguish -N.  */
 static ptrdiff_t print_number_index;
 static void print_interval (INTERVAL interval, void *pprintcharfun);
+static void print_begin (void);
 
 /* GDB resets this to zero on W32 to disable OutputDebugString calls.  */
 extern bool print_output_debug_flag;
@@ -96,21 +97,15 @@ bool print_output_debug_flag EXTERNALLY_VISIBLE = 1;
 
 /* Low level output routines for characters and strings.  */
 
-/* This is used to free the print buffer; we don't simply record xfree
-   since print_buffer can be reallocated during the printing.  */
+/* Free the print buffer and make ARG, the one that was in use before,
+   current again.  */
 static void
-print_free_buffer (void)
+print_restore_buffer (void *arg)
 {
+  struct print_buffer *outer = arg;
   xfree (print_buffer.buffer);
-  print_buffer.buffer = NULL;
-}
-
-/* This is used to restore the saved contents of print_buffer
-   when there is a recursive call to print.  */
-static void
-print_unwind (Lisp_Object saved_text)
-{
-  memcpy (print_buffer.buffer, SDATA (saved_text), SCHARS (saved_text));
+  print_buffer = *outer;
+  xfree (outer);
 }
 
 /* Lisp functions to do output using a stream must start with a call to
@@ -175,22 +170,15 @@ print_prepare (Lisp_Object printcharfun)
       if (! NILP (BVAR (current_buffer, enable_multibyte_characters))
 	  && ! print_escape_nonascii)
 	specbind (Qprint_escape_nonascii, Qt);
-      if (print_buffer.buffer != NULL)
-	{
-	  Lisp_Object string = make_string_from_bytes (print_buffer.buffer,
-						       print_buffer.pos,
-						       print_buffer.pos_byte);
-	  record_unwind_protect (print_unwind, string);
-	}
-      else
-	{
-	  int new_size = 1000;
-	  print_buffer.buffer = xmalloc (new_size);
-	  print_buffer.size = new_size;
-	  record_unwind_protect_void (print_free_buffer);
-	}
-      print_buffer.pos = 0;
-      print_buffer.pos_byte = 0;
+      /* Another print may be in progress, or about to insert the
+	 contents of its buffer.  */
+      struct print_buffer *outer = xmalloc (sizeof *outer);
+      int new_size = 1000;
+      char *new_buffer = xmalloc (new_size);
+      *outer = print_buffer;
+      print_buffer = (struct print_buffer) { .buffer = new_buffer,
+					     .size = new_size };
+      record_unwind_protect_ptr (print_restore_buffer, outer);
     }
   if (EQ (printcharfun, Qt) && ! noninteractive)
     setup_echo_area_for_printing (multibyte);
@@ -819,6 +807,10 @@ A printed representation of an object is text which describes that object.  */)
      No need for specbind, since errors deactivate the mark.  */
   Lisp_Object save_deactivate_mark = Vdeactivate_mark;
 
+  /* This function can be called while 'error-message-string' collects
+     its text in the buffer.  */
+  ptrdiff_t start = BUF_Z (XBUFFER (Vprin1_to_string_buffer));
+
   struct print_context pc = print_prepare (Vprin1_to_string_buffer);
   print (object, pc.printcharfun, NILP (noescape));
   /* Make Vprin1_to_string_buffer be the default buffer after print_finish */
@@ -826,14 +818,14 @@ A printed representation of an object is text which describes that object.  */)
 
   struct buffer *previous = current_buffer;
   set_buffer_internal (XBUFFER (Vprin1_to_string_buffer));
-  object = Fbuffer_string ();
+  object = make_buffer_string (start, Z, true);
   if (SBYTES (object) == SCHARS (object))
     STRING_SET_UNIBYTE (object);
 
   /* Note that this won't make prepare_to_modify_buffer call
      ask-user-about-supersession-threat because this buffer
      does not visit a file.  */
-  Ferase_buffer ();
+  del_range (start, Z);
   set_buffer_internal (previous);
 
   Vdeactivate_mark = save_deactivate_mark;
@@ -1026,12 +1018,13 @@ debug_format (const char *fmt, Lisp_Object arg)
 }
 
 
-/* Erase the Vprin1_to_string_buffer, potentially switching to it.  */
+/* Delete the text after START in Vprin1_to_string_buffer, potentially
+   switching to it.  */
 static void
-erase_prin1_to_string_buffer (void)
+truncate_prin1_to_string_buffer (intmax_t start)
 {
   set_buffer_internal (XBUFFER (Vprin1_to_string_buffer));
-  Ferase_buffer ();
+  del_range (start, Z);
 }
 
 DEFUN ("error-message-string", Ferror_message_string, Serror_message_string,
@@ -1051,14 +1044,17 @@ error message is constructed.  */)
     return XCAR (XCDR (obj));
 
   /* print_error_message can throw after producing some output, in which
-     case we need to ensure the buffer is cleared again (bug#78842).  */
+     case we need to ensure the buffer is cleared again (bug#78842).
+     This function can be called while another call collects its text in
+     the buffer.  */
   specpdl_ref count = SPECPDL_INDEX ();
+  ptrdiff_t start = BUF_Z (XBUFFER (Vprin1_to_string_buffer));
   record_unwind_current_buffer ();
-  record_unwind_protect_void (erase_prin1_to_string_buffer);
+  record_unwind_protect_intmax (truncate_prin1_to_string_buffer, start);
   print_error_message (obj, Vprin1_to_string_buffer, 0, Qnil);
 
   set_buffer_internal (XBUFFER (Vprin1_to_string_buffer));
-  return unbind_to (count, Fbuffer_string ());
+  return unbind_to (count, make_buffer_string (start, Z, true));
 }
 
 /* Print an error message for the error DATA onto Lisp output stream
@@ -1291,6 +1287,7 @@ float_to_string (char *buf, double data)
 static void
 print (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 {
+  print_begin ();
   new_backquote_output = 0;
 
   /* Reset print_number_index and Vprint_number_table only when
@@ -1736,19 +1733,23 @@ print_vectorlike_unreadable (Lisp_Object obj, Lisp_Object printcharfun,
   switch (PSEUDOVECTOR_TYPE (XVECTOR (obj)))
     {
     case PVEC_MARKER:
-      print_c_string ("#<marker ", printcharfun);
-      /* Do you think this is necessary?  */
-      if (XMARKER (obj)->insertion_type != 0)
-	print_c_string ("(moves after insertion) ", printcharfun);
-      if (! XMARKER (obj)->buffer)
-	print_c_string ("in no buffer", printcharfun);
-      else
-	{
-	  int len = sprintf (buf, "at %"pD"d in ", marker_position (obj));
-	  strout (buf, len, len, printcharfun);
-	  print_string (BVAR (XMARKER (obj)->buffer, name), printcharfun);
-	}
-      printchar ('>', printcharfun);
+      {
+	struct buffer *b = XMARKER (obj)->buffer;
+	Lisp_Object name = b ? BVAR (b, name) : Qnil;
+	int len = b ? sprintf (buf, "at %"pD"d in ", marker_position (obj)) : 0;
+	print_c_string ("#<marker ", printcharfun);
+	/* Do you think this is necessary?  */
+	if (XMARKER (obj)->insertion_type != 0)
+	  print_c_string ("(moves after insertion) ", printcharfun);
+	if (! b)
+	  print_c_string ("in no buffer", printcharfun);
+	else
+	  {
+	    strout (buf, len, len, printcharfun);
+	    print_string (name, printcharfun);
+	  }
+	printchar ('>', printcharfun);
+      }
       return;
 
     case PVEC_SYMBOL_WITH_POS:
@@ -1776,19 +1777,21 @@ print_vectorlike_unreadable (Lisp_Object obj, Lisp_Object printcharfun,
       return;
 
     case PVEC_OVERLAY:
-      print_c_string ("#<overlay ", printcharfun);
-      if (! OVERLAY_BUFFER (obj))
-	print_c_string ("in no buffer", printcharfun);
-      else
-	{
-	  int len = sprintf (buf, "from %"pD"d to %"pD"d in ",
-			     OVERLAY_START (obj),
-			     OVERLAY_END   (obj));
-	  strout (buf, len, len, printcharfun);
-	  print_string (BVAR (OVERLAY_BUFFER (obj), name),
-			printcharfun);
-	}
-      printchar ('>', printcharfun);
+      {
+	struct buffer *b = OVERLAY_BUFFER (obj);
+	Lisp_Object name = b ? BVAR (b, name) : Qnil;
+	int len = b ? sprintf (buf, "from %"pD"d to %"pD"d in ",
+			       OVERLAY_START (obj), OVERLAY_END (obj)) : 0;
+	print_c_string ("#<overlay ", printcharfun);
+	if (! b)
+	  print_c_string ("in no buffer", printcharfun);
+	else
+	  {
+	    strout (buf, len, len, printcharfun);
+	    print_string (name, printcharfun);
+	  }
+	printchar ('>', printcharfun);
+      }
       return;
 
     case PVEC_USER_PTR:
@@ -1867,12 +1870,14 @@ print_vectorlike_unreadable (Lisp_Object obj, Lisp_Object printcharfun,
       {
 	int len = sprintf (buf, "#<window %"pI"d",
 			   XWINDOW (obj)->sequence_number);
+	Lisp_Object contents = XWINDOW (obj)->contents;
+	Lisp_Object name = (BUFFERP (contents)
+			    ? BVAR (XBUFFER (contents), name) : Qnil);
 	strout (buf, len, len, printcharfun);
-	if (BUFFERP (XWINDOW (obj)->contents))
+	if (STRINGP (name))
 	  {
 	    print_c_string (" on ", printcharfun);
-	    print_string (BVAR (XBUFFER (XWINDOW (obj)->contents), name),
-			  printcharfun);
+	    print_string (name, printcharfun);
 	  }
 	printchar ('>', printcharfun);
       }
@@ -1897,8 +1902,9 @@ print_vectorlike_unreadable (Lisp_Object obj, Lisp_Object printcharfun,
 	print_c_string ("#<killed buffer>", printcharfun);
       else if (escapeflag)
 	{
+	  Lisp_Object name = BVAR (XBUFFER (obj), name);
 	  print_c_string ("#<buffer ", printcharfun);
-	  print_string (BVAR (XBUFFER (obj), name), printcharfun);
+	  print_string (name, printcharfun);
 	  printchar ('>', printcharfun);
 	}
       else
@@ -2229,6 +2235,122 @@ struct print_stack
 
 static struct print_stack prstack = {NULL, 0, 0};
 
+/* What a print keeps in static variables.  Lisp code that runs while an
+   object is printed, such as `print-unreadable-function' or an output
+   function, can print as well; that print saves the state here.  */
+struct print_state
+{
+  ptrdiff_t depth;
+  ptrdiff_t new_backquote_output;
+  Lisp_Object being_printed[PRINT_CIRCLE];
+  struct print_stack stack;
+  bool continuous_numbering;
+  ptrdiff_t number_index;
+  Lisp_Object number_table;
+};
+
+static bool print_in_progress;
+
+static void
+mark_being_printed (Lisp_Object *objects, ptrdiff_t depth)
+{
+  mark_objects (objects, min (depth, PRINT_CIRCLE));
+}
+
+static void
+mark_print_stack (struct print_stack *ps)
+{
+  for (ptrdiff_t i = 0; i < ps->sp; i++)
+    {
+      struct print_stack_entry *e = &ps->stack[i];
+      switch (e->type)
+	{
+	case PE_list:
+	  mark_object (e->u.list.last);
+	  mark_object (e->u.list.tortoise);
+	  break;
+	case PE_rbrac:
+	  break;
+	case PE_vector:
+	  mark_object (e->u.vector.obj);
+	  break;
+	case PE_hash:
+	  mark_object (e->u.hash.obj);
+	  break;
+	}
+    }
+}
+
+/* Mark the objects that only the state of a print refers to, because
+   Lisp code removed them from the object being printed.  */
+void
+mark_print (void)
+{
+  mark_print_stack (&prstack);
+  if (print_in_progress)
+    mark_being_printed (being_printed, print_depth);
+}
+
+static void
+mark_print_state (void *arg)
+{
+  struct print_state *state = arg;
+  mark_print_stack (&state->stack);
+  mark_being_printed (state->being_printed, state->depth);
+  mark_object (state->number_table);
+}
+
+static void
+print_restore_state (void *arg)
+{
+  struct print_state *state = arg;
+  print_depth = state->depth;
+  new_backquote_output = state->new_backquote_output;
+  memcpy (being_printed, state->being_printed, sizeof being_printed);
+  xfree (prstack.stack);
+  prstack = state->stack;
+  if (!state->continuous_numbering)
+    {
+      print_number_index = state->number_index;
+      Vprint_number_table = state->number_table;
+    }
+  xfree (state);
+}
+
+static void
+print_end (void)
+{
+  print_in_progress = false;
+  print_depth = 0;
+  prstack.sp = 0;
+}
+
+/* Prepare the static variables for printing an object, until the
+   specpdl is unwound.  */
+static void
+print_begin (void)
+{
+  if (print_in_progress)
+    {
+      struct print_state *state = xmalloc (sizeof *state);
+      state->depth = print_depth;
+      state->new_backquote_output = new_backquote_output;
+      memcpy (state->being_printed, being_printed, sizeof being_printed);
+      state->stack = prstack;
+      state->continuous_numbering = !NILP (Vprint_continuous_numbering);
+      state->number_index = print_number_index;
+      state->number_table = Vprint_number_table;
+      prstack = (struct print_stack) {NULL, 0, 0};
+      record_unwind_protect_ptr_mark (print_restore_state, state,
+				      mark_print_state);
+    }
+  else
+    {
+      print_in_progress = true;
+      record_unwind_protect_void (print_end);
+    }
+}
+
 NO_INLINE static void
 grow_print_stack (void)
 {
@@ -2296,7 +2418,6 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 	    strout (buf, len, len, printcharfun);
 	    goto next_obj;
 	  }
-      being_printed[print_depth] = obj;
     }
   else if (print_circle_candidate_p (obj))
     {
@@ -2328,6 +2449,8 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 	}
     }
 
+  if (print_depth < PRINT_CIRCLE)
+    being_printed[print_depth] = obj;
   print_depth++;
 
   switch (XTYPE (obj))
@@ -2386,9 +2509,14 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 	  bool need_nonhex = false;
 	  bool multibyte = STRING_MULTIBYTE (obj);
 
+	  Lisp_Object original = obj;
 	  if (! EQ (Vprint_charset_text_property, Qt))
 	    obj = print_prune_string_charset (obj);
 
+	  /* Printing can run Lisp code that removes the properties of the
+	     string, so print a copy.  */
+	  if (string_intervals (obj) && EQ (obj, original))
+	    obj = Fcopy_sequence (obj);
 	  if (string_intervals (obj))
 	    print_c_string ("#(", printcharfun);
 
@@ -2534,16 +2662,16 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
       else if (print_quoted && CONSP (XCDR (obj)) && NILP (XCDR (XCDR (obj)))
 	       && EQ (XCAR (obj), Qquote))
 	{
-	  printchar ('\'', printcharfun);
 	  obj = XCAR (XCDR (obj));
+	  printchar ('\'', printcharfun);
 	  --print_depth;	/* tail recursion */
 	  goto print_obj;
 	}
       else if (print_quoted && CONSP (XCDR (obj)) && NILP (XCDR (XCDR (obj)))
 	       && EQ (XCAR (obj), Qfunction))
 	{
-	  print_c_string ("#'", printcharfun);
 	  obj = XCAR (XCDR (obj));
+	  print_c_string ("#'", printcharfun);
 	  --print_depth;	/* tail recursion */
 	  goto print_obj;
 	}
@@ -2554,9 +2682,10 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
       else if (print_quoted && CONSP (XCDR (obj)) && NILP (XCDR (XCDR (obj)))
 	       && EQ (XCAR (obj), Qbackquote))
 	{
+	  obj = XCAR (XCDR (obj));
 	  printchar ('`', printcharfun);
 	  new_backquote_output++;
-	  print_object (XCAR (XCDR (obj)), printcharfun, escapeflag);
+	  print_object (obj, printcharfun, escapeflag);
 	  new_backquote_output--;
 	}
       else if (print_quoted && CONSP (XCDR (obj)) && NILP (XCDR (XCDR (obj)))
@@ -2564,9 +2693,10 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 		   || EQ (XCAR (obj), Qcomma_at))
 	       && new_backquote_output)
 	{
+	  Lisp_Object form = XCAR (XCDR (obj));
 	  print_object (XCAR (obj), printcharfun, false);
 	  new_backquote_output--;
-	  print_object (XCAR (XCDR (obj)), printcharfun, escapeflag);
+	  print_object (form, printcharfun, escapeflag);
 	  new_backquote_output++;
 	}
       else
@@ -2802,7 +2932,21 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 	  e->u.vector.idx++;
 	  break;
 
-	case PE_hash:
+	case PE_hash: ;
+	  struct Lisp_Hash_Table *h = XHASH_TABLE (e->u.hash.obj);
+	  if ((e->u.hash.printed & 1) == 0
+	      && e->u.hash.printed < e->u.hash.nobjs)
+	    {
+	      /* Lisp code that ran in the meantime may have removed
+		 entries.  */
+	      ptrdiff_t idx = e->u.hash.idx;
+	      while (idx < HASH_TABLE_SIZE (h)
+		     && hash_unused_entry_key_p (HASH_KEY (h, idx)))
+		idx++;
+	      e->u.hash.idx = idx;
+	      if (idx == HASH_TABLE_SIZE (h))
+		e->u.hash.nobjs = e->u.hash.printed;
+	    }
 	  if (e->u.hash.printed >= e->u.hash.nobjs)
 	    {
 	      if (e->u.hash.truncated)
@@ -2817,24 +2961,15 @@ print_object (Lisp_Object obj, Lisp_Object printcharfun, bool escapeflag)
 	      goto next_obj;
 	    }
 
-	  if (e->u.hash.printed)
-	    printchar (' ', printcharfun);
-
-	  struct Lisp_Hash_Table *h = XHASH_TABLE (e->u.hash.obj);
 	  if ((e->u.hash.printed & 1) == 0)
-	    {
-	      Lisp_Object key;
-	      ptrdiff_t idx = e->u.hash.idx;
-	      while (hash_unused_entry_key_p ((key = HASH_KEY (h, idx))))
-		idx++;
-	      e->u.hash.idx = idx;
-	      obj = key;
-	    }
+	    obj = HASH_KEY (h, e->u.hash.idx);
 	  else
 	    {
 	      obj = HASH_VALUE (h, e->u.hash.idx);
 	      e->u.hash.idx++;
 	    }
+	  if (e->u.hash.printed)
+	    printchar (' ', printcharfun);
 	  e->u.hash.printed++;
 	  break;
 	}

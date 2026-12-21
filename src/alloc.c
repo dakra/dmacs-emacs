@@ -5776,6 +5776,7 @@ garbage_collect (void)
   visit_static_gc_roots (visitor);
 
   mark_lread ();
+  mark_print ();
   mark_terminals ();
   mark_kboards ();
   mark_threads ();
