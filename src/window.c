@@ -3367,11 +3367,7 @@ window_discard_buffer_from_alist (Lisp_Object buffer, Lisp_Object alist)
 
   for (tail = alist; CONSP (tail); tail = XCDR (tail))
     {
-      Lisp_Object tem = XCAR (tail);
-
-      tem = XCAR (tem);
-
-      if (EQ (tem, buffer))
+      if (EQ (CAR_SAFE (XCAR (tail)), buffer))
 	*prev = XCDR (tail);
       else
 	prev = xcdr_addr (tail);
@@ -3453,6 +3449,7 @@ Optional argument ALL non-nil means discard any `quit-restore' and
 `quit-restore-prev' parameters of WINDOW referencing BUFFER too.  */)
   (Lisp_Object buffer, Lisp_Object window, Lisp_Object all)
 {
+  CHECK_BUFFER (buffer);
   if (!BUFFER_LIVE_P (XBUFFER (buffer)))
     error ("Not a live buffer");
 

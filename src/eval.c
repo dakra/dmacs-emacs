@@ -894,6 +894,7 @@ This is like `defvar' and `defconst' but without affecting the variable's
 value.  */)
   (Lisp_Object symbol, Lisp_Object doc)
 {
+  CHECK_SYMBOL (symbol);
   if (!XSYMBOL (symbol)->u.s.declared_special
       && lexbound_p (symbol))
     /* This test tries to catch the situation where we do

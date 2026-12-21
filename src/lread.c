@@ -4385,6 +4385,8 @@ COMPLETED is a hash table of objects that might be circular, or is t
 if any object might be circular.  */)
   (Lisp_Object object, Lisp_Object placeholder, Lisp_Object completed)
 {
+  if (!EQ (completed, Qt))
+    CHECK_TYPE (HASH_TABLE_P (completed), Qhash_table_p, completed);
   struct subst subst = { object, placeholder, completed, Qnil };
   Lisp_Object check_object = substitute_object_recurse (&subst, object);
 

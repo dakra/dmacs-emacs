@@ -1735,7 +1735,7 @@ Return nil if POS is not visible in WINDOW.  */)
   struct glyph_row *row;
   ptrdiff_t textpos;
 
-  w = decode_any_window (window);
+  w = decode_live_window (window);
   XSETWINDOW (window, w);
 
   if (!NILP (pos))
