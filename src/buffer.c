@@ -2258,6 +2258,8 @@ DEFUN ("bury-buffer-internal", Fbury_buffer_internal, Sbury_buffer_internal,
   register struct frame *f = XFRAME (selected_frame);
 
   CHECK_BUFFER (buffer);
+  if (!BUFFER_LIVE_P (XBUFFER (buffer)))
+    return Qnil;
 
   /* Update Vbuffer_alist (we know that it has an entry for BUFFER).
      Don't allow quitting since this might leave the buffer list in an
