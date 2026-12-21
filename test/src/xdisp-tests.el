@@ -337,4 +337,20 @@ not depend on their number."
                  '(1000 100000))))
     (should (< (cadr times) (* 20 (car times))))))
 
+(ert-deftest xdisp-tests--bidi-overridden-current-buffer ()
+  "`bidi-find-overridden-directionality' keeps the current buffer."
+  (let ((redisplay--inhibit-bidi nil)
+        (other (generate-new-buffer " *other*")))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((buffer (current-buffer)))
+            (bidi-find-overridden-directionality 1 1 other)
+            (should (eq (current-buffer) buffer))
+            (should-error (bidi-find-overridden-directionality 1 9 other))
+            (should (eq (current-buffer) buffer))
+            (with-current-buffer other (insert "abc\ndef"))
+            (should-not (bidi-find-overridden-directionality 1 8 other))
+            (should (eq (current-buffer) buffer))))
+      (kill-buffer other))))
+
 ;;; xdisp-tests.el ends here
