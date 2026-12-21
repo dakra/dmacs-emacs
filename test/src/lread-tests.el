@@ -504,4 +504,11 @@ literals (Bug#20852)."
       (should (equal (oa-syms oa) (list s2))))
     ))
 
+(ert-deftest lread-marker-without-buffer ()
+  "Reading from a marker that points nowhere signals an error."
+  (should-error (read (make-marker)))
+  (should-error (read-positioning-symbols (make-marker)))
+  (let ((marker (with-temp-buffer (insert "foo") (point-min-marker))))
+    (should-error (read marker))))
+
 ;;; lread-tests.el ends here
