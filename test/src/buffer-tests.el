@@ -8700,4 +8700,21 @@ Finally, kill the buffer and its temporary file."
                         (funcall size-with-text (+ x y))
                         (funcall size-with-text (cons x y))))))))
 
+(ert-deftest test-killed-buffer-argument ()
+  "Functions that use the text of a buffer signal an error for a killed one."
+  (let ((buffer (generate-new-buffer " *killed*"))
+        (redisplay--inhibit-bidi nil))
+    (with-current-buffer buffer
+      (insert "aaaa\nbbbb\n"))
+    (kill-buffer buffer)
+    (dolist (form `((buffer-hash ,buffer)
+                    (buffer-line-statistics ,buffer)
+                    (md5 ,buffer)
+                    (secure-hash 'sha1 ,buffer)
+                    (current-bidi-paragraph-direction ,buffer)
+                    (bidi-find-overridden-directionality 1 1 ,buffer)))
+      (ert-info ((format "%S" (car form)))
+        (should-error (eval form t))))
+    (should-not (bury-buffer-internal buffer))))
+
 ;;; buffer-tests.el ends here
