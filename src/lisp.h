@@ -4717,6 +4717,7 @@ extern Lisp_Object internal_with_output_to_temp_buffer
 #define FLOAT_TO_STRING_BUFSIZE 350
 extern int float_to_string (char *, double);
 extern void init_print_once (void);
+extern void mark_print (void);
 extern void syms_of_print (void);
 
 /* Defined in doprnt.c.  */

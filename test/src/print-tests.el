@@ -20,6 +20,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 
 ;; Support sharing test code with cl-print-tests.
 
@@ -562,6 +563,133 @@ otherwise, use a different charset."
              (garbage-collect)
              (ignore (make-string 100 ?b))))
     (should (equal outstr "xxx"))))
+
+(defun print-tests--with-unreadable (function object &optional stream)
+  "Print OBJECT with FUNCTION as `print-unreadable-function'."
+  (let ((print-unreadable-function (lambda (_object _escape)
+                                     (funcall function))))
+    (if stream
+        (prin1 object stream)
+      (prin1-to-string object))))
+
+(ert-deftest print-tests-nested ()
+  "Test printing from a function that is called while printing (bug#78591)."
+  (let ((marker (make-marker))
+        (prints (lambda () (prin1-to-string '("ínner" (1 (2)))) "M"))
+        (fails (lambda ()
+                 (should-error
+                  (let ((list (list 1)))
+                    (dotimes (_ 300) (setq list (list list)))
+                    (prin1-to-string list)))
+                 "M")))
+    (dolist (function (list prints fails))
+      (should (equal (print-tests--with-unreadable
+                      function (list "é" marker 2 (list marker "x") 3))
+                     "(\"é\" M 2 (M \"x\") 3)"))
+      (let ((object (list 1 marker 2)))
+        (setcar object object)
+        (should (equal (print-tests--with-unreadable function object)
+                       "(#0 M 2)")))
+      (let ((print-circle t)
+            (shared (list 1)))
+        (should (equal (print-tests--with-unreadable
+                        (lambda ()
+                          (let ((print-circle nil)) (funcall function)))
+                        (list shared marker shared))
+                       "(#1=(1) M #1#)"))))))
+
+(ert-deftest print-tests-nested-output-function ()
+  "Test an output function that prints a deeply nested object."
+  (let ((deep nil) (chars nil))
+    (dotimes (_ 150)
+      (setq deep (list deep)))
+    (prin1 '(1 (2 3) [4 (5)] 6)
+           (lambda (char)
+             (when (eq char ?\s)
+               (prin1-to-string deep))
+             (push char chars)))
+    (should (equal (concat (nreverse chars)) "(1 (2 3) [4 (5)] 6)"))))
+
+(ert-deftest print-tests-nested-change-hook ()
+  "Test printing into a buffer with a change hook that prints."
+  (with-temp-buffer
+    (let ((text (make-string 900 ?h)))
+      (add-hook 'before-change-functions
+                (lambda (&rest _) (prin1-to-string (make-string 100000 ?x)))
+                nil t)
+      (prin1 text (current-buffer))
+      (should (equal (buffer-string) (concat "\"" text "\""))))))
+
+(ert-deftest print-tests-modified-while-printing ()
+  "Test printing an object that is modified in the meantime."
+  (let ((list (list 1 (make-marker) 2 3))
+        (table (make-hash-table)))
+    (should (equal (print-tests--with-unreadable
+                    (lambda ()
+                      (setcdr list nil)
+                      (garbage-collect)
+                      (dotimes (i 1000) (ignore (list i i)))
+                      "M")
+                    list)
+                   "(1 M 2 3)"))
+    (puthash 1 (make-marker) table)
+    (puthash 2 3 table)
+    (should (equal (print-tests--with-unreadable
+                    (lambda () (clrhash table) "M")
+                    table)
+                   "#s(hash-table data (1 M))"))))
+
+(ert-deftest print-tests-modified-by-output-function ()
+  "Test an output function that modifies the object being printed."
+  (cl-flet ((print-to (object function)
+              (let ((chars nil))
+                (prin1 object (lambda (char)
+                                (push char chars)
+                                (funcall function char)))
+                (concat (nreverse chars)))))
+    (dolist (symbol '(quote function \` \,))
+      (let ((form (list symbol 'a)))
+        (should (equal (print-to (if (eq symbol '\,) (list '\` form) form)
+                                 (lambda (char)
+                                   (unless (and (eq symbol '\,) (eq char ?`))
+                                     (setcdr form nil))))
+                       (cdr (assq symbol '((quote . "'a") (function . "#'a")
+                                           (\` . "`a") (\, . "`,a"))))))))
+    (with-temp-buffer
+      (rename-buffer "print-tests-name" t)
+      (let ((name (buffer-name))
+            (marker (point-marker))
+            (overlay (make-overlay 1 1)))
+        (should (equal (print-to marker (lambda (_) (set-marker marker nil)))
+                       (format "#<marker at 1 in %s>" name)))
+        (should (equal (print-to overlay (lambda (_) (delete-overlay overlay)))
+                       (format "#<overlay from 1 to 1 in %s>" name)))))
+    (let ((buffer (generate-new-buffer "print-tests-name")))
+      (should (equal (print-to buffer (lambda (_) (kill-buffer buffer)))
+                     "#<buffer print-tests-name>")))
+    (let ((print-charset-text-property t)
+          (string (concat (propertize "a" 'face 'bold)
+                          (propertize "b" 'face 'italic))))
+      (should (equal (print-to string
+                               (lambda (_)
+                                 (set-text-properties 0 2 nil string)
+                                 (garbage-collect)))
+                     "#(\"ab\" 0 1 (face bold) 1 2 (face italic))")))))
+
+(ert-deftest print-tests-error-message-nested ()
+  "Test 'error-message-string' with a function that prints."
+  (let ((print-unreadable-function
+         (lambda (_ _) (concat "<" (prin1-to-string 'x) ">"))))
+    (should (equal (error-message-string
+                    (list 'wrong-type-argument 'stringp (make-marker) 5))
+                   "Wrong type argument: stringp, <x>, 5")))
+  (let ((print-unreadable-function
+         (lambda (_ _) (error-message-string '(args-out-of-range 1)))))
+    (should (equal (error-message-string
+                    (list 'wrong-type-argument 'stringp (make-marker) 5))
+                   (concat "Wrong type argument: stringp, "
+                           "Args out of range: 1, 5"))))
+  (should (equal (prin1-to-string 'x) "x")))
 
 (ert-deftest print-unibyte-symbols ()
   ;; Non-ASCII in unibyte symbols should print as raw bytes.
