@@ -103,10 +103,10 @@
    '((bare_key) @font-lock-property-use-face
      (quoted_key) @font-lock-property-use-face
      (table ("[" @font-lock-bracket-face
-             (_) @font-lock-type-face
+             :anchor (_) @font-lock-type-face
              "]" @font-lock-bracket-face))
      (table_array_element ("[[" @font-lock-bracket-face
-                           (_) @font-lock-type-face
+                           :anchor (_) @font-lock-type-face
                            "]]" @font-lock-bracket-face))
      (table (quoted_key) @font-lock-type-face)
      (table (dotted_key (quoted_key)) @font-lock-type-face))
