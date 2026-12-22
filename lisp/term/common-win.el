@@ -413,6 +413,27 @@ window system shutdown should be aborted.
 
 See also `emacs-session-save'.")
 
+;;;; The GPU backend.
+
+(declare-function gpu-backend-p "glfns.c" ())
+(declare-function gpu-enable "gpu" (&optional frame))
+(defvar gpu-enable-on-startup)
+
+(defun common-win--enable-gpu ()
+  "Draw all graphical frames with the GPU backend, if there is one.
+Do nothing if the environment variable EMACS_GPU_DISABLE is non-empty."
+  (when (and (member (getenv "EMACS_GPU_DISABLE") '(nil ""))
+             (fboundp 'gpu-backend-p)
+             ;; A daemon has no display yet that the backend could use.
+             (or (not (display-graphic-p)) (gpu-backend-p)))
+    (require 'gpu)
+    ;; Also enable graphic frames created later in this session.
+    (setq gpu-enable-on-startup t)
+    ;; A restored desktop or the init file can have made several frames.
+    (dolist (f (frame-list))
+      (when (display-graphic-p f)
+        (ignore-errors (gpu-enable f))))))
+
 (provide 'term/common-win)
 
 ;;; common-win.el ends here

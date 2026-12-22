@@ -1,7 +1,8 @@
 # dmacs
 
 This branch is GNU Emacs `master` with a few experimental commits on top:
-a Metal GPU display backend for macOS (Cocoa/NS) and fixes to GNU Emacs's
+a GPU display backend, with Metal on macOS (Cocoa/NS) and with OpenGL on
+GNU/Linux (GTK 3 on X11, and PGTK on Wayland), and fixes to GNU Emacs's
 own code.  The commits are rebased onto `master` from time to time, so
 expect the history of this branch to be rewritten.
 
@@ -427,8 +428,13 @@ In order, oldest first:
   arrows by one second, `[`, `]`, `{`, `}` and DEL change the playback
   speed, `9`, `0` and `m` the volume, `.` and `,` step one frame, `p`
   pauses and `f` toggles fullscreen.
+- **Add an OpenGL driver for the GPU display backend**:
+  with the configure option `--with-gpu`, a GTK 3 or PGTK build draws its
+  frames with OpenGL ES 3.  It draws text, images and the other elements
+  of a frame; the animations, borders, dimming, translucent backgrounds
+  and video of the Metal driver are missing.
 
-## Building
+## Building on macOS
 
 ```sh
 ./autogen.sh
@@ -439,6 +445,23 @@ make install    # creates nextstep/Emacs.app
 
 The Metal backend is part of every Cocoa build; there is no configure
 option for it.
+
+## Building on GNU/Linux
+
+```sh
+./autogen.sh
+./configure --with-pgtk --with-gpu               # Wayland
+./configure --with-x-toolkit=gtk3 --with-gpu     # X11
+make
+```
+
+`--with-gpu` needs EGL 1.5 and OpenGL ES 3, with PGTK also `wayland-egl`
+and `wayland-client`, and on X11 `xcb` and an EGL driver that offers
+`EGL_EXT_platform_xcb`.  Emacs uses the stock renderer when the only
+OpenGL driver is a software one; set `EMACS_GPU_SOFTWARE=1` to draw with
+that.  Child frames and tooltips always use the stock renderer.  After a
+reset of the GPU the frames use the stock renderer; `M-x gpu-enable`
+makes the selected one use the backend again.
 
 ## Building with Homebrew emacs-plus
 
@@ -459,7 +482,7 @@ for p in fix-ns-x-colors system-appearance round-undecorated-frame; do
 done
 git add -u
 git diff $(git write-tree) dmacs -- . ':(exclude)README.md' \
-  ':(exclude)AGENTS.md' ':(exclude)CLAUDE.md' \
+  ':(exclude)AGENTS.md' ':(exclude)CLAUDE.md' ':(exclude)configure.ac' \
   > ~/.config/emacs-plus/dmacs-emacs-32.patch
 shasum -a 256 ~/.config/emacs-plus/dmacs-emacs-32.patch
 cd -
@@ -490,16 +513,18 @@ can stop applying when `master` moves ahead of this branch; rebase the
 branch onto `master` and regenerate it then.
 
 The formula runs `autogen.sh` before it applies patches, so a patch
-cannot change `configure.ac`.  That is why the Metal backend is wired
-into `src/Makefile.in` instead of having a configure option.
+cannot change `configure.ac`.  That is why the patch leaves this file
+out, which only the builds on GNU/Linux need, and why the Metal backend
+is wired into `src/Makefile.in` instead of having a configure option.
 
 ## Using the GPU backend
 
 The backend is enabled at startup.  Set the environment variable
-`EMACS_GPU_DISABLE=1` to start with the stock renderer; translucent
-backgrounds are only available with the GPU backend.
+`EMACS_GPU_DISABLE=1` to start with the stock renderer; on macOS,
+translucent backgrounds are only available with the GPU backend.
 
-`M-x gpu-status` shows the current state.  The options are described
+`M-x gpu-status` shows the current state.  The options, which apart from
+`gpu-builtin-box-drawing` only have an effect with Metal, are described
 below and in `M-x customize-group RET gpu`.  For example:
 
 ```elisp

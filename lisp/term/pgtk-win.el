@@ -374,6 +374,8 @@ Users should not call this function; see `device-class' instead."
 (define-key special-event-map [drag-n-drop] #'pgtk-dnd-handle-drag-n-drop-event)
 (add-hook 'after-make-frame-functions #'pgtk-dnd-init-frame)
 
+(add-hook 'window-setup-hook #'common-win--enable-gpu)
+
 (provide 'pgtk-win)
 (provide 'term/pgtk-win)
 
