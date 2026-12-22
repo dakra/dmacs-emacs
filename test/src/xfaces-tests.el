@@ -150,12 +150,14 @@ Skip the current test if there is no pseudo terminal."
 (ert-deftest xfaces-test-face-change-odd-references ()
   "Test changing a face while unusual face references are in effect.
 The change must neither signal an error nor hang."
-  (dolist (face '(xfaces-tests-a xfaces-tests-b xfaces-tests-c))
+  (dolist (face '(xfaces-tests-a xfaces-tests-b xfaces-tests-c
+                  xfaces-tests-d))
     (make-face face))
-  ;; A loop through a list is accepted.
+  ;; Copying a face can make an inheritance cycle.
   (set-face-attribute 'xfaces-tests-a nil :inherit '(xfaces-tests-b))
-  (set-face-attribute 'xfaces-tests-b nil
+  (set-face-attribute 'xfaces-tests-d nil
                       :inherit '(xfaces-tests-a xfaces-tests-undefined))
+  (copy-face 'xfaces-tests-d 'xfaces-tests-b)
   ;; A long chain.
   (dotimes (i 40)
     (let ((face (intern (format "xfaces-tests-chain-%d" i))))
@@ -262,6 +264,22 @@ The change must neither signal an error nor hang."
         (erase-buffer)
         (insert (propertize "x" 'face face))
         (should (consp (window-text-pixel-size nil nil nil nil nil nil)))))))
+
+(ert-deftest xfaces-test-circular-inheritance-list ()
+  "Test inheritance cycles that go through a list of faces."
+  (let ((faces '(xfaces-test-a xfaces-test-b xfaces-test-c)))
+    (pcase-let ((`(,a ,b ,c) faces))
+      (mapc #'make-face faces)
+      (set-face-attribute a nil :inherit (list 'bold b))
+      (should-error (set-face-attribute a nil :inherit (list a)))
+      (should-error (set-face-attribute b nil :inherit a))
+      (should-error (set-face-attribute b nil :inherit (list a)))
+      (should-error (set-face-attribute b nil :inherit (list 'bold a)))
+      (set-face-attribute b nil :inherit (list 'italic c))
+      (should-error (set-face-attribute c nil :inherit (list a)))
+      ;; Copying a face does not look for cycles.
+      (copy-face a c)
+      (should-error (set-face-attribute 'xfaces-test-a nil :inherit b)))))
 
 (provide 'xfaces-tests)
 
