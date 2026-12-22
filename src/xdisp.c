@@ -35302,10 +35302,7 @@ erase_phys_cursor (struct window *w)
   /* Maybe clear the display under the cursor.  */
   if (w->phys_cursor_type == HOLLOW_BOX_CURSOR)
     {
-      int x, y;
-      int tab_line_height = WINDOW_TAB_LINE_HEIGHT (w);
-      int header_line_height = WINDOW_HEADER_LINE_HEIGHT (w);
-      int width;
+      int x, y, width, height;
 
       cursor_glyph = get_phys_cursor_glyph (w);
       if (cursor_glyph == NULL)
@@ -35319,11 +35316,18 @@ erase_phys_cursor (struct window *w)
 	  x = 0;
 	}
       width = min (width, window_box_width (w, TEXT_AREA) - x);
-      y = WINDOW_TO_FRAME_PIXEL_Y (w, max (tab_line_height, max (header_line_height, cursor_row->y)));
+      /* The tab line and the header line can cover the top of the row,
+	 or all of it if they were just turned on.  Don't clear any part
+	 of them or of the next row.  */
+      y = max (WINDOW_TAB_LINE_HEIGHT (w) + WINDOW_HEADER_LINE_HEIGHT (w),
+	       cursor_row->y);
+      height = min (cursor_row->visible_height,
+		    MATRIX_ROW_BOTTOM_Y (cursor_row) - y);
+      y = WINDOW_TO_FRAME_PIXEL_Y (w, y);
       x = WINDOW_TEXT_TO_FRAME_PIXEL_X (w, x);
 
-      if (width > 0)
-	FRAME_RIF (f)->clear_frame_area (f, x, y, width, cursor_row->visible_height);
+      if (width > 0 && height > 0)
+	FRAME_RIF (f)->clear_frame_area (f, x, y, width, height);
     }
 
   /* Erase the cursor by redrawing the character underneath it.  */
