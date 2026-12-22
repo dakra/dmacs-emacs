@@ -4043,25 +4043,21 @@ init_from_display_pos (struct it *it, struct window *w, struct display_pos *pos)
     {
       int relative_index;
 
-      /* If the first overlay string happens to have a `display'
-	 property for an image, the iterator will be set up for that
-	 image, and we have to undo that setup first before we can
-	 correct the overlay string index.  */
-      if (it->method == GET_FROM_IMAGE)
+      /* If the first overlay string starts with a `display' property,
+	 the iterator will be set up for that, and we have to undo that
+	 setup first before we can correct the overlay string index.  */
+      while (it->sp > 1)
 	pop_it (it);
 
       /* We already have the first chunk of overlay strings in
-	 IT->overlay_strings.  Load more until the one for
-	 pos->overlay_string_index is in IT->overlay_strings.  */
+	 IT->overlay_strings.  Load the chunk with the one for
+	 pos->overlay_string_index if it is another one.  */
       if (pos->overlay_string_index >= OVERLAY_STRING_CHUNK_SIZE)
 	{
-	  ptrdiff_t n = pos->overlay_string_index / OVERLAY_STRING_CHUNK_SIZE;
-	  it->current.overlay_string_index = 0;
-	  while (n--)
-	    {
-	      load_overlay_strings (it, charpos);
-	      it->current.overlay_string_index += OVERLAY_STRING_CHUNK_SIZE;
-	    }
+	  it->current.overlay_string_index
+	    = (pos->overlay_string_index
+	       - pos->overlay_string_index % OVERLAY_STRING_CHUNK_SIZE);
+	  load_overlay_strings (it, charpos);
 	}
 
       it->current.overlay_string_index = pos->overlay_string_index;
@@ -4069,9 +4065,16 @@ init_from_display_pos (struct it *it, struct window *w, struct display_pos *pos)
 			% OVERLAY_STRING_CHUNK_SIZE);
       it->string = it->overlay_strings[relative_index];
       eassert (STRINGP (it->string));
+      it->object = it->string;
+      it->multibyte_p = STRING_MULTIBYTE (it->string);
       it->current.string_pos = pos->string_pos;
       it->method = GET_FROM_STRING;
+      it->stop_charpos = 0;
       it->end_charpos = SCHARS (it->string);
+      if (it->cmp_it.stop_pos >= 0)
+	it->cmp_it.stop_pos = 0;
+      it->prev_stop = 0;
+      it->base_level_stop = 0;
       /* Set up the bidi iterator for this overlay string.  */
       if (it->bidi_p)
 	{
