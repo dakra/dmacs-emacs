@@ -17001,6 +17001,8 @@ hscroll_window_tree (Lisp_Object window)
 		  struct buffer *b = XBUFFER (w->contents);
 		  b->prevent_redisplay_optimizations_p = true;
 		  w->hscroll = hscroll;
+		  /* Redisplay W also if this redisplay is not considering it.  */
+		  wset_redisplay (w);
 		  hscrolled_p = true;
 		}
 	    }
