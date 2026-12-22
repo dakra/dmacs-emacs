@@ -19511,6 +19511,9 @@ try_scrolling (Lisp_Object window, bool just_this_one_p,
   struct it it;
   int this_scroll_margin, scroll_max, rc, height;
   int dy = 0, amount_to_scroll = 0;
+  /* How far below the line that DY is measured from the scroll margin
+     starts.  */
+  int margin_dy = 0;
   bool scroll_down_p = false;
   int extra_scroll_margin_lines = last_line_misfit;
   /* The last window start for which point was not fully visible.  */
@@ -19593,6 +19596,8 @@ try_scrolling (Lisp_Object window, bool just_this_one_p,
 
 	  if (dy > 0)
 	    scroll_down_p = true;
+	  margin_dy = (it.last_visible_y - this_scroll_margin
+		       - frame_line_height * extra_scroll_margin_lines - y0);
 	}
       else if (PT == IT_CHARPOS (it)
 	       && IT_CHARPOS (it) < ZV
@@ -19683,21 +19688,21 @@ try_scrolling (Lisp_Object window, bool just_this_one_p,
 	     which was computed as distance from window bottom to
 	     point.  This matters when lines at window top and lines
 	     below window bottom have different height.  */
-	  struct it it1;
-	  void *it1data = NULL;
-	  /* We use a temporary it1 because line_bottom_y can modify
-	     its argument, if it moves one line down; see there.  */
-	  int start_y;
+	  int start_y = it.current_y, y = start_y;
+	  ptrdiff_t charpos = IT_CHARPOS (it);
 
-	  SAVE_IT (it1, it, it1data);
-	  start_y = line_bottom_y (&it1);
-	  do {
-	    RESTORE_IT (&it, &it, it1data);
-	    move_it_by_lines (&it, 1);
-	    SAVE_IT (it1, it, it1data);
-	  } while (IT_CHARPOS (it) < ZV
-		   && line_bottom_y (&it1) - start_y < amount_to_scroll);
-	  bidi_unshelve_cache (it1data, true);
+	  do
+	    {
+	      move_it_by_lines (&it, 1);
+	      /* A window that starts in a string shows all of it.  */
+	      if (IT_CHARPOS (it) != charpos)
+		{
+		  charpos = IT_CHARPOS (it);
+		  y = it.current_y;
+		}
+	    }
+	  while (IT_CHARPOS (it) < ZV
+		 && y - start_y < amount_to_scroll - margin_dy);
 	}
 
       /* If STARTP is unchanged, move it down another screen line.  */
