@@ -191,4 +191,16 @@ In the default protocol a release report does not name the button."
     (should (equal (xt-mouse-tests--translate 1006 "64;3;4M" "67;3;4M")
                    '((mouse-4 2 2) (mouse-7 2 2))))))
 
+(ert-deftest xt-mouse-double-click-with-motion ()
+  "Motion reports do not end a double click."
+  (skip-unless noninteractive)
+  (let ((track-mouse t)
+        (double-click-time t))
+    (should (equal (xt-mouse-tests--translate
+                    1006 "0;3;4M" "0;3;4m" "35;3;4M" "0;3;4M" "32;3;4M"
+                    "0;3;4m")
+                   '((down-mouse-1 2 2) (mouse-1 2 2) (mouse-movement 2 2)
+                     (double-down-mouse-1 2 2) (mouse-movement 2 2)
+                     (double-mouse-1 2 2))))))
+
 ;;; xt-mouse-tests.el ends here

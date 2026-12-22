@@ -384,8 +384,10 @@ which is the \"1006\" extension implemented in Xterm >= 277."
             (setq click-count (1+ click-count))
             (xterm-mouse--set-click-count event click-count))
            (t (setq click-count 1)))
-          (set-terminal-parameter nil 'xterm-mouse-last-click
-                                  (list type this-time click-count x y)))
+          ;; Motion between the parts of a double click does not end it.
+          (unless (eq type 'mouse-movement)
+            (set-terminal-parameter nil 'xterm-mouse-last-click
+                                    (list type this-time click-count x y))))
 
         (set-terminal-parameter nil 'xterm-mouse-x x)
         (set-terminal-parameter nil 'xterm-mouse-y y)
