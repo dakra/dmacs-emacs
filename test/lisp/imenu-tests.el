@@ -92,6 +92,25 @@ function ABC_D()
   (should (imenu--sort-by-position '("a" 2 nil) '("a" 3 nil)))
   (should-not (imenu--sort-by-position '("a" 3 nil) '("a" 2 nil))))
 
+(ert-deftest imenu-tests-generic-duplicates ()
+  "An item that several patterns match is in the index once per menu."
+  (dolist (imenu-use-markers '(nil t))
+    (with-temp-buffer
+      (insert "def a\ndef b\nvar a\ndef a\n")
+      (let ((index (imenu--generic-function
+                    '((nil "^def \\(.*\\)" 1)
+                      (nil "^\\(?:def\\|var\\) \\(.*\\)" 1)
+                      ("Menu" "^def \\(.*\\)" 1)
+                      ("Menu" "^def \\(.*\\)" 1)))))
+        (cl-flet ((items (list)
+                    (mapcar (lambda (item)
+                              (cons (car item) (+ (cdr item) 0)))
+                            list)))
+          (should (equal (items (cdr (assoc "Menu" index)))
+                         '(("a" . 1) ("b" . 7) ("a" . 19))))
+          (should (equal (items (remq (assoc "Menu" index) index))
+                         '(("a" . 1) ("b" . 7) ("a" . 13) ("a" . 19)))))))))
+
 (provide 'imenu-tests)
 
 ;;; imenu-tests.el ends here
