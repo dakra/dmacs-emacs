@@ -3605,6 +3605,7 @@ void start_display (struct it *, struct window *, struct text_pos);
 void move_it_vertically (struct it *, int);
 void move_it_vertically_backward (struct it *, int);
 void move_it_by_lines (struct it *, ptrdiff_t);
+bool move_it_to_line_before (struct it *);
 void move_it_past_eol (struct it *);
 void move_it_in_display_line (struct it *it,
 			      ptrdiff_t to_charpos, int to_x,
