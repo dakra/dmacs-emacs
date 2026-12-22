@@ -2011,7 +2011,6 @@ a buffer or a string.  But this is deprecated.  */)
       /* Let Faref signal an error if SOURCE is too small.  */
       Lisp_Object send = Faref (source, make_fixnum (2));
       Lisp_Object sbeg = AREF (source, 1);
-      Lisp_Object sbeg0 = sbeg;
       CHECK_BUFFER (AREF (source, 0));
       b = XBUFFER (AREF (source, 0));
       specpdl_ref count = SPECPDL_INDEX ();
@@ -2021,14 +2020,9 @@ a buffer or a string.  But this is deprecated.  */)
       unbind_to (count, Qnil);
       min_b = XFIXNUM (sbeg);
       size_b = XFIXNUM (send) - min_b;
-      if (!EQ (sbeg, sbeg0))
-	{
-	  /* Either SBEG and SEND were positions in the wrong order, or
-	     they were markers.  Make a new vector with two positions in
-	     the right order, since replace_range is not equipped to
-	     handle markers and positions in the wrong order.  */
-	  source = CALLN (Fvector, AREF (source, 0), sbeg, send);
-	}
+      /* replace_range is not equipped to handle markers and positions
+	 in the wrong order.  */
+      source = CALLN (Fvector, AREF (source, 0), sbeg, send);
     }
   eassume (0 <= size_b);
   bool b_empty = size_b == 0;
@@ -2044,6 +2038,9 @@ a buffer or a string.  But this is deprecated.  */)
 	   || EQ (max_secs, make_fixnum (0))
 	   || EQ (max_costs, make_fixnum (0)))
     {
+      /* replace_range cannot copy from the buffer that it changes.  */
+      if (b && b->text == current_buffer->text)
+	source = make_buffer_string (min_b, min_b + size_b, true);
       replace_range (min_a, min_a + size_a, source, true, inh, false);
       return Qt;
     }
@@ -2051,6 +2048,13 @@ a buffer or a string.  But this is deprecated.  */)
   struct buffer *a = current_buffer;
   if (a == b)
     error ("Cannot replace a buffer with itself");
+  if (b && a->text == b->text)
+    {
+      /* The replacement would change the source.  */
+      source = make_buffer_string (min_b, min_b + size_b, true);
+      b = NULL;
+      min_b = BEG;
+    }
 
   ptrdiff_t too_expensive;
   if (NILP (max_costs))
