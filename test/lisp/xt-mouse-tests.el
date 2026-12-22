@@ -203,4 +203,13 @@ In the default protocol a release report does not name the button."
                      (double-down-mouse-1 2 2) (mouse-movement 2 2)
                      (double-mouse-1 2 2))))))
 
+(ert-deftest xt-mouse-drag-to-mode-line ()
+  "A drag can end outside of the text area."
+  (skip-unless noninteractive)
+  (let* ((track-mouse nil)
+         (mode-line-row (1+ (nth 3 (window-edges nil t))))
+         (events (xt-mouse-tests--translate
+                  1006 "0;3;4M" (format "0;3;%dm" mode-line-row))))
+    (should (equal (mapcar #'car events) '(down-mouse-1 drag-mouse-1)))))
+
 ;;; xt-mouse-tests.el ends here
