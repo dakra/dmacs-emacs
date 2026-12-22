@@ -359,6 +359,11 @@ struct display_pos
      < 0 means that this is not a position in an overlay string.  */
   ptrdiff_t overlay_string_index;
 
+  /* If this is a position in an overlay string, the buffer position the
+     overlay strings were loaded for.  This is before `pos' if the
+     strings are displayed at the start of invisible text.  */
+  ptrdiff_t overlay_strings_charpos;
+
   /* If this is a position in an overlay string, string_pos is the
      position within that string.  */
   struct text_pos string_pos;

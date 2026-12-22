@@ -940,8 +940,10 @@ increment_row_positions (struct glyph_row *row,
   MATRIX_ROW_END_BYTEPOS (row) += delta_bytes;
   CHARPOS (row->start.pos) += delta;
   BYTEPOS (row->start.pos) += delta_bytes;
+  row->start.overlay_strings_charpos += delta;
   CHARPOS (row->end.pos) += delta;
   BYTEPOS (row->end.pos) += delta_bytes;
+  row->end.overlay_strings_charpos += delta;
 
   if (!row->enabled_p)
     return;
