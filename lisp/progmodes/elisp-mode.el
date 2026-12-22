@@ -777,20 +777,27 @@ be used instead.
   ;; Return nil to tell font-lock, that there's nothing left to do.
   nil)
 
+(defun elisp--file-defines-macro-p (file)
+  "Return non-nil if loading FILE defined a macro."
+  (seq-some (lambda (elt)
+              (and (eq (car-safe elt) 'defun)
+                   (macrop (cdr elt))))
+            (cdr (assoc file load-history))))
+
 (defun elisp--font-lock-flush-elisp-buffers (&optional file)
   ;; We're only ever called from after-load-functions, load-in-progress can
   ;; still be t in case of nested loads.
   (when (or (not load-in-progress) file)
-    ;; FIXME: If the loaded file did not define any macros, there shouldn't
-    ;; be any need to font-lock-flush all the Elisp buffers.
-    (dolist (buf (buffer-list))
-      (with-current-buffer buf
-        (when (and (derived-mode-p 'emacs-lisp-mode)
-                   ;; Don't flush if it refontifies the whole buffer eagerly.
-                   font-lock-support-mode)
-          ;; So as to take into account new macros that may have been defined
-          ;; by the just-loaded file.
-	  (font-lock-flush))))))
+    (let ((new-macros (or (not file) (elisp--file-defines-macro-p file))))
+      (dolist (buf (buffer-list))
+        (with-current-buffer buf
+          (when (and (derived-mode-p 'emacs-lisp-mode)
+                     ;; Don't flush if it refontifies the whole buffer eagerly.
+                     font-lock-support-mode
+                     ;; Without semantic highlighting, only macros that
+                     ;; the just-loaded file defined can make a difference.
+                     (or new-macros elisp-fontify-semantically))
+            (font-lock-flush)))))))
 
 ;;; Completion at point for Elisp
 
