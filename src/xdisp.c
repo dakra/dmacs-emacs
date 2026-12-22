@@ -35905,6 +35905,7 @@ show_mouse_face (Mouse_HLInfo *hlinfo, enum draw_glyphs_face draw,
 #ifdef HAVE_WINDOW_SYSTEM
 	  int hpos = w->phys_cursor.hpos;
 	  int old_phys_cursor_x = w->phys_cursor.x;
+	  row = MATRIX_ROW (w->current_matrix, w->phys_cursor.vpos);
 
 	  /* When the window is hscrolled, cursor hpos can legitimately be
 	     out of bounds, but we draw the cursor at the corresponding
