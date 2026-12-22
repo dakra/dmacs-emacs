@@ -8276,16 +8276,13 @@ get_phys_cursor_glyph (struct window *w)
   if (!row->enabled_p)
     return NULL;
 
-  if (w->hscroll)
-    {
-      /* When the window is hscrolled, cursor hpos can legitimately be
-	 out of bounds, but we draw the cursor at the corresponding
-	 window margin in that case.  */
-      if (!row->reversed_p && hpos < 0)
-	hpos = 0;
-      if (row->reversed_p && hpos >= row->used[TEXT_AREA])
-	hpos = row->used[TEXT_AREA] - 1;
-    }
+  /* When the window is hscrolled, or was when the cursor was drawn,
+     cursor hpos can legitimately be out of bounds, but we draw the
+     cursor at the corresponding window margin in that case.  */
+  if (!row->reversed_p && hpos < 0)
+    hpos = 0;
+  if (row->reversed_p && hpos >= row->used[TEXT_AREA])
+    hpos = row->used[TEXT_AREA] - 1;
 
   if (0 <= hpos && hpos < row->used[TEXT_AREA])
     glyph = row->glyphs[TEXT_AREA] + hpos;
