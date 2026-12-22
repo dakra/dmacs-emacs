@@ -2962,8 +2962,12 @@ font_open_entity (struct frame *f, Lisp_Object entity, int pixel_size)
        objlist = XCDR (objlist))
     {
       Lisp_Object fn = XCAR (objlist);
+      /* The driver can choose another size than the requested one, which
+	 is in the font object's size slot.  */
       if (! NILP (AREF (fn, FONT_TYPE_INDEX))
-          && XFONT_OBJECT (fn)->pixel_size == pixel_size)
+          && (XFONT_OBJECT (fn)->pixel_size == pixel_size
+	      || BASE_EQ (AREF (fn, FONT_SIZE_INDEX),
+			  make_fixnum (pixel_size))))
         {
           if (driver_list->driver->cached_font_ok == NULL
               || driver_list->driver->cached_font_ok (f, fn, entity))
