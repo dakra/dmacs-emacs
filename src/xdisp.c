@@ -3998,7 +3998,7 @@ init_from_display_pos (struct it *it, struct window *w, struct display_pos *pos)
   if (in_ellipses_for_invisible_text_p (pos, w))
     {
       --charpos;
-      bytepos = BYTE_TO_CHAR (charpos);
+      bytepos = CHAR_TO_BYTE (charpos);
     }
 
   /* Start where the overlay strings are found.  */
