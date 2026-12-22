@@ -1448,20 +1448,34 @@ the kill ring, the \\[delete-matching-lines] command is faster."
 	    rend (point-max-marker)))
     (goto-char rstart))
   (let ((count 0)
+        (lines nil)
         (case-fold-search
 	 (if (and case-fold-search search-upper-case)
 	     (isearch-no-upper-case-p regexp t)
 	   case-fold-search)))
-    (save-excursion
-      (while (and (< (point) rend)
-		  (re-search-forward regexp rend t))
-        (unless (zerop count)
-          (setq last-command 'kill-region))
-	(kill-region (save-excursion (goto-char (match-beginning 0))
-                                     (forward-line 0)
-                                     (point))
-                     (progn (forward-line 1) (point)))
-        (setq count (1+ count))))
+    (unwind-protect
+        (save-excursion
+          (while (and (< (point) rend)
+		      (re-search-forward regexp rend t))
+            (let ((beg (save-excursion (goto-char (match-beginning 0))
+                                       (forward-line 0)
+                                       (point)))
+                  (end (progn (forward-line 1) (point))))
+              (condition-case err
+                  (push (filter-buffer-substring beg end 'delete) lines)
+                ;; Copy read-only text, like `kill-region'.
+                ((buffer-read-only text-read-only)
+                 (push (filter-buffer-substring beg end) lines)
+                 (unless kill-read-only-ok
+                   (signal (car err) (cdr err))))))
+            (setq count (1+ count))))
+      (when lines
+        (let ((text (apply #'concat (nreverse lines))))
+          (if (eq last-command 'kill-region)
+              (kill-append text nil)
+            (kill-new text)))
+        (setq this-command 'kill-region
+              deactivate-mark t)))
     (set-marker rend nil)
     (when interactive (message (ngettext "Killed %d matching line"
 					 "Killed %d matching lines"
@@ -1508,6 +1522,7 @@ interactively, also print the number."
 	    rend (point-max-marker)))
     (goto-char rstart))
   (let ((count 0)
+        (lines nil)
         (case-fold-search
 	 (if (and case-fold-search search-upper-case)
 	     (isearch-no-upper-case-p regexp t)
@@ -1515,14 +1530,20 @@ interactively, also print the number."
     (save-excursion
       (while (and (< (point) rend)
 		  (re-search-forward regexp rend t))
-	(unless (zerop count)
-          (setq last-command 'kill-region))
-	(copy-region-as-kill (save-excursion (goto-char (match-beginning 0))
-                                             (forward-line 0)
-                                             (point))
-                             (progn (forward-line 1) (point)))
+	(push (filter-buffer-substring
+               (save-excursion (goto-char (match-beginning 0))
+                               (forward-line 0)
+                               (point))
+               (progn (forward-line 1) (point)))
+              lines)
         (setq count (1+ count))))
     (set-marker rend nil)
+    (when lines
+      (let ((text (apply #'concat (nreverse lines))))
+        (if (eq last-command 'kill-region)
+            (kill-append text nil)
+          (kill-new text)))
+      (setq deactivate-mark t))
     (when interactive (message (ngettext "Copied %d matching line"
 					 "Copied %d matching lines"
 					 count)
