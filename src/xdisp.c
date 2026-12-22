@@ -17796,11 +17796,13 @@ redisplay_internal (void)
  		    = MATRIX_ROW (w->current_matrix, this_line_vpos + 1);
   		  ptrdiff_t delta, delta_bytes;
 
-		  /* The row below cannot be adjusted if it starts in
-		     overlay strings loaded for a position in this line.  */
-		  if (row->start.overlay_string_index >= 0
-		      && (row->start.overlay_strings_charpos
-			  < MATRIX_ROW_START_CHARPOS (row)))
+		  /* The adjustment relies on this line ending where the
+		     row below starts.  This need not be so if the row
+		     below starts in a string or is bidi-reordered.
+		     Overlay strings need not move like the text.  */
+		  if ((MATRIX_ROW_END_CHARPOS (row - 1)
+		       != MATRIX_ROW_START_CHARPOS (row))
+		      || row->start.overlay_string_index >= 0)
 		    goto cancel;
 
 		  /* We used to distinguish between two cases here,
@@ -22574,6 +22576,32 @@ find_first_unchanged_at_end_row (struct window *w,
 }
 
 
+/* Return true if IT has reached *ROW, an unchanged row that now starts
+   at STOP_POS.  If IT is at another place in the overlay strings at that
+   position than *ROW, the strings have changed; set *ROW to null then,
+   because it cannot be reused.  */
+
+static bool
+unchanged_row_reached_p (struct it *it, struct glyph_row **row,
+			 ptrdiff_t stop_pos)
+{
+  if (!*row || IT_CHARPOS (*it) < stop_pos)
+    return false;
+
+  /* An iterator that was set up at STOP_POS is at the first character of
+     the strings, a row starts before them.  */
+  struct display_pos *start = &(*row)->start;
+  if (max (0, it->current.overlay_string_index)
+      == max (0, start->overlay_string_index)
+      && (max (0, IT_STRING_CHARPOS (*it))
+	  == max (0, CHARPOS (start->string_pos))))
+    return true;
+
+  *row = NULL;
+  return false;
+}
+
+
 /* Make sure that glyph rows in the current matrix of window W
    reference the same glyph memory as corresponding rows in the
    frame's frame matrix.  This function is called after scrolling W's
@@ -23176,13 +23204,12 @@ try_window_id (struct window *w)
   overlay_arrow_seen = false;
   if (it.current_y < it.last_visible_y
       && !f->fonts_changed
-      && (first_unchanged_at_end_row == NULL
-	  || IT_CHARPOS (it) < stop_pos))
+      && !unchanged_row_reached_p (&it, &first_unchanged_at_end_row, stop_pos))
     it.glyph_row->reversed_p = false;
   while (it.current_y < it.last_visible_y
 	 && !f->fonts_changed
-	 && (first_unchanged_at_end_row == NULL
-	     || IT_CHARPOS (it) < stop_pos))
+	 && !unchanged_row_reached_p (&it, &first_unchanged_at_end_row,
+				      stop_pos))
     {
       if (display_line (&it, -1))
 	last_text_row = it.glyph_row - 1;
