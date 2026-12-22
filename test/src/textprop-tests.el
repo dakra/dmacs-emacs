@@ -322,5 +322,42 @@ These are a `category' symbol, `char-property-alias-alist' and
                                        beg))))
                  (* 4 reference))))))
 
+(defun textprop-tests--check-multibyte-intervals (text run)
+  "Check the properties of TEXT after making its buffer multibyte.
+In the unibyte buffer, every RUN bytes have a property value of their
+own.  A character gets the value of its first byte."
+  (with-temp-buffer
+    (insert text)
+    (set-buffer-multibyte nil)
+    (cl-loop for start from 1 below (point-max) by run
+             do (put-text-property start (min (point-max) (+ start run))
+                                   'p start))
+    (set-buffer-multibyte t)
+    (should (equal (buffer-string) text))
+    (let ((string (buffer-string)))
+      (cl-loop for pos from 1 below (point-max)
+               for byte = (position-bytes pos)
+               for value = (1+ (* run (/ (1- byte) run)))
+               do (should (eq (get-text-property pos 'p) value))
+                  (should (eq (get-text-property (1- pos) 'p string)
+                              value))))
+    (put-text-property 1 (point-max) 'p nil)
+    (should-not (next-property-change 1))))
+
+(ert-deftest textprop-tests-set-buffer-multibyte ()
+  "Test text properties that change inside a character."
+  (dolist (text (list "é中😀a\n" "😀😀😀" "a😀"
+                      (apply #'concat (make-list 300 "é中😀a\n"))))
+    (dolist (run '(1 2 3 5))
+      (ert-info ((format "%d characters, runs of %d" (length text) run))
+        (textprop-tests--check-multibyte-intervals text run))))
+  (let ((chars [?a ?é ?中 ?😀 ?\n]))
+    (dotimes (seed 50)
+      (random (format "textprop %d" seed))
+      (textprop-tests--check-multibyte-intervals
+       (apply #'string (cl-loop repeat (random 400)
+                                collect (aref chars (random 5))))
+       (1+ (random 4))))))
+
 (provide 'textprop-tests)
 ;;; textprop-tests.el ends here

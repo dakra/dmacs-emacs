@@ -2312,21 +2312,34 @@ compare_string_intervals (Lisp_Object s1, Lisp_Object s2)
   return 1;
 }
 
+/* Convert POS, a position in the current buffer before setting
+   enable_multibyte_characters to MULTI_FLAG, to the position after it.
+   A byte position inside a character becomes the end of that
+   character.  */
+
+static ptrdiff_t
+convert_interval_position (ptrdiff_t pos, bool multi_flag)
+{
+  return (multi_flag
+	  ? BYTE_TO_CHAR (advance_to_char_boundary (pos))
+	  : CHAR_TO_BYTE (pos));
+}
+
 /* Recursively adjust interval I in the current buffer
    for setting enable_multibyte_characters to MULTI_FLAG.
-   The range of interval I is START ... END in characters,
-   START_BYTE ... END_BYTE in bytes.  */
+   The range of interval I is START ... END before the change and
+   NEW_START ... NEW_END after it.  */
 
 static void
 set_intervals_multibyte_1 (INTERVAL i, bool multi_flag,
-			   ptrdiff_t start, ptrdiff_t start_byte,
-			   ptrdiff_t end, ptrdiff_t end_byte)
+			   ptrdiff_t start, ptrdiff_t new_start,
+			   ptrdiff_t end, ptrdiff_t new_end)
 {
+  ptrdiff_t left_end = start + LEFT_TOTAL_LENGTH (i);
+  ptrdiff_t right_start = end - RIGHT_TOTAL_LENGTH (i);
+
   /* Fix the length of this interval.  */
-  if (multi_flag)
-    i->total_length = end - start;
-  else
-    i->total_length = end_byte - start_byte;
+  i->total_length = new_end - new_start;
   eassert (TOTAL_LENGTH (i) >= 0);
 
   if (TOTAL_LENGTH (i) == 0)
@@ -2340,66 +2353,20 @@ set_intervals_multibyte_1 (INTERVAL i, bool multi_flag,
 
   /* Recursively fix the length of the subintervals.  */
   if (i->left)
-    {
-      ptrdiff_t left_end, left_end_byte;
-
-      if (multi_flag)
-	{
-	  left_end_byte
-            = advance_to_char_boundary (start_byte + LEFT_TOTAL_LENGTH (i));
-	  left_end = BYTE_TO_CHAR (left_end_byte);
-	  eassert (CHAR_TO_BYTE (left_end) == left_end_byte);
-	}
-      else
-	{
-	  left_end = start + LEFT_TOTAL_LENGTH (i);
-	  left_end_byte = CHAR_TO_BYTE (left_end);
-	}
-
-      set_intervals_multibyte_1 (i->left, multi_flag, start, start_byte,
-				 left_end, left_end_byte);
-    }
+    set_intervals_multibyte_1 (i->left, multi_flag, start, new_start,
+			       left_end,
+			       convert_interval_position (left_end,
+							  multi_flag));
   if (i->right)
-    {
-      ptrdiff_t right_start_byte, right_start;
+    set_intervals_multibyte_1 (i->right, multi_flag, right_start,
+			       convert_interval_position (right_start,
+							  multi_flag),
+			       end, new_end);
 
-      if (multi_flag)
-	{
-	  right_start_byte
-            = advance_to_char_boundary (end_byte - RIGHT_TOTAL_LENGTH (i));
-	  right_start = BYTE_TO_CHAR (right_start_byte);
-	  eassert (CHAR_TO_BYTE (right_start) == right_start_byte);
-	}
-      else
-	{
-	  right_start = end - RIGHT_TOTAL_LENGTH (i);
-	  right_start_byte = CHAR_TO_BYTE (right_start);
-	}
-
-      set_intervals_multibyte_1 (i->right, multi_flag,
-				 right_start, right_start_byte,
-				 end, end_byte);
-    }
-
-  /* Rounding to char boundaries can theoretically make this interval
-     spurious.  If so, delete one child, and copy its property list
-     to this interval.  */
-  if (LEFT_TOTAL_LENGTH (i) + RIGHT_TOTAL_LENGTH (i) >= TOTAL_LENGTH (i))
-    {
-      if (i->left)
-	{
-	  set_interval_plist (i, i->left->plist);
-	  i->left->total_length = 0;
-	  delete_interval ((i)->left);
-	}
-      else
-	{
-	  eassume (i->right);
-	  set_interval_plist (i, i->right->plist);
-	  i->right->total_length = 0;
-	  delete_interval (i->right);
-	}
-    }
+  /* The text of this interval can be part of a character that belongs
+     to the interval before it.  */
+  if (LENGTH (i) == 0)
+    delete_interval (i);
 }
 
 /* Update the intervals of the current buffer
@@ -2412,5 +2379,7 @@ set_intervals_multibyte (bool multi_flag)
   INTERVAL i = buffer_intervals (current_buffer);
 
   if (i)
-    set_intervals_multibyte_1 (i, multi_flag, BEG, BEG_BYTE, Z, Z_BYTE);
+    set_intervals_multibyte_1 (i, multi_flag, BEG, BEG,
+			       multi_flag ? Z_BYTE : Z,
+			       multi_flag ? Z : Z_BYTE);
 }
