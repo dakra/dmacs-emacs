@@ -463,9 +463,13 @@ static struct fd_callback_data
   struct thread_state *waiting_thread;
 } fd_callback_info[FD_SETSIZE];
 
+/* How many times Emacs stopped monitoring a file descriptor.  */
+static uintmax_t fd_removals;
+
 static void
 clear_fd_callback_data (struct fd_callback_data* elem)
 {
+  fd_removals++;
   elem->func = NULL;
   elem->data = NULL;
   elem->flags = 0;
@@ -5432,6 +5436,7 @@ wait_reading_process_output (intmax_t time_limit, int nsecs, int read_kbd,
   while (1)
     {
       bool process_skipped = false;
+      uintmax_t old_fd_removals = fd_removals;
       bool wrapped;
       int channel_start;
 
@@ -5938,7 +5943,10 @@ wait_reading_process_output (intmax_t time_limit, int nsecs, int read_kbd,
 
       if (nfds < 0)
 	{
-	  if (xerrno == EINTR)
+	  /* While this thread waits, another one can close descriptors
+	     that this thread waits for.  */
+	  if (xerrno == EINTR
+	      || (xerrno == EBADF && fd_removals != old_fd_removals))
 	    no_avail = 1;
 	  else if (xerrno == EBADF)
 	    emacs_abort ();
