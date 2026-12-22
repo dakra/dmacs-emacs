@@ -965,6 +965,31 @@ have written output."
                  (should (eq (process-status process) 'exit))
                  (should (eql (process-exit-status process) 0)))))))
 
+(ert-deftest process-tests/delete-process-in-other-thread ()
+  "Delete processes while another thread waits for their output."
+  (skip-unless (fboundp 'make-thread))
+  (skip-unless (executable-find "cat"))
+  (let* ((end (+ (float-time) 0.5))
+         (processes nil)
+         (stop nil)
+         (thread (make-thread
+                  (lambda ()
+                    (while (not stop)
+                      (sleep-for 0.003)
+                      (when processes
+                        (delete-process (pop processes))))))))
+    (while (< (float-time) end)
+      (let ((process (make-process :name "test" :command '("cat")
+                                   :connection-type 'pipe :noquery t)))
+        (set-process-thread process nil)
+        (push process processes))
+      (when (length> processes 5)
+        (accept-process-output nil 0.02)))
+    (setq stop t)
+    (thread-join thread)
+    (mapc #'delete-process processes)
+    (should-not (thread-last-error))))
+
 (defun process-tests--eval (command form)
   "Return a command that evaluates FORM in an Emacs subprocess.
 COMMAND must be a list returned by
