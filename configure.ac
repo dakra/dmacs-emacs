@@ -572,6 +572,7 @@ AC_ARG_WITH([ns],[AS_HELP_STRING([--with-ns],
 On by default on macOS.])],[],[with_ns=maybe])
 OPTION_DEFAULT_OFF([w32], [use native MS Windows GUI in a Cygwin build])
 OPTION_DEFAULT_OFF([pgtk], [use GTK to support window systems other than X])
+OPTION_DEFAULT_OFF([gpu], [draw with OpenGL, in a build with GTK 3 or PGTK])
 
 OPTION_DEFAULT_ON([gpm],[don't use -lgpm for mouse support on a GNU/Linux console])
 OPTION_DEFAULT_IFAVAILABLE([dbus],[compile with D-Bus support])
@@ -7137,6 +7138,31 @@ if test "${HAVE_X11}" = "yes" ; then
   LIBX_OTHER="\$(LIBXT) \$(LIBX_EXTRA)"
 else
   LIBX_OTHER=
+fi
+
+### The OpenGL display backend, for GTK 3 on X11 and for PGTK.
+if test "$with_gpu" = "yes"; then
+  GPU_OBJ="gfxterm.o gfxsprite.o glterm.o glfns.o"
+  GPU_MODULES="egl >= 1.5 glesv2"
+  if test "$window_system" = "pgtk"; then
+    GPU_MODULES="$GPU_MODULES wayland-egl wayland-client"
+  elif test "$window_system" != "x11" || test "$USE_GTK_TOOLKIT" != "GTK3" \
+       || test "$HAVE_CAIRO" != "yes"; then
+    AC_MSG_ERROR([--with-gpu needs --with-pgtk, or --with-x-toolkit=gtk3 and cairo.])
+  else
+    GPU_MODULES="$GPU_MODULES xcb"
+  fi
+  EMACS_CHECK_MODULES([GPU], [$GPU_MODULES], [],
+    [AC_MSG_ERROR([--with-gpu needs these libraries: $GPU_MODULES])])
+  AC_DEFINE([HAVE_GFX_GL], [1], [Define to 1 to draw with OpenGL.])
+  CAIRO_CFLAGS="$CAIRO_CFLAGS $GPU_CFLAGS"
+  if test "$window_system" = "pgtk"; then
+    PGTK_OBJ="$PGTK_OBJ $GPU_OBJ"
+    PGTK_LIBS="$PGTK_LIBS $GPU_LIBS"
+  else
+    XOBJ="$XOBJ $GPU_OBJ"
+    LIBX_OTHER="$LIBX_OTHER $GPU_LIBS"
+  fi
 fi
 AC_SUBST([LIBX_OTHER])
 

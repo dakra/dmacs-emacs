@@ -43,6 +43,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 extern void syms_of_mtlfns (void);
 #endif
 
+#ifdef HAVE_GFX_GL
+#include "glterm.h"
+#endif
+
 #if defined HAVE_ANDROID && !defined ANDROID_STUBIFY
 #include "sfntfont.h"
 #endif
@@ -2424,6 +2428,9 @@ android_emacs_init (int argc, char **argv, char *dump_file)
 #ifdef HAVE_MTL
       syms_of_mtlfns ();
 #endif /* HAVE_MTL */
+#ifdef HAVE_GFX_GL
+      syms_of_glfns ();
+#endif /* HAVE_GFX_GL */
 
 #ifdef HAVE_PGTK
       syms_of_pgtkterm ();
