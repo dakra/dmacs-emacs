@@ -3310,10 +3310,7 @@ ARRAY is a vector, string, char-table, or bool-vector.  */)
       ASET (array, idx, item);
   else if (CHAR_TABLE_P (array))
     {
-      int i;
-
-      for (i = 0; i < (1 << CHARTAB_SIZE_BITS_0); i++)
-	set_char_table_contents (array, i, item);
+      Fset_char_table_range (array, Qt, item);
       set_char_table_defalt (array, item);
     }
   else if (STRINGP (array))
