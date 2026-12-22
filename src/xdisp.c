@@ -22000,6 +22000,21 @@ try_window (Lisp_Object window, struct text_pos pos, int flags)
     Window redisplay reusing current matrix when buffer has not changed
  ************************************************************************/
 
+/* True if window W displays a string at the text position POS, from an
+   overlay or a `display' property.  A row that starts at POS can start
+   before, in or after that string.  */
+
+static bool
+strings_at_window_pos_p (struct window *w, struct text_pos pos)
+{
+  struct it it;
+  void *itdata = bidi_shelve_cache ();
+
+  start_display (&it, w, pos);
+  bidi_unshelve_cache (itdata, false);
+  return IT_STRING_CHARPOS (it) >= 0;
+}
+
 /* Try redisplay of window W showing an unchanged buffer with a
    different window start than the last time it was displayed by
    reusing its current matrix.  Value is true if successful.
@@ -22148,7 +22163,11 @@ try_window_reusing_current_matrix (struct window *w)
 		 that same display vector (thus their character
 		 positions match), and we have no way of telling if
 		 that is the case.  */
-	      && it.current.dpvec_index < 0)
+	      && it.current.dpvec_index < 0
+	      /* Likewise for strings at this position, which the last
+		 row could have displayed already.  */
+	      && !(last_text_row
+		   && strings_at_window_pos_p (w, it.current.pos)))
 	    break;
 
 	  it.glyph_row->reversed_p = false;
@@ -22174,7 +22193,7 @@ try_window_reusing_current_matrix (struct window *w)
 
 	      row = MATRIX_FIRST_TEXT_ROW (w->current_matrix);
 	      row = row_containing_pos (w, PT, row, NULL, dy);
-	      if (row)
+	      if (row && cursor_row_p (row))
 		set_cursor_from_row (w, row, w->current_matrix, 0, 0,
 				     dy, nrows_scrolled);
 	      else
@@ -22297,6 +22316,11 @@ try_window_reusing_current_matrix (struct window *w)
 	      != CHARPOS (new_start)))
 	return false;
 
+      /* Give up if there are strings at new_start, because the rows
+	 before first_reusable_row could display a part of them.  */
+      if (strings_at_window_pos_p (w, new_start))
+	return false;
+
       /* We can reuse fully visible rows beginning with
          first_reusable_row to the end of the window.  Set
          first_row_to_display to the first row that cannot be reused.
@@ -22306,15 +22330,20 @@ try_window_reusing_current_matrix (struct window *w)
 	   MATRIX_ROW_BOTTOM_Y (first_row_to_display) < yb;
 	   ++first_row_to_display)
 	{
-	  if (PT >= MATRIX_ROW_START_CHARPOS (first_row_to_display)
-	      && (PT < MATRIX_ROW_END_CHARPOS (first_row_to_display)
-		  || (PT == MATRIX_ROW_END_CHARPOS (first_row_to_display)
-		      && first_row_to_display->ends_at_zv_p
-		      && pt_row == NULL)))
+	  if (pt_row == NULL
+	      && PT >= MATRIX_ROW_START_CHARPOS (first_row_to_display)
+	      && PT <= MATRIX_ROW_END_CHARPOS (first_row_to_display)
+	      && cursor_row_p (first_row_to_display)
+	      /* A row that is continued inside a string before point.  */
+	      && !(PT == MATRIX_ROW_END_CHARPOS (first_row_to_display)
+		   && first_row_to_display->continued_p))
 	    pt_row = first_row_to_display;
 	}
 
-      if (first_row_to_display->y >= yb)
+      /* Likewise give up if there are strings at the start of
+	 first_row_to_display.  */
+      if (first_row_to_display->y >= yb
+	  || strings_at_window_pos_p (w, first_row_to_display->start.pos))
 	return false;
 
       /* Start displaying at the start of first_row_to_display.  */
@@ -22338,19 +22367,8 @@ try_window_reusing_current_matrix (struct window *w)
 	if (display_line (&it, w->cursor.vpos))
 	  last_text_row = it.glyph_row - 1;
 
-      /* If point is in a reused row, adjust y and vpos of the cursor
-	 position.  */
-      if (pt_row)
-	{
-	  w->cursor.vpos -= nrows_scrolled;
-	  w->cursor.y -= first_reusable_row->y - start_row->y;
-	}
-
-      /* Give up if point isn't in a row displayed or reused.  (This
-	 also handles the case where w->cursor.vpos < nrows_scrolled
-	 after the calls to display_line, which can happen with scroll
-	 margins.  See bug#1295.)  */
-      if (w->cursor.vpos < 0)
+      /* Give up if point isn't in a row displayed or reused.  */
+      if (!pt_row && w->cursor.vpos < 0)
 	{
 	  clear_glyph_matrix (w->desired_matrix);
 	  return false;
@@ -22401,48 +22419,15 @@ try_window_reusing_current_matrix (struct window *w)
       for (row -= nrows_scrolled; row < bottom_row; ++row)
 	row->enabled_p = false;
 
-      /* Point may have moved to a different line, so we cannot assume that
-	 the previous cursor position is valid; locate the correct row.  */
+      /* If point is in a reused row, put the cursor there.  */
       if (pt_row)
 	{
-	  for (row = MATRIX_ROW (w->current_matrix, w->cursor.vpos);
-	       row < bottom_row
-		 && PT >= MATRIX_ROW_END_CHARPOS (row)
-		 && !row->ends_at_zv_p;
-	       row++)
+	  row = pt_row - nrows_scrolled;
+	  w->cursor.vpos = MATRIX_ROW_VPOS (row, w->current_matrix);
+	  if (!set_cursor_from_row (w, row, w->current_matrix, 0, 0, 0, 0))
 	    {
-	      w->cursor.vpos++;
-	      w->cursor.y = row->y;
-	    }
-	  if (row < bottom_row)
-	    {
-	      /* Can't simply scan the row for point with
-		 bidi-reordered glyph rows.  Let set_cursor_from_row
-		 figure out where to put the cursor, and if it fails,
-		 give up.  */
-	      if (!NILP (BVAR (XBUFFER (w->contents), bidi_display_reordering)))
-		{
-		  if (!set_cursor_from_row (w, row, w->current_matrix,
-					    0, 0, 0, 0))
-		    {
-		      clear_glyph_matrix (w->desired_matrix);
-		      return false;
-		    }
-		}
-	      else
-		{
-		  struct glyph *glyph = row->glyphs[TEXT_AREA] + w->cursor.hpos;
-		  struct glyph *end = row->glyphs[TEXT_AREA] + row->used[TEXT_AREA];
-
-		  for (; glyph < end
-			 && (!BUFFERP (glyph->object)
-			     || glyph->charpos < PT);
-		       glyph++)
-		    {
-		      w->cursor.hpos++;
-		      w->cursor.x += glyph->pixel_width;
-		    }
-		}
+	      clear_glyph_matrix (w->desired_matrix);
+	      return false;
 	    }
 	}
 
