@@ -590,5 +590,10 @@ Evaluate BODY for each created sequence.
   (should (equal (seq-keep #'cl-digit-char-p [?6 ?a ?7])
                  '(6 7))))
 
+(ert-deftest test-seq-uniq-nil ()
+  "`seq-uniq' removes a duplicate nil with every TESTFN."
+  (dolist (test '(nil equal eq))
+    (should (equal (seq-uniq (list nil 1 nil 1) test) '(nil 1)))))
+
 (provide 'seq-tests)
 ;;; seq-tests.el ends here
