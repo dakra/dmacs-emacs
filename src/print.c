@@ -1124,7 +1124,7 @@ print_error_message (Lisp_Object data, Lisp_Object stream, const char *context,
   if (EQ (errname, Quser_error) && EQ (stream, Qt)
       /* These should always be true for a user-error, but check, lest
 	 we throw any information away.  */
-      && !NILP (XCAR (tail)) && NILP (XCDR (tail)))
+      && CONSP (tail) && !NILP (XCAR (tail)) && NILP (XCDR (tail)))
     {
       /* Prevent message3 from outputting a newline after "user-error:".  */
       reset_message_log_need_newline ();
