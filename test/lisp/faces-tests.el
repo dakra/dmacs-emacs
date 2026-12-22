@@ -263,5 +263,22 @@
   (face-spec-set 'faces--test3 '((t :background "black")))
   (should (eq (get 'faces--test3 'face-modified) t)))
 
+(defface faces--test-with-color '((t :foreground "red")) "")
+(defface faces--test-undefined-first
+  '((t :inherit (faces--test-no-such-face faces--test-with-color))) "")
+(defface faces--test-undefined-last
+  '((t :inherit (faces--test-with-color faces--test-no-such-face))) "")
+(defface faces--test-undefined-only
+  '((t :inherit faces--test-no-such-face)) "")
+
+(ert-deftest faces--test-inherit-undefined-face ()
+  "`face-attribute' ignores undefined faces in the :inherit attribute."
+  (should (equal (face-attribute 'faces--test-undefined-first :foreground nil t)
+                 "red"))
+  (should (equal (face-attribute 'faces--test-undefined-last :foreground nil t)
+                 "red"))
+  (should (eq (face-attribute 'faces--test-undefined-only :foreground nil t)
+              'unspecified)))
+
 (provide 'faces-tests)
 ;;; faces-tests.el ends here

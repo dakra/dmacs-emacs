@@ -482,12 +482,13 @@ completely specified)."
     (when (and inherit (face-attribute-relative-p attribute value))
       ;; VALUE is relative, so merge with inherited faces
       (let ((inh-from (face-attribute face :inherit frame)))
-	(unless (or (null inh-from) (eq inh-from 'unspecified))
-          (condition-case nil
-              (setq value
-                    (face-attribute-merged-with attribute value inh-from frame))
-            ;; The `inherit' attribute may point to non existent faces.
-            (error nil)))))
+	(unless (eq inh-from 'unspecified)
+          (dolist (parent (ensure-list inh-from))
+            (condition-case nil
+                (setq value
+                      (face-attribute-merged-with attribute value parent frame))
+              ;; The `inherit' attribute may point to non existent faces.
+              (error nil))))))
     (when (and inherit
 	       (not (eq inherit t))
 	       (face-attribute-relative-p attribute value))
