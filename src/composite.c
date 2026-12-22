@@ -478,6 +478,25 @@ run_composition_function (ptrdiff_t from, ptrdiff_t to, Lisp_Object prop)
     calln (func, make_fixnum (from), make_fixnum (to));
 }
 
+/* What update_compositions knows about the text of the current buffer.  */
+
+struct composed_text
+{
+  struct buffer *buffer;
+  modiff_count modiff;
+  ptrdiff_t begv, zv;
+};
+
+/* Return true if the current buffer still has the text TEXT.  Changing
+   text properties runs the change hooks, which can modify the text.  */
+
+static bool
+composed_text_unchanged_p (struct composed_text text)
+{
+  return (current_buffer == text.buffer && CHARS_MODIFF == text.modiff
+	  && BEGV == text.begv && ZV == text.zv);
+}
+
 /* Make invalid compositions adjacent to or inside FROM and TO valid.
    CHECK_MASK is bitwise `or' of mask bits defined by macros
    CHECK_XXX (see the comment in composite.h).
@@ -505,6 +524,10 @@ update_compositions (ptrdiff_t from, ptrdiff_t to, int check_mask)
   if (! (BEGV <= from && from <= to && to <= ZV))
     return;
 
+  struct composed_text text = { .buffer = current_buffer,
+				.modiff = CHARS_MODIFF,
+				.begv = BEGV, .zv = ZV };
+
   if (check_mask & CHECK_HEAD)
     {
       /* FROM should be at composition boundary.  But, insertion or
@@ -523,6 +546,8 @@ update_compositions (ptrdiff_t from, ptrdiff_t to, int check_mask)
 	    Fput_text_property (make_fixnum (from), make_fixnum (end),
 				Qcomposition,
 				Fcons (XCAR (prop), XCDR (prop)), Qnil);
+	  if (!composed_text_unchanged_p (text))
+	    return;
 	  run_composition_function (start, end, prop);
 	  from = end;
 	}
@@ -534,6 +559,8 @@ update_compositions (ptrdiff_t from, ptrdiff_t to, int check_mask)
 	    max_pos = from;
 	  run_composition_function (start, from, prop);
 	}
+      if (!composed_text_unchanged_p (text))
+	return;
     }
 
   if (check_mask & CHECK_INSIDE)
@@ -545,7 +572,11 @@ update_compositions (ptrdiff_t from, ptrdiff_t to, int check_mask)
 	     && find_composition (from, to, &start, &from, &prop, Qnil)
 	     && composition_valid_p (start, from, prop)
 	     && from < to - 1)
-	run_composition_function (start, from, prop);
+	{
+	  run_composition_function (start, from, prop);
+	  if (!composed_text_unchanged_p (text))
+	    return;
+	}
     }
 
   if (check_mask & CHECK_TAIL)
@@ -564,6 +595,8 @@ update_compositions (ptrdiff_t from, ptrdiff_t to, int check_mask)
 	      Fput_text_property (make_fixnum (start), make_fixnum (to),
 				  Qcomposition,
 				  Fcons (XCAR (prop), XCDR (prop)), Qnil);
+	      if (!composed_text_unchanged_p (text))
+		return;
 	      max_pos = end;
 	    }
 	  run_composition_function (start, end, prop);
@@ -575,6 +608,8 @@ update_compositions (ptrdiff_t from, ptrdiff_t to, int check_mask)
 	  run_composition_function (start, end, prop);
 	  max_pos = end;
 	}
+      if (!composed_text_unchanged_p (text))
+	return;
     }
   if (min_pos < max_pos)
     {

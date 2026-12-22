@@ -565,11 +565,6 @@ casify_region (enum case_action flag, Lisp_Object b, Lisp_Object e)
       record_insert (ostart, len + added);
     }
 
-  if (start >= 0)
-    {
-      signal_after_change (start, end - start - added, end - start);
-      update_compositions (start, end, CHECK_ALL);
-    }
 #ifdef HAVE_TREE_SITTER
   ptrdiff_t new_end = orig_end + added;
   ptrdiff_t new_end_byte = CHAR_TO_BYTE (new_end);
@@ -577,6 +572,11 @@ casify_region (enum case_action flag, Lisp_Object b, Lisp_Object e)
   treesit_record_change (start_byte, old_end_byte, new_end_byte,
 			 start_linecol, old_end_linecol, new_end);
 #endif
+  if (start >= 0)
+    {
+      signal_after_change (start, end - start - added, end - start);
+      update_compositions (start, end, CHECK_ALL);
+    }
 
   return orig_end + added;
 }
@@ -664,7 +664,9 @@ casify_word (enum case_action flag, Lisp_Object arg)
   ptrdiff_t farend = scan_words (PT, XFIXNUM (arg));
   if (!farend)
     farend = XFIXNUM (arg) <= 0 ? BEGV : ZV;
-  SET_PT (casify_region (flag, make_fixnum (PT), make_fixnum (farend)));
+  ptrdiff_t newpoint
+    = casify_region (flag, make_fixnum (PT), make_fixnum (farend));
+  SET_PT (clip_to_bounds (BEGV, newpoint, ZV));
   return Qnil;
 }
 

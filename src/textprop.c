@@ -72,9 +72,11 @@ text_read_only (Lisp_Object propval)
   xsignal0 (Qtext_read_only);
 }
 
-/* Prepare to modify the text properties of BUFFER from START to END.  */
+/* Prepare to modify the text properties of BUFFER from START to END.
+   Return true if the change hooks changed the buffer, so that its
+   intervals can be different.  */
 
-static void
+static bool
 modify_text_properties (Lisp_Object buffer, Lisp_Object start, Lisp_Object end)
 {
   ptrdiff_t b = XFIXNUM (start), e = XFIXNUM (end);
@@ -82,7 +84,9 @@ modify_text_properties (Lisp_Object buffer, Lisp_Object start, Lisp_Object end)
 
   set_buffer_internal (buf);
 
+  modiff_count modiff = MODIFF;
   prepare_to_modify_buffer_1 (b, e, NULL);
+  bool changed = MODIFF != modiff;
 
   BUF_COMPUTE_UNCHANGED (buf, b - 1, e);
   if (MODIFF <= SAVE_MODIFF)
@@ -92,6 +96,7 @@ modify_text_properties (Lisp_Object buffer, Lisp_Object start, Lisp_Object end)
   bset_point_before_scroll (current_buffer, Qnil);
 
   set_buffer_internal (old);
+  return changed;
 }
 
 /* Complain if object is not string or buffer type.  */
@@ -1268,22 +1273,16 @@ add_text_properties_1 (Lisp_Object start, Lisp_Object end,
 
   if (BUFFERP (object) && first_time)
     {
-      ptrdiff_t prev_total_length = TOTAL_LENGTH (i);
-      ptrdiff_t prev_pos = i->position;
-
-      modify_text_properties (object, start, end);
+      first_time = false;
       /* If someone called us recursively as a side effect of
 	 modify_text_properties, and changed the intervals behind our back
 	 (could happen if lock_file, called by prepare_to_modify_buffer,
 	 triggers redisplay, and that calls add-text-properties again
-	 in the same buffer), we cannot continue with I, because its
-	 data changed.  So we restart the interval analysis anew.  */
-      if (TOTAL_LENGTH (i) != prev_total_length
-	  || i->position != prev_pos)
-	{
-	  first_time = false;
-	  goto retry;
-	}
+	 in the same buffer), or if a change hook changed the text, we
+	 cannot continue with I, because its data changed.  So we
+	 restart the interval analysis anew.  */
+      if (modify_text_properties (object, start, end))
+	goto retry;
     }
 
   /* We are at the beginning of interval I, with LEN chars to scan.  */
@@ -1475,19 +1474,14 @@ set_text_properties (Lisp_Object start, Lisp_Object end, Lisp_Object properties,
 
   if (BUFFERP (object) && !NILP (coherent_change_p) && first_time)
     {
-      ptrdiff_t prev_length = LENGTH (i);
-      ptrdiff_t prev_pos = i->position;
-
-      modify_text_properties (object, start, end);
+      first_time = false;
       /* If someone called us recursively as a side effect of
 	 modify_text_properties, and changed the intervals behind our
-	 back, we cannot continue with I, because its data changed.
-	 So we restart the interval analysis anew.  */
-      if (LENGTH (i) != prev_length || i->position != prev_pos)
-	{
-	  first_time = false;
-	  goto retry;
-	}
+	 back, or if a change hook changed the text, we cannot continue
+	 with I, because its data changed.  So we restart the interval
+	 analysis anew.  */
+      if (modify_text_properties (object, start, end))
+	goto retry;
     }
 
   set_text_properties_1 (start, end, properties, object, i);
@@ -1658,22 +1652,16 @@ Use `set-text-properties' if you want to remove all text properties.  */)
 
   if (BUFFERP (object) && first_time)
     {
-      ptrdiff_t prev_total_length = TOTAL_LENGTH (i);
-      ptrdiff_t prev_pos = i->position;
-
-      modify_text_properties (object, start, end);
+      first_time = false;
       /* If someone called us recursively as a side effect of
 	 modify_text_properties, and changed the intervals behind our back
 	 (could happen if lock_file, called by prepare_to_modify_buffer,
 	 triggers redisplay, and that calls add-text-properties again
-	 in the same buffer), we cannot continue with I, because its
-	 data changed.  So we restart the interval analysis anew.  */
-      if (TOTAL_LENGTH (i) != prev_total_length
-	  || i->position != prev_pos)
-	{
-	  first_time = false;
-	  goto retry;
-	}
+	 in the same buffer), or if a change hook changed the text, we
+	 cannot continue with I, because its data changed.  So we
+	 restart the interval analysis anew.  */
+      if (modify_text_properties (object, start, end))
+	goto retry;
     }
 
   /* We are at the beginning of an interval, with len to scan */
@@ -1745,12 +1733,14 @@ Return t if any property was actually removed, nil otherwise.  */)
   INTERVAL i, unchanged;
   ptrdiff_t s, len;
   bool modified = false;
+  bool first_time = true;
   Lisp_Object properties;
   properties = list_of_properties;
 
   if (NILP (object))
     XSETBUFFER (object, current_buffer);
 
+ retry:
   i = validate_interval_range (object, &start, &end, soft);
   if (!i)
     return Qnil;
@@ -1782,12 +1772,18 @@ Return t if any property was actually removed, nil otherwise.  */)
       copy_properties (unchanged, i);
     }
 
+  if (BUFFERP (object) && first_time)
+    {
+      first_time = false;
+      /* See the comment in Fremove_text_properties.  */
+      if (modify_text_properties (object, start, end))
+	goto retry;
+    }
+
   /* We are at the beginning of an interval, with len to scan.
      The flag MODIFIED records if changes have been made.
-     When object is a buffer, we must call modify_text_properties
-     before changes are made and signal_after_change when we are done.
-     Call modify_text_properties before calling remove_properties if !MODIFIED,
-     and call signal_after_change before returning if MODIFIED. */
+     When object is a buffer, call signal_after_change before returning
+     if MODIFIED.  */
   for (;;)
     {
       eassert (i != 0);
@@ -1809,8 +1805,6 @@ Return t if any property was actually removed, nil otherwise.  */)
 	    }
 	  else if (LENGTH (i) == len)
 	    {
-	      if (!modified && BUFFERP (object))
-		modify_text_properties (object, start, end);
 	      remove_properties (Qnil, properties, i, object);
 	      if (BUFFERP (object))
 		signal_after_change (XFIXNUM (start), XFIXNUM (end) - XFIXNUM (start),
@@ -1822,8 +1816,6 @@ Return t if any property was actually removed, nil otherwise.  */)
 	      unchanged = i;
 	      i = split_interval_left (i, len);
 	      copy_properties (unchanged, i);
-	      if (!modified && BUFFERP (object))
-		modify_text_properties (object, start, end);
 	      remove_properties (Qnil, properties, i, object);
 	      if (BUFFERP (object))
 		signal_after_change (XFIXNUM (start), XFIXNUM (end) - XFIXNUM (start),
@@ -1833,8 +1825,6 @@ Return t if any property was actually removed, nil otherwise.  */)
 	}
       if (interval_has_some_properties_list (properties, i))
 	{
-	  if (!modified && BUFFERP (object))
-	    modify_text_properties (object, start, end);
 	  remove_properties (Qnil, properties, i, object);
 	  modified = true;
 	}

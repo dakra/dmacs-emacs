@@ -196,7 +196,7 @@ unwind_decompress (void *ddata)
   /* Put point where it was, or if the buffer has shrunk because the
      compressed data is bigger than the uncompressed, at
      point-max.  */
-  SET_PT (min (data->old_point, ZV));
+  SET_PT (clip_to_bounds (BEGV, data->old_point, ZV));
 }
 
 DEFUN ("zlib-available-p", Fzlib_available_p, Szlib_available_p, 0, 0, 0,

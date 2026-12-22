@@ -20,6 +20,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'ert-x)
 
 (ert-deftest format-properties ()
   ;; Bug #23730
@@ -984,6 +985,241 @@ sufficiently large to avoid truncation."
       (decode-coding-string "\303\251\303\251\303\251"
                             'utf-8 nil (current-buffer))
       (should (null (sanity-check-change-functions-errors))))))
+
+(defun editfns-tests--change-hook-operations ()
+  "Return functions that modify the text of the current buffer.
+Each is called with a buffer that has some text."
+  (let ((table (string-to-unibyte (make-string 128 ?z)))
+        (end (lambda () (1- (point-max)))))
+    (list
+     (lambda (_) (upcase-region 2 (funcall end)))
+     (lambda (_) (goto-char 2) (capitalize-word 5))
+     (lambda (_) (translate-region 2 (funcall end) table))
+     (lambda (_) (subst-char-in-region 2 (funcall end) ?b ?c))
+     (lambda (_) (transpose-regions 2 9 20 (funcall end)))
+     (lambda (_) (insert (propertize "aé中" 'face 'bold)))
+     (lambda (source) (insert-buffer-substring source 2 40))
+     (lambda (_) (delete-region 9 (funcall end)))
+     (lambda (_) (goto-char 9) (insert "\t") (move-to-column 11 t))
+     (lambda (source) (replace-region-contents 1 (point-max) source))
+     (lambda (_) (goto-char 1) (re-search-forward "中 \\(b\\)")
+       (replace-match "日本xyz\\1"))
+     (lambda (_) (encode-coding-region 2 (funcall end) 'utf-8))
+     (lambda (_) (decode-coding-region 2 (funcall end) 'latin-1))
+     (lambda (source)
+       (let ((buffer (current-buffer)))
+         (with-current-buffer source
+           (encode-coding-region 2 (point-max) 'utf-8 buffer)
+           (decode-coding-region 2 (point-max) 'latin-1 buffer))))
+     (lambda (_) (json-insert ["é中" "b"]))
+     (lambda (_) (print "é中" (copy-marker 9)))
+     (lambda (_) (put-text-property 2 (funcall end) 'face 'bold))
+     (lambda (_) (set-text-properties 2 (funcall end) '(face bold)))
+     (lambda (_) (remove-text-properties 2 (funcall end) '(face nil)))
+     (lambda (_) (remove-list-of-text-properties 2 (funcall end) '(face)))
+     (lambda (_)
+       (ert-with-temp-file file
+         :text "aé中 bß\naé中 X"
+         (insert-file-contents file nil nil nil t))))))
+
+(ert-deftest editfns-tests--change-hooks-modify-text ()
+  "Change hooks that modify the text leave a consistent buffer.
+What the operations then do to the text is not specified."
+  (let ((text (apply #'concat
+                     (make-list 20 (concat "aé中 b"
+                                           (propertize "ß" 'face 'italic)
+                                           "\n")))))
+    (dolist (hook '(before-change-functions after-change-functions))
+      (dolist (modify
+               (list #'erase-buffer
+                     (lambda () (delete-region (/ (point-max) 2) (point-max)))
+                     (lambda () (delete-region 1 (/ (point-max) 2)))
+                     (lambda () (goto-char 1) (insert "€€x"))
+                     (lambda () (narrow-to-region 3 5))
+                     (lambda () (set-buffer (messages-buffer)))
+                     (lambda () (kill-buffer))))
+        (dolist (operation (editfns-tests--change-hook-operations))
+          (with-temp-buffer
+            (insert text)
+            (let ((source (current-buffer)))
+              (with-temp-buffer
+                (insert text)
+                (goto-char 30)
+                (let ((buffer (current-buffer)) (done nil))
+                  (add-hook hook (lambda (&rest _)
+                                   (unless done
+                                     (setq done t)
+                                     (funcall modify)))
+                            nil t)
+                  (ignore-errors (funcall operation source))
+                  (should done)
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (should (<= (point-min) (point) (point-max)))
+                      (widen)
+                      (let ((string (buffer-string)))
+                        (should (= (length string) (buffer-size)))
+                        (should (= (length (string-to-list string))
+                                   (buffer-size)))
+                        (should (= (position-bytes (point-max))
+                                   (1+ (string-bytes string))))))))))))))))
+
+(ert-deftest editfns-tests--change-hooks-move-point ()
+  "Change hooks that move point don't change what the operation does."
+  (pcase-dolist (`(,hook ,function ,text ,result)
+                 '((after-change-functions
+                    base64-encode-region "hello world" "aGVsbG8gd29ybGQ=")
+                   (before-change-functions
+                    base64-encode-region "hello world" "aGVsbG8gd29ybGQ=")
+                   (after-change-functions
+                    base64-decode-region "aGVsbG8gd29ybGQ=" "hello world")
+                   (before-change-functions
+                    encode-coding-region "aéb" "a\303\251b")
+                   (before-change-functions
+                    decode-coding-region "a\303\251b" "aéb")))
+    (with-temp-buffer
+      (insert "HEADER " text " TRAILER")
+      (let ((beg 8)
+            (end (+ 8 (length text))))
+        (goto-char (1+ end))
+        (add-hook hook (lambda (&rest _) (goto-char 3)) nil t)
+        (if (memq function '(encode-coding-region decode-coding-region))
+            (funcall function beg end 'utf-8)
+          (funcall function beg end)))
+      (should (equal (string-to-multibyte (buffer-string))
+                     (string-to-multibyte
+                      (concat "HEADER " result " TRAILER"))))
+      (should (looking-at-p "TRAILER"))))
+  ;; Text before the region, inserted by the first or a later hook.
+  (pcase-dolist (`(,function ,text ,result ,hooks)
+                 '((base64-encode-region "hello" "aGVsbG8=" 4)
+                   (base64-decode-region "aGVsbG8=" "hello" 4)
+                   (encode-coding-region "aéb" "a\303\251b" 1)
+                   (decode-coding-region "a\303\251b" "aéb" 1)))
+    (dotimes (n hooks)
+      (dolist (after '("LER" "lo" "8="))
+        (with-temp-buffer
+          (insert "HEADER " text " TRAILER")
+          (goto-char (point-min))
+          (when (search-forward after nil t)
+            (goto-char (match-beginning 0))
+            (let* ((inside (not (equal after "LER")))
+                   (calls 0)
+                   (args (list 8 (+ 8 (length text))))
+                   (hook (lambda (&rest _)
+                           (when (= (prog1 calls (setq calls (1+ calls))) n)
+                             (save-excursion
+                               (goto-char 1)
+                               (let ((inhibit-modification-hooks t))
+                                 (insert "NEW ")))))))
+              (add-hook 'before-change-functions hook nil t)
+              (add-hook 'after-change-functions hook nil t)
+              (apply function (if (memq function '(encode-coding-region
+                                                   decode-coding-region))
+                                  (append args '(utf-8))
+                                args))
+              (should (equal (string-to-multibyte (buffer-string))
+                             (string-to-multibyte
+                              (concat "NEW HEADER " result " TRAILER"))))
+              (should (looking-at-p
+                       (if inside
+                           (concat (regexp-quote result) " TRAILER")
+                         "LER\\'")))))))))
+  ;; The newline cache.
+  (with-temp-buffer
+    (dotimes (i 9)
+      (insert (format "line %d of the buffer\n" i)))
+    (goto-char (point-min))
+    (forward-line 9)
+    (let ((done nil))
+      (add-hook 'before-change-functions
+                (lambda (&rest _)
+                  (unless done
+                    (setq done t)
+                    (save-excursion
+                      (goto-char 1)
+                      (insert "a long header line for all of them\n"))))
+                nil t))
+    (goto-char 40)
+    (kill-line 3)
+    (should (= (line-beginning-position)
+               (save-excursion (1+ (search-backward "\n")))))))
+
+(defun editfns-tests--kill-buffer (&rest _)
+  (when-let* ((buffer (get-buffer "editfns-tests-kill")))
+    (save-current-buffer (kill-buffer buffer)))
+  0)
+
+(ert-deftest editfns-tests--change-hooks-fill-newline-cache ()
+  "Test hooks that look for newlines while text is changed in place."
+  (let ((table (make-string 256 0)))
+    (dotimes (i 256)
+      (aset table i i))
+    (aset table ?a ?\n)
+    (with-temp-buffer
+      (dotimes (_ 100)
+        (insert "bbbbabbbb"))
+      (goto-char (point-min))
+      (forward-line 1)
+      (add-hook 'after-change-functions
+                (lambda (&rest _)
+                  (save-excursion
+                    (goto-char (point-max))
+                    (line-beginning-position)))
+                nil t)
+      (translate-region (point-min) (point-max) table)
+      (goto-char (point-max))
+      (should (= (line-beginning-position) (- (point-max) 4)))))
+  (with-temp-buffer
+    (dotimes (_ 100)
+      (insert "cccc\n"))
+    (insert (make-string 100 ?c) "b")
+    (goto-char (point-max))
+    (forward-line -50)
+    (let ((done nil))
+      (add-hook 'before-change-functions
+                (lambda (&rest _)
+                  (unless done
+                    (setq done t)
+                    (save-excursion
+                      (goto-char 2)
+                      (delete-char 1)
+                      (insert "b")
+                      (goto-char 1)
+                      (forward-line 20))))
+                nil t))
+    (subst-char-in-region (point-min) (point-max) ?b ?\n)
+    (goto-char (point-min))
+    (forward-line 1)
+    (should (= (point) 3))))
+
+(ert-deftest editfns-tests--killed-buffer-while-modifying ()
+  "Test hooks and conversion functions that kill the buffer."
+  (define-coding-system 'editfns-tests-kill "Test."
+    :coding-type 'utf-8 :mnemonic ?T :charset-list '(unicode)
+    :pre-write-conversion 'editfns-tests--kill-buffer
+    :post-read-conversion 'editfns-tests--kill-buffer)
+  (dolist (operation
+           (list (lambda () (encode-coding-region 1 4 'editfns-tests-kill))
+                 (lambda () (decode-coding-region 1 4 'editfns-tests-kill))
+                 (lambda ()
+                   (add-hook 'before-change-functions
+                             #'editfns-tests--kill-buffer nil t)
+                   (subst-char-in-region 1 4 ?a ?x t))))
+    (with-temp-buffer
+      (insert "other")
+      (let ((undo-list buffer-undo-list))
+        (setq buffer-file-name "/nonexistent/other")
+        (save-current-buffer
+          (set-buffer (get-buffer-create "editfns-tests-kill"))
+          (insert "abcdef")
+          (should-error (funcall operation))
+          (should (buffer-live-p (current-buffer))))
+        (should (equal (buffer-string) "other"))
+        (should (equal buffer-file-name "/nonexistent/other"))
+        (setq buffer-file-name nil)
+        (set-buffer-modified-p nil)
+        (should (equal buffer-undo-list undo-list))))))
 
 (ert-deftest editfns-tests-styled-print ()
   "Test bug#75754."

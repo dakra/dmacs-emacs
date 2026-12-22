@@ -35,8 +35,8 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "treesit.h"
 #endif
 
-static void insert_from_string_1 (Lisp_Object, ptrdiff_t, ptrdiff_t, ptrdiff_t,
-				  ptrdiff_t, bool, bool);
+static void insert_from_string_1 (Lisp_Object, ptrdiff_t, ptrdiff_t,
+				  bool, bool);
 static void insert_from_buffer_1 (struct buffer *, ptrdiff_t, ptrdiff_t, bool);
 static void gap_left (ptrdiff_t, ptrdiff_t, bool);
 static void gap_right (ptrdiff_t, ptrdiff_t);
@@ -898,17 +898,17 @@ insert_1_both (const char *string,
   if (NILP (BVAR (current_buffer, enable_multibyte_characters)))
     nchars = nbytes;
 
-#ifdef HAVE_TREE_SITTER
-  struct ts_linecol start_linecol
-    = treesit_linecol_maybe (PT, PT_BYTE,
-			     BUF_TS_LINECOL_POINT (current_buffer));
-#endif
-
   if (prepare)
     /* Do this before moving and increasing the gap,
        because the before-change hooks might move the gap
        or make it smaller.  */
     prepare_to_modify_buffer (PT, PT, NULL);
+
+#ifdef HAVE_TREE_SITTER
+  struct ts_linecol start_linecol
+    = treesit_linecol_maybe (PT, PT_BYTE,
+			     BUF_TS_LINECOL_POINT (current_buffer));
+#endif
 
   if (PT != GPT)
     move_gap_both (PT, PT_BYTE);
@@ -981,13 +981,11 @@ void
 insert_from_string (Lisp_Object string, ptrdiff_t pos, ptrdiff_t pos_byte,
 		    ptrdiff_t length, ptrdiff_t length_byte, bool inherit)
 {
-  ptrdiff_t opoint = PT;
-
   if (SCHARS (string) == 0)
     return;
 
-  insert_from_string_1 (string, pos, pos_byte, length, length_byte,
-			inherit, 0);
+  insert_from_string_1 (string, pos, length, inherit, 0);
+  ptrdiff_t opoint = PT - length;
   signal_after_change (opoint, 0, PT - opoint);
   update_compositions (opoint, PT, CHECK_BORDER);
 }
@@ -1001,13 +999,11 @@ insert_from_string_before_markers (Lisp_Object string,
 				   ptrdiff_t length, ptrdiff_t length_byte,
 				   bool inherit)
 {
-  ptrdiff_t opoint = PT;
-
   if (SCHARS (string) == 0)
     return;
 
-  insert_from_string_1 (string, pos, pos_byte, length, length_byte,
-			inherit, 1);
+  insert_from_string_1 (string, pos, length, inherit, 1);
+  ptrdiff_t opoint = PT - length;
   signal_after_change (opoint, 0, PT - opoint);
   update_compositions (opoint, PT, CHECK_BORDER);
 }
@@ -1015,12 +1011,18 @@ insert_from_string_before_markers (Lisp_Object string,
 /* Subroutine of the insertion functions above.  */
 
 static void
-insert_from_string_1 (Lisp_Object string, ptrdiff_t pos, ptrdiff_t pos_byte,
-		      ptrdiff_t nchars, ptrdiff_t nbytes,
+insert_from_string_1 (Lisp_Object string, ptrdiff_t pos, ptrdiff_t nchars,
 		      bool inherit, bool before_markers)
 {
-  ptrdiff_t outgoing_nbytes = nbytes;
   INTERVAL intervals;
+
+  /* Do this first, because the before-change hooks can move or shrink
+     the gap, and change point and the representation of STRING.  */
+  prepare_to_modify_buffer (PT, PT, NULL);
+
+  ptrdiff_t pos_byte = string_char_to_byte (string, pos);
+  ptrdiff_t nbytes = string_char_to_byte (string, pos + nchars) - pos_byte;
+  ptrdiff_t outgoing_nbytes = nbytes;
 
   /* Make OUTGOING_NBYTES describe the text
      as it will be inserted in this buffer.  */
@@ -1037,11 +1039,6 @@ insert_from_string_1 (Lisp_Object string, ptrdiff_t pos, ptrdiff_t pos_byte,
     = treesit_linecol_maybe (PT, PT_BYTE,
 			     BUF_TS_LINECOL_POINT (current_buffer));
 #endif
-
-  /* Do this before moving and increasing the gap,
-     because the before-change hooks might move the gap
-     or make it smaller.  */
-  prepare_to_modify_buffer (PT, PT, NULL);
 
   if (PT != GPT)
     move_gap_both (PT, PT_BYTE);
@@ -1211,6 +1208,14 @@ void
 insert_from_buffer (struct buffer *buf,
 		    ptrdiff_t charpos, ptrdiff_t nchars, bool inherit)
 {
+  if (nchars > 0)
+    {
+      /* Do this first, because the before-change hooks can move or
+	 shrink the gap, and change point and the text of BUF.  */
+      prepare_to_modify_buffer (PT, PT, NULL);
+      check_buffer_range (buf, charpos, charpos + nchars);
+    }
+
   ptrdiff_t opoint = PT;
 
 #ifdef HAVE_TREE_SITTER
@@ -1221,8 +1226,6 @@ insert_from_buffer (struct buffer *buf,
 #endif
 
   insert_from_buffer_1 (buf, charpos, nchars, inherit);
-  signal_after_change (opoint, 0, PT - opoint);
-  update_compositions (opoint, PT, CHECK_BORDER);
 
 #ifdef HAVE_TREE_SITTER
   eassert (PT_BYTE >= BEG_BYTE);
@@ -1232,6 +1235,9 @@ insert_from_buffer (struct buffer *buf,
   treesit_record_change (obyte, obyte, PT_BYTE,
 			 start_linecol, start_linecol, PT);
 #endif
+
+  signal_after_change (opoint, 0, PT - opoint);
+  update_compositions (opoint, PT, CHECK_BORDER);
 }
 
 /* NOTE: If we ever make insert_from_buffer_1 public, make sure to
@@ -1281,11 +1287,6 @@ insert_from_buffer_1 (struct buffer *buf,
 
       outgoing_nbytes = outgoing_before_gap + outgoing_after_gap;
     }
-
-  /* Do this before moving and increasing the gap,
-     because the before-change hooks might move the gap
-     or make it smaller.  */
-  prepare_to_modify_buffer (PT, PT, NULL);
 
   if (PT != GPT)
     move_gap_both (PT, PT_BYTE);
@@ -1467,6 +1468,11 @@ replace_range (ptrdiff_t from, ptrdiff_t to, Lisp_Object new,
   ptrdiff_t inschars;
   ptrdiff_t insbeg;
   struct buffer *insbuf;
+
+  /* Do this first, because the hooks can change NEW.  */
+  if (run_mod_hooks)
+    prepare_to_modify_range (&from, &to);
+
   if (STRINGP (new))
     {
       insbuf = NULL;
@@ -1478,6 +1484,7 @@ replace_range (ptrdiff_t from, ptrdiff_t to, Lisp_Object new,
       insbuf = XBUFFER (new);
       insbeg = BUF_BEGV (insbuf);
       inschars = BUF_ZV (insbuf) - insbeg;
+      check_buffer_range (insbuf, insbeg, insbeg + inschars);
     }
   else
     {
@@ -1490,6 +1497,7 @@ replace_range (ptrdiff_t from, ptrdiff_t to, Lisp_Object new,
       insbuf = XBUFFER (AREF (new, 0));
       insbeg = XFIXNUM (AREF (new, 1));
       inschars = XFIXNUM (insend) - insbeg;
+      check_buffer_range (insbuf, insbeg, insbeg + inschars);
     }
   ptrdiff_t from_byte, to_byte;
   ptrdiff_t nbytes_del, nchars_del;
@@ -1498,13 +1506,6 @@ replace_range (ptrdiff_t from, ptrdiff_t to, Lisp_Object new,
   check_markers ();
 
   deletion = Qnil;
-
-  if (run_mod_hooks)
-    {
-      ptrdiff_t range_length = to - from;
-      prepare_to_modify_buffer (from, to, &from);
-      to = from + range_length;
-    }
 
   /* Make args be valid.  */
   if (from < BEGV)
@@ -1882,11 +1883,7 @@ del_range_1 (ptrdiff_t from, ptrdiff_t to, bool prepare, bool ret_string)
     return Qnil;
 
   if (prepare)
-    {
-      ptrdiff_t range_length = to - from;
-      prepare_to_modify_buffer (from, to, &from);
-      to = min (ZV, from + range_length);
-    }
+    prepare_to_modify_range (&from, &to);
 
   from_byte = CHAR_TO_BYTE (from);
   to_byte = CHAR_TO_BYTE (to);
@@ -1916,22 +1913,9 @@ del_range_byte (ptrdiff_t from_byte, ptrdiff_t to_byte)
   from = BYTE_TO_CHAR (from_byte);
   to = BYTE_TO_CHAR (to_byte);
 
-  {
-    ptrdiff_t old_from = from, old_to = Z - to;
-    ptrdiff_t range_length = to - from;
-    prepare_to_modify_buffer (from, to, &from);
-    to = from + range_length;
-
-    if (old_from != from)
-      from_byte = CHAR_TO_BYTE (from);
-    if (to > ZV)
-      {
-	to = ZV;
-	to_byte = ZV_BYTE;
-      }
-    else if (old_to == Z - to)
-      to_byte = CHAR_TO_BYTE (to);
-  }
+  prepare_to_modify_range (&from, &to);
+  from_byte = CHAR_TO_BYTE (from);
+  to_byte = CHAR_TO_BYTE (to);
 
   del_range_2 (from, from_byte, to, to_byte, 0);
   signal_after_change (from, to - from, 0);
@@ -1961,20 +1945,9 @@ del_range_both (ptrdiff_t from, ptrdiff_t from_byte,
 
   if (prepare)
     {
-      ptrdiff_t old_from = from, old_to = Z - to;
-      ptrdiff_t range_length = to - from;
-      prepare_to_modify_buffer (from, to, &from);
-      to = from + range_length;
-
-      if (old_from != from)
-	from_byte = CHAR_TO_BYTE (from);
-      if (to > ZV)
-	{
-	  to = ZV;
-	  to_byte = ZV_BYTE;
-	}
-      else if (old_to == Z - to)
-	to_byte = CHAR_TO_BYTE (to);
+      prepare_to_modify_range (&from, &to);
+      from_byte = CHAR_TO_BYTE (from);
+      to_byte = CHAR_TO_BYTE (to);
     }
 
   del_range_2 (from, from_byte, to, to_byte, 0);
@@ -2085,6 +2058,11 @@ modify_text (ptrdiff_t start, ptrdiff_t end)
 {
   prepare_to_modify_buffer (start, end, NULL);
 
+  /* The hooks can have deleted or narrowed the text.  */
+  if (! (BEGV <= start && end <= ZV))
+    args_out_of_range_3 (Fcurrent_buffer (), make_fixnum (start),
+			 make_fixnum (end));
+
   BUF_COMPUTE_UNCHANGED (current_buffer, start - 1, end);
   if (MODIFF <= SAVE_MODIFF)
     record_first_change ();
@@ -2104,6 +2082,21 @@ run_undoable_change (void)
     return;
 
   call0 (Qundo_auto__undoable_change);
+}
+
+/* Make BUFFER current again after its modification hooks have run.
+   MULTIBYTE says if it was multibyte before.  Signal an error if the
+   hooks killed the buffer or changed its representation, because the
+   callers rely on both.  */
+
+static void
+check_buffer_after_hooks (struct buffer *buffer, bool multibyte)
+{
+  if (!BUFFER_LIVE_P (buffer))
+    error ("Buffer killed by a modification hook");
+  if (multibyte != !NILP (BVAR (buffer, enable_multibyte_characters)))
+    error ("Buffer representation changed by a modification hook");
+  set_buffer_internal (buffer);
 }
 
 /* Check that it is okay to modify the buffer between START and END,
@@ -2127,6 +2120,8 @@ prepare_to_modify_buffer_1 (ptrdiff_t start, ptrdiff_t end,
 {
   struct buffer *base_buffer;
   Lisp_Object temp;
+  struct buffer *buffer = current_buffer;
+  bool multibyte = !NILP (BVAR (buffer, enable_multibyte_characters));
 
   XSETFASTINT (temp, start);
   if (!NILP (BVAR (current_buffer, read_only)))
@@ -2156,6 +2151,7 @@ prepare_to_modify_buffer_1 (ptrdiff_t start, ptrdiff_t end,
 	}
       else
 	verify_interval_modification (current_buffer, start, end);
+      check_buffer_after_hooks (buffer, multibyte);
     }
 
   /* For indirect buffers, use the base buffer to check clashes.  */
@@ -2186,6 +2182,7 @@ prepare_to_modify_buffer_1 (ptrdiff_t start, ptrdiff_t end,
       = calln (Vregion_extract_function, Qnil);
 
   signal_before_change (start, end, preserve_ptr);
+  check_buffer_after_hooks (buffer, multibyte);
   Fset (Qdeactivate_mark, Qt);
 }
 
@@ -2197,7 +2194,43 @@ prepare_to_modify_buffer (ptrdiff_t start, ptrdiff_t end,
 			  ptrdiff_t *preserve_ptr)
 {
   prepare_to_modify_buffer_1 (start, end, preserve_ptr);
+
+  /* The change hooks can have deleted text.  */
+  end = min (end, Z);
+  start = min (start, end);
   invalidate_buffer_caches (current_buffer, start, end);
+  /* They can also have moved point, where the callers insert text.  */
+  if (start == end && start != PT)
+    invalidate_buffer_caches (current_buffer, PT, PT);
+}
+
+/* Like prepare_to_modify_buffer, but the change hooks can move, delete
+   or narrow the text between *FROM and *TO.  Set *FROM and *TO to the
+   part of that text that is still accessible.  */
+
+void
+prepare_to_modify_range (ptrdiff_t *from, ptrdiff_t *to)
+{
+  ptrdiff_t old_from = *from;
+  ptrdiff_t length = *to - *from;
+  prepare_to_modify_buffer (*from, *to, from);
+  ptrdiff_t end = *from + length;
+  *from = clip_to_bounds (BEGV, *from, ZV);
+  *to = clip_to_bounds (*from, end, ZV);
+  if (*from != old_from)
+    invalidate_buffer_caches (current_buffer, *from, *to);
+}
+
+/* Signal an error if BUF is not live or has no text from FROM to TO.  */
+
+void
+check_buffer_range (struct buffer *buf, ptrdiff_t from, ptrdiff_t to)
+{
+  if (!BUFFER_LIVE_P (buf))
+    error ("Selecting deleted buffer");
+  if (! (BUF_BEG (buf) <= from && from <= to && to <= BUF_Z (buf)))
+    args_out_of_range_3 (make_lisp_ptr (buf, Lisp_Vectorlike),
+			 make_fixnum (from), make_fixnum (to));
 }
 
 /* Invalidate the caches maintained by the buffer BUF, if any, for the

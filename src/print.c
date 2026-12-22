@@ -119,7 +119,6 @@ struct print_context
   Lisp_Object printcharfun;
   Lisp_Object old_printcharfun;
   ptrdiff_t old_point, start_point;
-  ptrdiff_t old_point_byte, start_point_byte;
   specpdl_ref specpdl_count;
 };
 
@@ -130,8 +129,6 @@ print_prepare (Lisp_Object printcharfun)
     .old_printcharfun = printcharfun,
     .old_point = -1,
     .start_point = -1,
-    .old_point_byte = -1,
-    .start_point_byte = -1,
     .specpdl_count = SPECPDL_INDEX (),
   };
   bool multibyte = !NILP (BVAR (current_buffer, enable_multibyte_characters));
@@ -156,10 +153,8 @@ print_prepare (Lisp_Object printcharfun)
 	signal_error ("Marker is outside the accessible part of the buffer",
 		      printcharfun);
       pc.old_point = PT;
-      pc.old_point_byte = PT_BYTE;
       SET_PT_BOTH (marker_pos, marker_byte_position (printcharfun));
       pc.start_point = PT;
-      pc.start_point_byte = PT_BYTE;
       printcharfun = Qnil;
     }
   if (NILP (printcharfun))
@@ -210,12 +205,13 @@ print_finish (struct print_context *pc)
   if (MARKERP (pc->old_printcharfun))
     set_marker_both (pc->old_printcharfun, Qnil, PT, PT_BYTE);
   if (pc->old_point >= 0)
-    SET_PT_BOTH (pc->old_point
-		 + (pc->old_point >= pc->start_point
-		    ? PT - pc->start_point : 0),
-		 pc->old_point_byte
-		 + (pc->old_point_byte >= pc->start_point_byte
-		    ? PT_BYTE - pc->start_point_byte : 0));
+    {
+      ptrdiff_t point = (pc->old_point
+			 + (pc->old_point >= pc->start_point
+			    ? PT - pc->start_point : 0));
+      /* The change hooks can have deleted text.  */
+      SET_PT (clip_to_bounds (BEGV, point, ZV));
+    }
   unbind_to (pc->specpdl_count, Qnil);
 }
 

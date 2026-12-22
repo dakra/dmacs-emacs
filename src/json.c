@@ -656,12 +656,13 @@ usage: (json-insert OBJECT &rest ARGS)  */)
   adjust_after_insert (PT, PT_BYTE, PT + inserted, PT_BYTE + inserted_bytes,
 		       inserted);
 
-  /* Call after-change hooks.  */
-  signal_after_change (PT, 0, inserted);
-
-  update_compositions (PT, PT, CHECK_BORDER);
   /* Move point to after the inserted text.  */
+  ptrdiff_t opoint = PT;
   SET_PT_BOTH (PT + inserted, PT_BYTE + inserted_bytes);
+
+  /* Call after-change hooks.  */
+  signal_after_change (opoint, 0, inserted);
+  update_compositions (opoint, PT, CHECK_BORDER);
 
   return Qnil;
 }

@@ -7878,6 +7878,9 @@ code_conversion_restore (Lisp_Object arg)
       else
 	Fkill_buffer (workbuf);
     }
+  /* A conversion function can have killed the buffer.  */
+  if (!BUFFER_LIVE_P (XBUFFER (current)))
+    current = Fother_buffer (current, Qnil, Qnil);
   set_buffer_internal (XBUFFER (current));
 }
 
@@ -8063,6 +8066,76 @@ decode_coding_gap (struct coding_system *coding, ptrdiff_t bytes)
 }
 
 
+/* Run the before-change hooks for a conversion of the text from *FROM
+   to *TO in SRC_OBJECT.  The result replaces this text if DST_OBJECT is
+   the same buffer, and goes to point if DST_OBJECT is another buffer.
+   The hooks can change the text of a buffer, so set *FROM and *TO to
+   where the text is now, and *FROM_BYTE and *TO_BYTE accordingly.  */
+
+static void
+prepare_to_convert (Lisp_Object src_object, ptrdiff_t *from,
+		    ptrdiff_t *from_byte, ptrdiff_t *to, ptrdiff_t *to_byte,
+		    Lisp_Object dst_object)
+{
+  if (!BUFFERP (dst_object))
+    return;
+
+  specpdl_ref count = SPECPDL_INDEX ();
+  record_unwind_current_buffer ();
+  set_buffer_internal (XBUFFER (dst_object));
+  if (BASE_EQ (src_object, dst_object))
+    prepare_to_modify_range (from, to);
+  else
+    prepare_to_modify_buffer (PT, PT, NULL);
+  unbind_to (count, Qnil);
+
+  if (BUFFERP (src_object))
+    {
+      struct buffer *src = XBUFFER (src_object);
+      check_buffer_range (src, *from, *to);
+      *from_byte = buf_charpos_to_bytepos (src, *from);
+      *to_byte = buf_charpos_to_bytepos (src, *to);
+    }
+}
+
+/* After the CHARS characters at FROM in the current buffer were
+   replaced by the text that CODING produced, set point according to its
+   old value SAVED_PT, and adjust the markers that need it if
+   ADJUST_MARKERS.  The change hooks can have deleted or narrowed the
+   text since then.  */
+
+static void
+adjust_after_conversion (struct coding_system *coding, ptrdiff_t from,
+			 ptrdiff_t chars, ptrdiff_t saved_pt,
+			 bool adjust_markers)
+{
+  ptrdiff_t produced
+    = (NILP (BVAR (current_buffer, enable_multibyte_characters))
+       ? coding->produced : coding->produced_char);
+  if (saved_pt >= from + chars)
+    saved_pt += produced - chars;
+  else if (saved_pt > from)
+    saved_pt = from;
+  TEMP_SET_PT (clip_to_bounds (BEGV, saved_pt, ZV));
+
+  if (adjust_markers)
+    {
+      ptrdiff_t start = clip_to_bounds (BEG, from, Z);
+      ptrdiff_t end = clip_to_bounds (start, from + produced, Z);
+      ptrdiff_t start_byte = CHAR_TO_BYTE (start);
+      ptrdiff_t end_byte = CHAR_TO_BYTE (end);
+
+      for (struct Lisp_Marker *tail = BUF_MARKERS (current_buffer);
+	   tail; tail = tail->next)
+	if (tail->need_adjustment)
+	  {
+	    tail->need_adjustment = 0;
+	    tail->charpos = tail->insertion_type ? start : end;
+	    tail->bytepos = tail->insertion_type ? start_byte : end_byte;
+	  }
+    }
+}
+
 /* Decode the text in the range FROM/FROM_BYTE and TO/TO_BYTE in
    SRC_OBJECT into DST_OBJECT by coding context CODING.
 
@@ -8102,10 +8175,8 @@ decode_coding_object (struct coding_system *coding,
   specpdl_ref count = SPECPDL_INDEX ();
   unsigned char *destination UNINIT;
   ptrdiff_t dst_bytes UNINIT;
-  ptrdiff_t chars = to - from;
-  ptrdiff_t bytes = to_byte - from_byte;
   Lisp_Object attrs;
-  ptrdiff_t saved_pt = -1, saved_pt_byte UNINIT;
+  ptrdiff_t saved_pt = -1;
   bool need_marker_adjustment = 0;
   Lisp_Object old_deactivate_mark;
 
@@ -8116,6 +8187,21 @@ decode_coding_object (struct coding_system *coding,
       destination = coding->destination;
       dst_bytes = coding->dst_bytes;
     }
+
+  /* The change hooks can move point and the text before it.  */
+  Lisp_Object pt_marker = Qnil;
+  if (BUFFERP (src_object) && BASE_EQ (src_object, dst_object))
+    pt_marker = build_marker (XBUFFER (src_object),
+			      BUF_PT (XBUFFER (src_object)),
+			      BUF_PT_BYTE (XBUFFER (src_object)));
+  prepare_to_convert (src_object, &from, &from_byte, &to, &to_byte, dst_object);
+  if (!NILP (pt_marker))
+    {
+      saved_pt = marker_position (pt_marker);
+      detach_marker (pt_marker);
+    }
+  ptrdiff_t chars = to - from;
+  ptrdiff_t bytes = to_byte - from_byte;
 
   coding->src_object = src_object;
   coding->src_chars = chars;
@@ -8142,10 +8228,8 @@ decode_coding_object (struct coding_system *coding,
 		= tail->charpos == (tail->insertion_type ? from : to);
 	      need_marker_adjustment |= tail->need_adjustment;
 	    }
-	  saved_pt = PT, saved_pt_byte = PT_BYTE;
 	  TEMP_SET_PT_BOTH (from, from_byte);
 	  current_buffer->text->inhibit_shrinking = true;
-	  prepare_to_modify_buffer (from, to, NULL);
 	  del_range_2 (from, from_byte, to, to_byte, false);
 	  coding->src_pos = -chars;
 	  coding->src_pos_byte = -bytes;
@@ -8172,13 +8256,6 @@ decode_coding_object (struct coding_system *coding,
     }
   else if (BUFFERP (dst_object))
     {
-      if (!BASE_EQ (src_object, dst_object))
-	{
-	  struct buffer *current = current_buffer;
-	  set_buffer_internal (XBUFFER (dst_object));
-	  prepare_to_modify_buffer (PT, PT, NULL);
-	  set_buffer_internal (current);
-	}
       record_unwind_current_buffer ();
       coding->dst_object = dst_object;
       coding->dst_pos = BUF_PT (XBUFFER (dst_object));
@@ -8204,8 +8281,12 @@ decode_coding_object (struct coding_system *coding,
       signal_after_change (coding->dst_pos,
 			   BASE_EQ (src_object, dst_object) ? to - from : 0,
 			   coding->produced_char);
-      update_compositions (coding->dst_pos,
-			   coding->dst_pos + coding->produced_char, CHECK_ALL);
+      if (BUFFER_LIVE_P (XBUFFER (coding->dst_object)))
+	update_compositions (coding->dst_pos,
+			     coding->dst_pos + coding->produced_char,
+			     CHECK_ALL);
+      if (!BUFFER_LIVE_P (XBUFFER (coding->dst_object)))
+	error ("Buffer killed by a modification hook");
     }
 
   if (! NILP (CODING_ATTR_POST_READ (attrs)))
@@ -8218,9 +8299,17 @@ decode_coding_object (struct coding_system *coding,
       record_unwind_protect (coding_restore_undo_list,
 			     Fcons (undo_list, Fcurrent_buffer ()));
       bset_undo_list (current_buffer, Qt);
-      TEMP_SET_PT_BOTH (coding->dst_pos, coding->dst_pos_byte);
+      /* The change hooks can have deleted or narrowed the text.  */
+      TEMP_SET_PT (clip_to_bounds (BEGV, coding->dst_pos, ZV));
+      if (ZV - PT < coding->produced_char)
+	{
+	  coding->produced_char = ZV - PT;
+	  coding->produced = ZV_BYTE - PT_BYTE;
+	}
       val = safe_calln (CODING_ATTR_POST_READ (attrs),
 			make_fixnum (coding->produced_char));
+      if (!BUFFER_LIVE_P (XBUFFER (coding->dst_object)))
+	error ("Buffer killed by a conversion function");
       CHECK_FIXNAT (val);
       coding->produced_char += Z - prev_Z;
       coding->produced += Z_BYTE - prev_Z_BYTE;
@@ -8253,39 +8342,8 @@ decode_coding_object (struct coding_system *coding,
 	 contents, we must recover it now.  */
       set_buffer_internal (XBUFFER (src_object));
       current_buffer->text->inhibit_shrinking = 0;
-      if (saved_pt < from)
-	TEMP_SET_PT_BOTH (saved_pt, saved_pt_byte);
-      else if (saved_pt < from + chars)
-	TEMP_SET_PT_BOTH (from, from_byte);
-      else if (! NILP (BVAR (current_buffer, enable_multibyte_characters)))
-	TEMP_SET_PT_BOTH (saved_pt + (coding->produced_char - chars),
-			  saved_pt_byte + (coding->produced - bytes));
-      else
-	TEMP_SET_PT_BOTH (saved_pt + (coding->produced - bytes),
-			  saved_pt_byte + (coding->produced - bytes));
-
-      if (need_marker_adjustment)
-	{
-	  struct Lisp_Marker *tail;
-
-	  for (tail = BUF_MARKERS (current_buffer); tail; tail = tail->next)
-	    if (tail->need_adjustment)
-	      {
-		tail->need_adjustment = 0;
-		if (tail->insertion_type)
-		  {
-		    tail->bytepos = from_byte;
-		    tail->charpos = from;
-		  }
-		else
-		  {
-		    tail->bytepos = from_byte + coding->produced;
-		    tail->charpos
-		      = (NILP (BVAR (current_buffer, enable_multibyte_characters))
-			 ? tail->bytepos : from + coding->produced_char);
-		  }
-	      }
-	}
+      adjust_after_conversion (coding, from, chars, saved_pt,
+			       need_marker_adjustment);
     }
 
   Vdeactivate_mark = old_deactivate_mark;
@@ -8334,15 +8392,28 @@ encode_coding_object (struct coding_system *coding,
 		      Lisp_Object dst_object)
 {
   specpdl_ref count = SPECPDL_INDEX ();
-  ptrdiff_t chars = to - from;
-  ptrdiff_t bytes = to_byte - from_byte;
   Lisp_Object attrs;
-  ptrdiff_t saved_pt = -1, saved_pt_byte UNINIT;
+  ptrdiff_t saved_pt = -1;
   bool need_marker_adjustment = 0;
   bool kill_src_buffer = 0;
   Lisp_Object old_deactivate_mark;
 
   old_deactivate_mark = Vdeactivate_mark;
+
+  /* The change hooks can move point and the text before it.  */
+  Lisp_Object pt_marker = Qnil;
+  if (BUFFERP (src_object) && BASE_EQ (src_object, dst_object))
+    pt_marker = build_marker (XBUFFER (src_object),
+			      BUF_PT (XBUFFER (src_object)),
+			      BUF_PT_BYTE (XBUFFER (src_object)));
+  prepare_to_convert (src_object, &from, &from_byte, &to, &to_byte, dst_object);
+  if (!NILP (pt_marker))
+    {
+      saved_pt = marker_position (pt_marker);
+      detach_marker (pt_marker);
+    }
+  ptrdiff_t chars = to - from;
+  ptrdiff_t bytes = to_byte - from_byte;
 
   coding->src_object = src_object;
   coding->src_chars = chars;
@@ -8380,13 +8451,14 @@ encode_coding_object (struct coding_system *coding,
       if (same_buffer)
 	{
 	  set_buffer_internal (XBUFFER (src_object));
-	  saved_pt = PT, saved_pt_byte = PT_BYTE;
-	  del_range_both (from, from_byte, to, to_byte, 1);
+	  del_range_2 (from, from_byte, to, to_byte, false);
 	  set_buffer_internal (XBUFFER (coding->src_object));
 	}
 
       safe_calln (CODING_ATTR_PRE_WRITE (attrs),
 		  make_fixnum (BEG), make_fixnum (Z));
+      if (BUFFERP (dst_object) && !BUFFER_LIVE_P (XBUFFER (dst_object)))
+	error ("Buffer killed by a conversion function");
       if (XBUFFER (coding->src_object) != current_buffer)
 	kill_src_buffer = 1;
       coding->src_object = Fcurrent_buffer ();
@@ -8410,12 +8482,8 @@ encode_coding_object (struct coding_system *coding,
       set_buffer_internal (XBUFFER (src_object));
       if (same_buffer)
 	{
-	  saved_pt = PT, saved_pt_byte = PT_BYTE;
-	  /* Run 'prepare_to_modify_buffer' by hand because we don't want
-	     to run the after-change hooks yet.  */
-	  prepare_to_modify_buffer (from, to, &from);
-	  coding->src_object = del_range_2 (from, CHAR_TO_BYTE (from),
-					    to, CHAR_TO_BYTE (to),
+	  /* We don't want to run the after-change hooks yet.  */
+	  coding->src_object = del_range_2 (from, from_byte, to, to_byte,
 					    true);
 	  coding->src_pos = 0;
 	  coding->src_pos_byte = 0;
@@ -8448,7 +8516,6 @@ encode_coding_object (struct coding_system *coding,
 	  struct buffer *current = current_buffer;
 
 	  set_buffer_internal (XBUFFER (dst_object));
-	  prepare_to_modify_buffer (PT, PT, NULL);
 	  coding->dst_pos = PT;
 	  coding->dst_pos_byte = PT_BYTE;
 	  move_gap_both (coding->dst_pos, coding->dst_pos_byte);
@@ -8496,8 +8563,12 @@ encode_coding_object (struct coding_system *coding,
       set_buffer_internal (XBUFFER (dst_object));
       signal_after_change (coding->dst_pos, same_buffer ? to - from : 0,
 			   coding->produced_char);
-      update_compositions (coding->dst_pos,
-			   coding->dst_pos + coding->produced_char, CHECK_ALL);
+      if (BUFFER_LIVE_P (XBUFFER (dst_object)))
+	update_compositions (coding->dst_pos,
+			     coding->dst_pos + coding->produced_char,
+			     CHECK_ALL);
+      if (!BUFFER_LIVE_P (XBUFFER (dst_object)) || !BUFFER_LIVE_P (current))
+	error ("Buffer killed by a modification hook");
       set_buffer_internal (current);
     }
 
@@ -8508,39 +8579,8 @@ encode_coding_object (struct coding_system *coding,
 	 As we have moved PT while replacing the original buffer
 	 contents, we must recover it now.  */
       set_buffer_internal (XBUFFER (src_object));
-      if (saved_pt < from)
-	TEMP_SET_PT_BOTH (saved_pt, saved_pt_byte);
-      else if (saved_pt < from + chars)
-	TEMP_SET_PT_BOTH (from, from_byte);
-      else if (! NILP (BVAR (current_buffer, enable_multibyte_characters)))
-	TEMP_SET_PT_BOTH (saved_pt + (coding->produced_char - chars),
-			  saved_pt_byte + (coding->produced - bytes));
-      else
-	TEMP_SET_PT_BOTH (saved_pt + (coding->produced - bytes),
-			  saved_pt_byte + (coding->produced - bytes));
-
-      if (need_marker_adjustment)
-	{
-	  struct Lisp_Marker *tail;
-
-	  for (tail = BUF_MARKERS (current_buffer); tail; tail = tail->next)
-	    if (tail->need_adjustment)
-	      {
-		tail->need_adjustment = 0;
-		if (tail->insertion_type)
-		  {
-		    tail->bytepos = from_byte;
-		    tail->charpos = from;
-		  }
-		else
-		  {
-		    tail->bytepos = from_byte + coding->produced;
-		    tail->charpos
-		      = (NILP (BVAR (current_buffer, enable_multibyte_characters))
-			 ? tail->bytepos : from + coding->produced_char);
-		  }
-	      }
-	}
+      adjust_after_conversion (coding, from, chars, saved_pt,
+			       need_marker_adjustment);
     }
 
   if (kill_src_buffer)
