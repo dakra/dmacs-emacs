@@ -3400,7 +3400,7 @@ pgtk_draw_vertical_window_border (struct window *w, int x, int y0, int y1)
   if (face)
     pgtk_set_cr_source_with_color (f, face->foreground, false);
 
-  cairo_rectangle (cr, x, y0, 1, y1 - y0);
+  cairo_rectangle (cr, x, y0, 1, y1 - y0 + 1);
   cairo_fill (cr);
 
   pgtk_end_cr_clip (f);
