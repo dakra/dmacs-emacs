@@ -21096,6 +21096,21 @@ redisplay_window (Lisp_Object window, bool just_this_one_p)
 	  else if (current_buffer == old)
 	    SET_TEXT_POS (lpoint, PT, PT_BYTE);
 
+	  /* If ROW displays a part of an overlay string at PT, the text
+	     at PT can be in a later row.  Use that row only if it is
+	     fully visible, to not reject the window start below.  */
+	  struct glyph_row *end = MATRIX_BOTTOM_TEXT_ROW (w->desired_matrix, w);
+	  for (struct glyph_row *r = row;
+	       (r < end && r->enabled_p && MATRIX_ROW_DISPLAYS_TEXT_P (r)
+		&& MATRIX_ROW_START_CHARPOS (r) == PT
+		&& MATRIX_ROW_BOTTOM_Y (r) <= window_text_bottom_y (w));
+	       ++r)
+	    if (cursor_row_p (r))
+	      {
+		row = r;
+		break;
+	      }
+
 	  set_cursor_from_row (w, row, w->desired_matrix, 0, 0, 0, 0);
 
 	  /* Re-run pre-redisplay-function so it can update the region
