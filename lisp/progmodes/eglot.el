@@ -2147,7 +2147,11 @@ and Eglot will set this variable automatically.")
          (goal-byte (+ (position-bytes bol) n))
          (eol (line-end-position)))
     (goto-char bol)
-    (while (and (< (position-bytes (point)) goal-byte) (< (point) eol))
+    (while (progn
+             (skip-chars-forward "^\x3fff80-\x3fffff"
+                                 (min (or (byte-to-position goal-byte) eol)
+                                      eol))
+             (and (< (position-bytes (point)) goal-byte) (< (point) eol)))
       ;; raw bytes take 2 bytes in the buffer
       (when (>= (char-after) #x3fff80) (setq goal-byte (1+ goal-byte)))
       (forward-char 1))
@@ -2159,9 +2163,11 @@ and Eglot will set this variable automatically.")
          (goal-char (+ bol n))
          (eol (line-end-position)))
     (goto-char bol)
-    (while (and (< (point) goal-char) (< (point) eol))
+    (while (progn
+             (skip-chars-forward "^\x10000-\x10ffff" (min goal-char eol))
+             (and (< (point) goal-char) (< (point) eol)))
       ;; code points in the "supplementary place" use two code units
-      (when (<= #x010000 (char-after) #x10ffff) (setq goal-char (1- goal-char)))
+      (setq goal-char (1- goal-char))
       (forward-char 1))
     (point)))
 
