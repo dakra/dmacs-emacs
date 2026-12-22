@@ -19460,6 +19460,9 @@ try_scrolling (Lisp_Object window, bool just_this_one_p,
   int dy = 0, amount_to_scroll = 0;
   bool scroll_down_p = false;
   int extra_scroll_margin_lines = last_line_misfit;
+  /* The last window start for which point was not fully visible.  */
+  ptrdiff_t tried_start = -1;
+  int scroll_margin_y = 0;
   Lisp_Object aggressive;
   /* We will never try scrolling more than this number of lines.  */
   int scroll_limit = SCROLL_LIMIT;
@@ -19504,8 +19507,6 @@ try_scrolling (Lisp_Object window, bool just_this_one_p,
   /* Decide whether to scroll down.  */
   if (PT > CHARPOS (startp))
     {
-      int scroll_margin_y;
-
       /* Compute the pixel ypos of the scroll margin, then move IT to
 	 either that ypos or PT, whichever comes first.  */
       start_display (&it, w, startp);
@@ -19740,6 +19741,22 @@ try_scrolling (Lisp_Object window, bool just_this_one_p,
 
   /* Run window scroll functions.  */
   startp = run_window_scroll_functions (window, startp);
+
+  /* Give up if the window start does not get further and the next try
+     would be like this one.  This happens when the first screen lines
+     come from an overlay string, so that they all have the same buffer
+     position, or have bidirectional text, or when a window scroll
+     function sets the start.  Two tries differ while
+     extra_scroll_margin_lines is at most 1, see the call of
+     cursor_row_fully_visible_p, and while it changes how far to
+     scroll.  */
+  if (extra_scroll_margin_lines > 2
+      && (scroll_down_p
+	  ? CHARPOS (startp) <= tried_start
+	  : CHARPOS (startp) >= tried_start)
+      && (PT <= tried_start || scroll_margin_y < 0))
+    return SCROLLING_FAILED;
+  tried_start = CHARPOS (startp);
 
   /* Display the window.  Give up if new fonts are loaded, or if point
      doesn't appear.  */
@@ -20536,6 +20553,7 @@ redisplay_window (Lisp_Object window, bool just_this_one_p)
   bool current_matrix_up_to_date_p = false;
   bool used_current_matrix_p = false;
   bool temp_scroll_step = false;
+  bool vscroll_disabled = false;
   specpdl_ref count = SPECPDL_INDEX ();
   int rc;
   int centering_position = -1;
@@ -21457,9 +21475,11 @@ redisplay_window (Lisp_Object window, bool just_this_one_p)
 
   if (!cursor_row_fully_visible_p (w, false, false, false))
     {
-      /* If vscroll is enabled, disable it and try again.  */
-      if (w->vscroll)
+      /* If vscroll is enabled, disable it and try again.  Do that only
+	 once, since a window scroll function can enable it again.  */
+      if (w->vscroll && !vscroll_disabled)
 	{
+	  vscroll_disabled = true;
 	  w->vscroll = 0;
 	  clear_glyph_matrix (w->desired_matrix);
 	  goto recenter;
