@@ -1923,15 +1923,13 @@ skip_chars (bool forwardp, Lisp_Object string, EMACS_INT lim)
 	  memset (fastmap + 0200, 0, 0200);
 	  for (i = 0; i < n_char_ranges; i += 2)
 	    {
-	      int c1 = char_ranges[i];
+	      /* Of the non-ASCII characters only raw bytes have a unibyte
+		 form.  */
+	      int c1 = max (char_ranges[i], BYTE8_TO_CHAR (0200));
 	      int lim2 = char_ranges[i + 1] + 1;
 
 	      for (; c1 < lim2; c1++)
-		{
-		  int b = CHAR_TO_BYTE_SAFE (c1);
-		  if (b >= 0)
-		    fastmap[b] = 1;
-		}
+		fastmap[CHAR_TO_BYTE8 (c1)] = 1;
 	    }
 	}
     }
