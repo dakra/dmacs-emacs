@@ -69,5 +69,18 @@
     (set-char-table-extra-slot tbl 1 'bar)
     (should (eq (char-table-extra-slot tbl 1) 'bar))))
 
+(ert-deftest chartab-test-fillarray ()
+  "`fillarray' sets the values of ASCII characters too."
+  (let ((tbl (make-char-table 'foo 7)))
+    (aset tbl ?a 1)
+    (aset tbl #x4e00 1)
+    (fillarray tbl 2)
+    (dolist (char '(?a ?b #x4e00 #x4e01))
+      (should (eq (aref tbl char) 2))
+      (should (eq (char-table-range tbl char) 2)))
+    (should (eq (char-table-range tbl nil) 2))
+    (fillarray tbl nil)
+    (should-not (aref tbl ?a))))
+
 (provide 'chartab-tests)
 ;;; chartab-tests.el ends here
