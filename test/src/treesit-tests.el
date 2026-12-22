@@ -232,6 +232,28 @@
       (kill-buffer base)
       (kill-buffer indirect))))
 
+(defun treesit-tests--leaves (node)
+  "Return the types and positions of the nodes without children in NODE."
+  (if-let* ((children (treesit-node-children node)))
+      (mapcan #'treesit-tests--leaves children)
+    (list (list (treesit-node-type node)
+                (treesit-node-start node)
+                (treesit-node-end node)))))
+
+(ert-deftest treesit-insert-unibyte-string ()
+  "Insert a unibyte string with raw bytes into a multibyte buffer."
+  (skip-unless (treesit-language-available-p 'json))
+  (with-temp-buffer
+    (insert "[1, \"abc\", 2, 3, 4]")
+    (let ((parser (treesit-parser-create 'json)))
+      (treesit-parser-root-node parser)
+      (goto-char 7)
+      (insert "\300\301\302\303\304\305\306\307")
+      (should (equal (treesit-tests--leaves (treesit-parser-root-node parser))
+                     (treesit-tests--leaves
+                      (treesit-parser-root-node
+                       (treesit-parser-create 'json nil t))))))))
+
 ;;; Linecol
 
 (ert-deftest treesit-linecol-basic ()
