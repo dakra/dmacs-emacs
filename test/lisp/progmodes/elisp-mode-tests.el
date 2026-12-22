@@ -1188,5 +1188,32 @@ evaluation of BODY."
     (insert "(car x))\n(message \"a\"\n  1 ")
     (should (equal (elisp--fnsym-in-current-sexp) '(message 3)))))
 
+(ert-deftest elisp-tests-font-lock-flush-after-load ()
+  "Loading a file refontifies Elisp buffers only if it defines a macro."
+  (ert-with-temp-directory dir
+    (let ((flushed 0)
+          (plain (expand-file-name "elisp-tests-plain.el" dir))
+          (macro (expand-file-name "elisp-tests-macro.el" dir)))
+      (write-region (concat ";;; -*- lexical-binding: t -*-\n"
+                            "(defun elisp-tests--plain-function ())")
+                    nil plain)
+      (write-region (concat ";;; -*- lexical-binding: t -*-\n"
+                            "(defmacro elisp-tests--loaded-macro ())")
+                    nil macro)
+      (with-temp-buffer
+        (emacs-lisp-mode)
+        (setq-local font-lock-support-mode 'jit-lock-mode)
+        (cl-letf (((symbol-function 'font-lock-flush)
+                   (lambda (&rest _) (setq flushed (1+ flushed)))))
+          (let ((buffer (current-buffer)))
+            (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list buffer))))
+              (load plain nil t)
+              (should (= flushed 0))
+              (let ((elisp-fontify-semantically t))
+                (load plain nil t))
+              (should (= flushed 1))
+              (load macro nil t)
+              (should (= flushed 2)))))))))
+
 (provide 'elisp-mode-tests)
 ;;; elisp-mode-tests.el ends here
