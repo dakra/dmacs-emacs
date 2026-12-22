@@ -19904,6 +19904,7 @@ compute_window_start_on_continuation_line (struct window *w)
 	      < WINDOW_TOTAL_LINES (w) * WINDOW_TOTAL_COLS (w)))
 	{
 	  int min_distance, distance;
+	  struct text_pos line_start;
 
 	  /* Move forward by display lines to find the new window
 	     start.  If window width was enlarged, the new start can
@@ -19911,15 +19912,42 @@ compute_window_start_on_continuation_line (struct window *w)
 	     decreased, the new window start will be < the old start.
 	     So, we're looking for the display line start with the
 	     minimum distance from the old window start.  */
-	  pos_before_pt = pos = it.current.pos;
+	  pos_before_pt = pos = line_start = it.current.pos;
 	  min_distance = DISP_INFINITY;
+	  /* A window that starts with this line can have as its start the
+	     position of the character that is displayed first in it.
+	     Go there; in bidi text it need not be the first one in the
+	     buffer.  */
+	  if (it.bidi_p)
+	    get_next_display_element (&it);
+	  /* The screen lines of a bidi-reordered line need not start in
+	     the order of the buffer, so unless one of them starts at the
+	     old window start, look at all of them up to this position.  */
+	  ptrdiff_t bidi_end = -1;
+	  if (it.bidi_p)
+	    bidi_end = min (find_newline_no_quit (CHARPOS (start_pos),
+						  BYTEPOS (start_pos), 1,
+						  NULL),
+			    (CHARPOS (start_pos)
+			     + WINDOW_TOTAL_LINES (w) * WINDOW_TOTAL_COLS (w)));
+	  int min_distance_before_pt = DISP_INFINITY;
 	  while ((distance = eabs (CHARPOS (start_pos) - IT_CHARPOS (it))),
-		 distance < min_distance)
+		 (distance < min_distance
+		  || (min_distance > 0 && IT_CHARPOS (it) < bidi_end)))
 	    {
-	      min_distance = distance;
-	      if (CHARPOS (pos) <= PT)
-		pos_before_pt = pos;
-	      pos = it.current.pos;
+	      int y = it.current_y;
+
+	      if (CHARPOS (line_start) <= PT
+		  && distance < min_distance_before_pt)
+		{
+		  min_distance_before_pt = distance;
+		  pos_before_pt = line_start;
+		}
+	      if (distance < min_distance)
+		{
+		  min_distance = distance;
+		  pos = line_start;
+		}
 	      if (it.line_wrap == WORD_WRAP)
 		{
 		  /* Under WORD_WRAP, move_it_by_lines is likely to
@@ -19939,9 +19967,10 @@ compute_window_start_on_continuation_line (struct window *w)
 		}
 	      else
 		move_it_by_lines (&it, 1);
+	      line_start = it.current.pos;
 
 	      /* A window that starts at ZV shows no text.  */
-	      if (IT_CHARPOS (it) >= ZV)
+	      if (IT_CHARPOS (it) >= ZV || it.current_y <= y)
 		break;
 	    }
 
