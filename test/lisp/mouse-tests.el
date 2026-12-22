@@ -229,4 +229,23 @@ beginning or end of the menu."
                                 (foo-item menu-item "Foo" identity))
                        (context-menu-map)))))))
 
+(ert-deftest mouse-test-drag-to-mode-line ()
+  "Test a drag that starts in the text and ends on the mode line."
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "0123456789")
+      (set-window-buffer nil (current-buffer))
+      (let ((window (selected-window))
+            (transient-mark-mode t))
+        ;; Tracking the mouse has moved point to the last position that
+        ;; was in the text.
+        (goto-char 8)
+        (mouse-set-region
+         `(drag-mouse-1 (,window 3 (2 . 0) 0 nil 3 (2 . 0) nil (0 . 0) (1 . 1))
+                        (,window mode-line (4 . 9) 0 nil nil
+                                 (4 . 9) nil (0 . 0) (1 . 1))))
+        (should (equal (buffer-substring (region-beginning) (region-end))
+                       "23456"))
+        (should (= (point) 8))))))
+
 ;;; mouse-tests.el ends here
