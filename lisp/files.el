@@ -3846,7 +3846,8 @@ Return nil if MODE could not be applied."
 		      (eq mode (car set-auto-mode--last))
 		      (eq major-mode (cdr set-auto-mode--last)))))
 	:keep
-      (let ((modefun (major-mode-remap mode)))
+      (let ((modefun (major-mode-remap mode))
+            (last set-auto-mode--last))
         (if (not (functionp modefun))
             (progn
               (message "Ignoring unknown mode `%s'%s" mode
@@ -3856,7 +3857,7 @@ Return nil if MODE could not be applied."
           (funcall modefun)
           (unless (or (eq mode major-mode) ;`set-auto-mode--last' is overkill.
                       ;; `modefun' is something like a minor mode.
-                      (local-variable-p 'set-auto-mode--last))
+                      (and last (eq last set-auto-mode--last)))
             (setq set-auto-mode--last (cons mode major-mode)))
           mode)))))
 

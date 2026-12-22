@@ -2564,5 +2564,30 @@ Prompt users for any modified buffer with `buffer-offer-save' non-nil."
                             :type 'file-already-exists))
           (advice-remove #'make-directory #'advice))))))
 
+(defvar files-tests--mode-runs 0)
+(define-derived-mode files-tests--asked-mode prog-mode "Asked")
+(define-derived-mode files-tests--real-mode prog-mode "Real"
+  (cl-incf files-tests--mode-runs))
+(define-minor-mode files-tests--minor-mode "Test minor mode.")
+
+(ert-deftest files-tests-keep-remapped-mode-with-minor-mode ()
+  "A minor mode in the local variables does not hide a remapped mode.
+`set-auto-mode' with KEEP-MODE-IF-SAME does not enable it again."
+  (ert-with-temp-directory dir
+    (with-temp-file (expand-file-name ".dir-locals.el" dir)
+      (prin1 '((files-tests--real-mode . ((mode . files-tests--minor))))
+             (current-buffer)))
+    (let ((auto-mode-alist '(("\\.ft\\'" . files-tests--asked-mode)))
+          (major-mode-remap-alist
+           '((files-tests--asked-mode . files-tests--real-mode)))
+          (files-tests--mode-runs 0))
+      (with-temp-buffer
+        (dolist (file '("1.ft" "2.ft" "3.ft"))
+          (let ((buffer-file-name (expand-file-name file dir)))
+            (set-auto-mode t)))
+        (should (eq major-mode 'files-tests--real-mode))
+        (should files-tests--minor-mode)
+        (should (= files-tests--mode-runs 1))))))
+
 (provide 'files-tests)
 ;;; files-tests.el ends here
