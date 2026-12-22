@@ -13317,6 +13317,13 @@ display_echo_area_1 (void *a1, Lisp_Object a2)
   try_window (window, start, 0);
   bidi_unshelve_cache (itdata, false);
 
+#ifdef HAVE_WINDOW_SYSTEM
+  /* Find the fringe bitmaps that change, before the update makes the
+     new rows current.  */
+  if (FRAME_WINDOW_P (XFRAME (w->frame)))
+    update_window_fringes (w, true);
+#endif
+
   return window_height_changed_p;
 }
 
