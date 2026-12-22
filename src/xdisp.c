@@ -4001,6 +4001,13 @@ init_from_display_pos (struct it *it, struct window *w, struct display_pos *pos)
       bytepos = BYTE_TO_CHAR (charpos);
     }
 
+  /* Start where the overlay strings are found.  */
+  if (pos->overlay_string_index >= 0)
+    {
+      charpos = pos->overlay_strings_charpos;
+      bytepos = CHAR_TO_BYTE (charpos);
+    }
+
   /* Keep in mind: the call to reseat in init_iterator skips invisible
      text, so we might end up at a position different from POS.  This
      is only a problem when POS is a row start after a newline and an
@@ -4052,7 +4059,7 @@ init_from_display_pos (struct it *it, struct window *w, struct display_pos *pos)
 	  it->current.overlay_string_index = 0;
 	  while (n--)
 	    {
-	      load_overlay_strings (it, 0);
+	      load_overlay_strings (it, charpos);
 	      it->current.overlay_string_index += OVERLAY_STRING_CHUNK_SIZE;
 	    }
 	}
@@ -7199,6 +7206,7 @@ load_overlay_strings (struct it *it, ptrdiff_t charpos)
   /* Record number of overlay strings, and where we computed it.  */
   it->n_overlay_strings = n;
   it->overlay_strings_charpos = charpos;
+  it->current.overlay_strings_charpos = charpos;
 
   /* IT->current.overlay_string_index is the number of overlay strings
      that have already been consumed by IT.  Copy some of the
@@ -17764,6 +17772,13 @@ redisplay_internal (void)
  		    = MATRIX_ROW (w->current_matrix, this_line_vpos + 1);
   		  ptrdiff_t delta, delta_bytes;
 
+		  /* The row below cannot be adjusted if it starts in
+		     overlay strings loaded for a position in this line.  */
+		  if (row->start.overlay_string_index >= 0
+		      && (row->start.overlay_strings_charpos
+			  < MATRIX_ROW_START_CHARPOS (row)))
+		    goto cancel;
+
 		  /* We used to distinguish between two cases here,
 		     conditioned by Z - CHARPOS (tlendpos) == ZV, for
 		     when the line ends in a newline or the end of the
@@ -22512,7 +22527,16 @@ find_first_unchanged_at_end_row (struct window *w,
 	    break;
 
 	  if (MATRIX_ROW_START_CHARPOS (row) >= last_unchanged_pos_old)
-	    row_found = row;
+	    {
+	      /* Rows that start in overlay strings loaded for a position
+		 before the unchanged text must be displayed again, and so
+		 must the rows below them that start at the same buffer
+		 position.  */
+	      if (row->start.overlay_string_index >= 0
+		  && row->start.overlay_strings_charpos < last_unchanged_pos_old)
+		return NULL;
+	      row_found = row;
+	    }
 	}
     }
 
