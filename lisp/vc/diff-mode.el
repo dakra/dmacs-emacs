@@ -3411,6 +3411,28 @@ and the position in MAX."
            ;; Major mode is set in vc-find-revision-no-save already.
            (diff-syntax-fontify-props nil text line-nb)))))
 
+(defun diff--get-file-properties (file text line-nb old)
+  "Get font-lock properties from FILE for TEXT at LINE-NB.
+OLD non-nil means that FILE is the old file of the diff.  The last old
+file and the last new file each stay in a buffer, for the next hunk."
+  (let* ((name (if old " *diff-syntax-old-file*" " *diff-syntax-file*"))
+         (buffer (get-buffer name))
+         (attrs (file-attributes (file-chase-links file))))
+    (if (and buffer
+             (equal attrs (buffer-local-value 'diff--syntax-file-attributes
+                                              buffer)))
+        ;; Same file as last-time, unmodified.
+        ;; Reuse buffer as-is.
+        (setq file nil)
+      (when buffer
+        (kill-buffer buffer)))
+    (with-current-buffer (get-buffer-create name)
+      (when file
+        (insert-file-contents file))
+      (prog1 (diff-syntax-fontify-props file text line-nb)
+        ;; Not before the mode is set, which can fail.
+        (setq diff--syntax-file-attributes attrs)))))
+
 (defun diff-syntax-fontify-hunk (beg end old)
   "Highlight source language syntax in diff hunk between BEG and END.
 When OLD is non-nil, highlight the hunk from the old source."
@@ -3450,17 +3472,7 @@ When OLD is non-nil, highlight the hunk from the old source."
                              (with-current-buffer buf
                                (diff-syntax-fontify-props nil text line-nb))
                            ;; Get properties from the file.
-                           (with-current-buffer (get-buffer-create
-                                                 " *diff-syntax-file*")
-                             (let ((attrs (file-attributes file)))
-                               (if (equal diff--syntax-file-attributes attrs)
-                                   ;; Same file as last-time, unmodified.
-                                   ;; Reuse buffer as-is.
-                                   (setq file nil)
-                                 (erase-buffer)
-                                 (insert-file-contents file)
-                                 (setq diff--syntax-file-attributes attrs)))
-                             (diff-syntax-fontify-props file text line-nb)))))
+                           (diff--get-file-properties file text line-nb old))))
                    (diff--get-revision-properties file revision
                                                   text line-nb)))))
            (let ((file (car (diff-hunk-file-names old))))
@@ -3470,9 +3482,8 @@ When OLD is non-nil, highlight the hunk from the old source."
                     (not diff-vc-backend)
                     (file-readable-p file) (file-regular-p file))
                ;; Try to get full text from the file.
-               (with-temp-buffer
-                 (insert-file-contents file)
-                 (diff-syntax-fontify-props file text line-nb)))
+               (diff--get-file-properties (expand-file-name file)
+                                          text line-nb old))
               ;; Otherwise, get properties from the hunk alone
               ((memq diff-font-lock-syntax '(hunk-also hunk-only))
                (with-temp-buffer
