@@ -191,6 +191,28 @@
       (should (equal-including-properties
                str1 (buffer-substring (+ (point-min) 5) (+ (point-min) 7)))))))
 
+(ert-deftest editfns-tests--transpose-regions-char-positions ()
+  "Test access to the characters after their byte positions changed."
+  (pcase-dolist (`(,text ,positions ,result)
+                 '(("éb" (1 1 2 3) "bé")
+                   ("bbaé字字" (1 2 4 7) "é字字bab")
+                   ("é字ab" (1 3 3 5) "abé字")))
+    (dotimes (i (length result))
+      (dolist (undo '(t nil))
+        (with-temp-buffer
+          (setq buffer-undo-list undo)
+          (insert text)
+          (apply #'transpose-regions positions)
+          (should (eq (char-after (1+ i)) (aref result i)))))))
+  ;; Point in the regions, which LEAVE-MARKERS leaves where it is.
+  (with-temp-buffer
+    (insert "ab字é")
+    (goto-char 2)
+    (transpose-regions 1 3 4 5 t)
+    (should (= (point) 2))
+    (insert "X")
+    (should (equal (buffer-string) "éX字ab"))))
+
 (defconst editfns-tests--transpose-regions-tests
   '(;; adjacent regions with one being empty
     ("" "foo" "" "" "" [0 3 0 0 0])
