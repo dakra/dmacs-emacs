@@ -1707,6 +1707,14 @@ produce_glyphs (struct it *it)
 	 here.  */
       nspaces = next_tab_x - x0;
 
+      /* That part includes the line number, so the rest can come out
+	 too wide for this line as well, again and again.  */
+      if (it->line_number_produced_p
+	  && it->continuation_lines_width > 0
+	  && it->current_x == it->lnum_pixel_width
+	  && it->current_x < it->last_visible_x)
+	nspaces = min (nspaces, it->last_visible_x - it->current_x);
+
       if (it->glyph_row)
 	{
 	  int n = nspaces;
