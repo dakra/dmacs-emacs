@@ -387,4 +387,17 @@ expressions works for identifiers starting with period."
                 :type 'wrong-type-argument)
   (should-error (eval '(funcall '(lambda ((a b) 3.15) 84) 5 4))))
 
+(defun eval-tests--recurse (n)
+  (1+ (eval-tests--recurse (1+ n))))
+
+(ert-deftest eval-tests-excessive-nesting ()
+  "Interpreted and compiled functions signal the same error."
+  (dolist (function (list (symbol-function 'eval-tests--recurse)
+                          (byte-compile
+                           '(lambda (n) (1+ (eval-tests--recurse (1+ n)))))))
+    (cl-letf (((symbol-function 'eval-tests--recurse) function))
+      (should (eq (car (should-error (eval-tests--recurse 0)
+                                     :type 'excessive-lisp-nesting))
+                  'excessive-lisp-nesting)))))
+
 ;;; eval-tests.el ends here
