@@ -1780,16 +1780,21 @@ from the first position, if any, where a property was put."
   ;; unbalanced string markers to have their string-fence syntax-table text
   ;; properties.  This includes all calls to `c-parse-state'.  This macro will
   ;; be invoked recursively; however the `c-string-fences-set-flag' mechanism
-  ;; should ensure consistency, when this happens.
+  ;; should ensure consistency, when this happens.  The fences can be outside
+  ;; the accessible portion of the buffer.
   (declare (debug t))
   `(unwind-protect
        (progn
 	 (unless c-string-fences-set-flag
-	   (c-restore-string-fences))
+	   (save-restriction
+	     (widen)
+	     (c-restore-string-fences)))
 	 (let ((c-string-fences-set-flag t))
 	   ,@forms))
      (unless c-string-fences-set-flag
-       (c-clear-string-fences))))
+       (save-restriction
+	 (widen)
+	 (c-clear-string-fences)))))
 
 
 ;; Macros to put overlays (Emacs) or extents (XEmacs) on buffer text.

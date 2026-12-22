@@ -107,4 +107,30 @@
                  (and (cdr test) (vector expected-column))
                  (c-lineup-ternary-bodies '(statement-cont . 1))))))))
 
+(ert-deftest cc-mode-tests-unterminated-string-narrowed ()
+  "Test changes in a narrowed buffer with an unterminated string outside."
+  (with-temp-buffer
+    (insert "/* one\ntwo */\nint a;\nchar *s = \"abc;\nint b;\n")
+    (c-mode)
+    (font-lock-ensure)
+    ;; This narrows the buffer to the comment.
+    (indent-region (point-min) (point-max))
+    (should before-change-functions)
+    (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                   (concat "/* one\n   two */\nint a;\n"
+                           "char *s = \"abc;\nint b;\n"))))
+  (with-temp-buffer
+    (insert "int a;\nint b;\nchar *s = \"abc;\nint c;\n")
+    (c-mode)
+    (font-lock-ensure)
+    (dolist (line '(1 4))
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (save-restriction
+        (narrow-to-region (point) (line-end-position))
+        (insert "x")
+        (delete-char -1)))
+    (should before-change-functions)
+    (should (equal (get-text-property 25 'c-fl-syn-tab) '(15)))))
+
 ;;; cc-mode-tests.el ends here
