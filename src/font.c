@@ -1794,11 +1794,16 @@ font_parse_fcname (char *name, ptrdiff_t len, Lisp_Object font)
       ptrdiff_t word_len;
 
       /* Scan backwards from the end, looking for a size.  */
+      bool decimal = false;
       for (p = name + len - 1; p >= name; p--)
 	if (!c_isdigit (*p))
-	  break;
+	  {
+	    if (*p != '.' || decimal)
+	      break;
+	    decimal = true;
+	  }
 
-      if ((p < name + len - 1) && ((p + 1 == name) || *p == ' '))
+      if (p < name + len - 1 - decimal && (p + 1 == name || *p == ' '))
 	/* Found a font size.  */
 	size = make_float (strtod (p + 1, NULL));
       else
