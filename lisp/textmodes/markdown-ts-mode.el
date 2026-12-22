@@ -1547,6 +1547,20 @@ OVERRIDE, START, and END are passed through to
         (put-text-property node-start node-end 'display display-spec)
       (remove-text-properties node-start node-end '(display nil)))))
 
+(defun markdown-ts--fontify-html-end-tags (node override start end &rest _)
+  "Fontify the names of the HTML end tags in the error NODE.
+Each piece of HTML in the text has its own parser, which reports an end
+tag as an error when its start tag is in another piece.
+OVERRIDE, START, and END are passed through to
+`treesit-fontify-with-override'."
+  (save-excursion
+    (goto-char (treesit-node-start node))
+    (while (re-search-forward "</\\([[:alpha:]][^ \t\n>]*\\)"
+                              (treesit-node-end node) t)
+      (treesit-fontify-with-override (match-beginning 1) (match-end 1)
+                                     'font-lock-function-name-face
+                                     override start end))))
+
 (defun markdown-ts--fontify-hard-line-break (node override start end &rest _)
   "Fontify hard line break NODE; show a Unicode symbol when markup is hidden.
 A backslash break gets `markdown-ts-hard-line-break-backslash' (or its
@@ -2004,6 +2018,15 @@ Skip matches already inside tree-sitter link or autolink nodes."
    :feature 'image-preview
    :override 'append
    '((image) @markdown-ts--fontify-image)))
+
+(defvar markdown-ts--html-font-lock-settings
+  (treesit-font-lock-rules
+   :language 'html
+   :feature 'definition
+   :override t
+   '((ERROR) @markdown-ts--fontify-html-end-tags
+     (erroneous_end_tag_name) @font-lock-function-name-face))
+  "Font-lock settings for HTML end tags without a start tag.")
 
 ;;; Imenu:
 
@@ -5484,12 +5507,12 @@ NOTE: Call this function only when the treesit `markdown' and
                (add-to-list 'font-lock-extra-managed-props prop)))
 
            (when html
-             (treesit-parser-create 'html)
              (require 'html-ts-mode)
              (defvar html-ts-mode--font-lock-settings)
              (defvar html-ts-mode--treesit-font-lock-feature-list)
              (setq-local treesit-font-lock-settings
                          (append treesit-font-lock-settings
+                                 markdown-ts--html-font-lock-settings
                                  html-ts-mode--font-lock-settings))
              (setq-local treesit-font-lock-feature-list
                          (treesit-merge-font-lock-feature-list

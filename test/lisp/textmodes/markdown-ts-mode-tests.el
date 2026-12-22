@@ -212,6 +212,32 @@ amounts like $5 use it too."
       (call-interactively #'self-insert-command))
     (should (equal (buffer-string) "$"))))
 
+(ert-deftest markdown-ts-mode-test-html-tags ()
+  "Only HTML tags are highlighted as HTML, not text that looks like one."
+  (skip-unless (and (treesit-ready-p 'markdown t)
+                    (treesit-ready-p 'markdown-inline t)
+                    (treesit-ready-p 'html t)))
+  (ert-with-test-buffer ()
+    (insert "<b>x</b> `<kbd>` and `a < i` word\n\n"
+            "</p>\ntext\n</div>\n\n    </i>\n\n<ul>\n\n<li>a\n</ul>\n\n# Heading\n")
+    (markdown-ts-mode)
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (dolist (case '(("<b" . font-lock-function-name-face)
+                    ("</b" . font-lock-function-name-face)
+                    ("<kbd" . (markdown-ts-code-span))
+                    ("< i" . (markdown-ts-code-span))
+                    (" word" . nil)
+                    ("</p" . font-lock-function-name-face)
+                    ("</div" . font-lock-function-name-face)
+                    ("</i" . markdown-ts-indented-code-block)
+                    ("</ul" . font-lock-function-name-face)
+                    ("# Heading" . (markdown-ts-heading-1))))
+      (search-forward (car case))
+      (should (equal case
+                     (cons (car case)
+                           (get-text-property (1- (point)) 'face)))))))
+
 (ert-deftest markdown-ts-mode-test-fill-paragraph ()
   "`fill-paragraph' respects lists, block quotes, code blocks and tables."
   (skip-unless (and (treesit-ready-p 'markdown t)
