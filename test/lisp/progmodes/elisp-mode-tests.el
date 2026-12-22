@@ -1169,5 +1169,24 @@ evaluation of BODY."
     (should-not (text-property-not-all (point-min) (point-max)
                                        'mouse-face nil))))
 
+(ert-deftest elisp-tests-fnsym-in-current-sexp ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "car cdr\n(foo\n bar (list 1 2))\n\nmessage \"x\" 1\n")
+    (cl-flet ((fnsym (text)
+                (goto-char (point-min))
+                (search-forward text)
+                (elisp--fnsym-in-current-sexp)))
+      (should (equal (fnsym "bar (list 1 ") '(list 2)))
+      (should (equal (fnsym " bar ") `(,(intern-soft "foo") 2)))
+      (should (equal (fnsym "2))\n") '(nil 0)))
+      (should (equal (fnsym "message \"x\" ") '(message 2)))
+      (should (equal (fnsym "car ") '(car 1)))))
+  ;; After a surplus closing parenthesis.
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(car x))\n(message \"a\"\n  1 ")
+    (should (equal (elisp--fnsym-in-current-sexp) '(message 3)))))
+
 (provide 'elisp-mode-tests)
 ;;; elisp-mode-tests.el ends here

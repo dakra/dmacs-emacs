@@ -2575,12 +2575,18 @@ ARGS is the argument list of function SYM."
 ;; Return a list of current function name and argument index.
 (defun elisp--fnsym-in-current-sexp ()
   (save-excursion
-    (unless (nth 8 (syntax-ppss))
-      (let ((argument-index (1- (elisp--beginning-of-sexp))))
-        ;; If we are at the beginning of function name, this will be -1.
-        (when (< argument-index 0)
-          (setq argument-index 0))
-        (list (elisp--current-symbol) argument-index)))))
+    (let ((ppss (syntax-ppss)))
+      (unless (nth 8 ppss)
+        (save-restriction
+          ;; Outside of all parentheses, a call can only be on this line.
+          ;; Don't move back over all the forms before it.
+          (unless (nth 1 ppss)
+            (narrow-to-region (pos-bol) (pos-eol)))
+          (let ((argument-index (1- (elisp--beginning-of-sexp))))
+            ;; If we are at the beginning of function name, this will be -1.
+            (when (< argument-index 0)
+              (setq argument-index 0))
+            (list (elisp--current-symbol) argument-index)))))))
 
 ;; Move to the beginning of current sexp.  Return the number of nested
 ;; sexp the point was over or after.
