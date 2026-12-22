@@ -1100,10 +1100,10 @@ insert_from_string_1 (Lisp_Object string, ptrdiff_t pos, ptrdiff_t pos_byte,
 			       current_buffer, inherit);
 
 #ifdef HAVE_TREE_SITTER
-  eassert (nbytes >= 0);
+  eassert (outgoing_nbytes >= 0);
   eassert (PT_BYTE >= 0);
 
-  treesit_record_change (PT_BYTE, PT_BYTE, PT_BYTE + nbytes,
+  treesit_record_change (PT_BYTE, PT_BYTE, PT_BYTE + outgoing_nbytes,
 			 start_linecol, start_linecol, PT + nchars);
 #endif
 
