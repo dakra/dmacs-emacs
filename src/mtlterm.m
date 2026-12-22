@@ -3591,7 +3591,8 @@ mtl_drv_color_font_p (struct font *font)
 
 static void
 mtl_drv_draw_color_glyph (struct frame *f, struct font *font,
-                          unsigned int glyph_id, float x, float ybase)
+                          unsigned int glyph_id, float x, float ybase,
+                          unsigned long color)
 {
   CTFontRef ct = mtl_drv_ctfont (font);
   if (!ct) return;

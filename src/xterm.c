@@ -718,6 +718,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "xsettings.h"
 #include "sysselect.h"
 #include "menu.h"
+#ifdef HAVE_GFX_GL
+#include "gfxdrv.h"
+#include "glterm.h"
+#endif
 #include "pdumper.h"
 
 #ifdef USE_X_TOOLKIT
@@ -6338,8 +6342,14 @@ x_cr_draw_frame (cairo_t *cr, struct frame *f)
 
   cairo_t *saved_cr = FRAME_CR_CONTEXT (f);
   FRAME_CR_CONTEXT (f) = cr;
+#ifdef HAVE_GFX_GL
+  gfx_suspended = true;
+#endif
   x_clear_area (f, 0, 0, width, height);
   expose_frame (f, 0, 0, width, height);
+#ifdef HAVE_GFX_GL
+  gfx_suspended = false;
+#endif
   FRAME_CR_CONTEXT (f) = saved_cr;
 }
 
@@ -6420,8 +6430,14 @@ x_cr_export_frames (Lisp_Object frames, cairo_surface_type_t surface_type)
     {
       cairo_t *saved_cr = FRAME_CR_CONTEXT (f);
       FRAME_CR_CONTEXT (f) = cr;
+#ifdef HAVE_GFX_GL
+      gfx_suspended = true;
+#endif
       x_clear_area (f, 0, 0, width, height);
       expose_frame (f, 0, 0, width, height);
+#ifdef HAVE_GFX_GL
+      gfx_suspended = false;
+#endif
       FRAME_CR_CONTEXT (f) = saved_cr;
 
       if (NILP (frames))
@@ -7547,7 +7563,11 @@ show_back_buffer (struct frame *f)
   cairo_t *cr;
 #endif
 
-  if (FRAME_X_DOUBLE_BUFFERED_P (f))
+  if (FRAME_X_DOUBLE_BUFFERED_P (f)
+#ifdef HAVE_GFX_GL
+      && !gfx_frame_gpu_p (f)
+#endif
+      )
     {
 #if defined HAVE_XSYNC && !defined USE_GTK && defined HAVE_CLOCK_GETTIME
       /* Wait for drawing of the previous frame to complete before
@@ -7634,6 +7654,27 @@ x_update_end (struct frame *f)
 #endif
 }
 
+#if defined HAVE_XSYNC && defined HAVE_GTK3
+/* Tell the window manager that F has been drawn, if it waits for that
+   while it resizes the frame.  */
+void
+xg_finish_frame_sync (struct frame *f)
+{
+  if (FRAME_X_OUTPUT (f)->xg_sync_end_pending_p)
+    {
+      GtkWidget *widget = FRAME_GTK_OUTER_WIDGET (f);
+      GdkWindow *window = gtk_widget_get_window (widget);
+      eassert (window);
+      GdkFrameClock *clock = gdk_window_get_frame_clock (window);
+      eassert (clock);
+
+      gdk_frame_clock_request_phase (clock,
+				     GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+      FRAME_X_OUTPUT (f)->xg_sync_end_pending_p = false;
+    }
+}
+#endif
+
 /* This function is called from various places in xdisp.c
    whenever a complete update has been performed.  */
 
@@ -7664,18 +7705,7 @@ XTframe_up_to_date (struct frame *f)
       FRAME_X_OUTPUT (f)->sync_end_pending_p = false;
     }
 #else
-  if (FRAME_X_OUTPUT (f)->xg_sync_end_pending_p)
-    {
-      GtkWidget *widget = FRAME_GTK_OUTER_WIDGET (f);
-      GdkWindow *window = gtk_widget_get_window (widget);
-      eassert (window);
-      GdkFrameClock *clock = gdk_window_get_frame_clock (window);
-      eassert (clock);
-
-      gdk_frame_clock_request_phase (clock,
-				     GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
-      FRAME_X_OUTPUT (f)->xg_sync_end_pending_p = false;
-    }
+  xg_finish_frame_sync (f);
 #endif
 #endif
   unblock_input ();
@@ -11358,6 +11388,13 @@ x_clear_area1 (Display *dpy, Window window,
 void
 x_clear_area (struct frame *f, int x, int y, int width, int height)
 {
+#ifdef HAVE_GFX_GL
+  if (gfx_frame_gpu_p (f))
+    {
+      gl_clear_area (f, x, y, width, height);
+      return;
+    }
+#endif
 #ifdef USE_CAIRO
   cairo_t *cr;
 
@@ -11560,6 +11597,22 @@ x_hide_hourglass (struct frame *f)
     }
 }
 
+/* Invert the area (X, Y, WIDTH, HEIGHT) of F, with GC or OpenGL.  */
+
+static void
+x_flash_region (struct frame *f, GC gc, int x, int y, int width, int height)
+{
+#ifdef HAVE_GFX_GL
+  if (gfx_frame_gpu_p (f))
+    {
+      gl_invert_area (f, x, y, width, height);
+      return;
+    }
+#endif
+  XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+		  x, y, width, height);
+}
+
 /* Invert the middle quarter of the frame for .15 sec.  */
 
 static void
@@ -11587,12 +11640,12 @@ XTflash (struct frame *f)
   /* If window is tall, flash top and bottom line.  */
   if (height > 3 * FRAME_LINE_HEIGHT (f))
     {
-      XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+      x_flash_region (f, gc,
 		      flash_left,
 		      (FRAME_INTERNAL_BORDER_WIDTH (f)
 		       + FRAME_TOP_MARGIN_HEIGHT (f)),
 		      width, flash_height);
-      XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+      x_flash_region (f, gc,
 		      flash_left,
 		      (height - flash_height
 		       - FRAME_INTERNAL_BORDER_WIDTH (f)
@@ -11602,7 +11655,7 @@ XTflash (struct frame *f)
     }
   else
     /* If it is short, flash it all.  */
-    XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+    x_flash_region (f, gc,
 		    flash_left, FRAME_INTERNAL_BORDER_WIDTH (f),
 		    width, height - 2 * FRAME_INTERNAL_BORDER_WIDTH (f));
 
@@ -11642,12 +11695,12 @@ XTflash (struct frame *f)
   /* If window is tall, flash top and bottom line.  */
   if (height > 3 * FRAME_LINE_HEIGHT (f))
     {
-      XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+      x_flash_region (f, gc,
 		      flash_left,
 		      (FRAME_INTERNAL_BORDER_WIDTH (f)
 		       + FRAME_TOP_MARGIN_HEIGHT (f)),
 		      width, flash_height);
-      XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+      x_flash_region (f, gc,
 		      flash_left,
 		      (height - flash_height
 		       - FRAME_INTERNAL_BORDER_WIDTH (f)
@@ -11656,7 +11709,7 @@ XTflash (struct frame *f)
     }
   else
     /* If it is short, flash it all.  */
-    XFillRectangle (FRAME_X_DISPLAY (f), FRAME_X_WINDOW (f), gc,
+    x_flash_region (f, gc,
 		    flash_left, FRAME_INTERNAL_BORDER_WIDTH (f),
 		    width, height - 2 * FRAME_INTERNAL_BORDER_WIDTH (f));
 
@@ -19899,6 +19952,15 @@ handle_one_xevent (struct x_display_info *dpyinfo,
 #endif
 	    }
 
+#ifdef HAVE_GFX_GL
+	  if (gfx_frame_gpu_p (f))
+	    {
+	      if (event->xexpose.count == 0)
+		gl_expose_frame (f);
+	      break;
+	    }
+#endif
+
           if (!FRAME_GARBAGED_P (f))
             {
 #if defined USE_X_TOOLKIT && defined USE_TOOLKIT_SCROLL_BARS
@@ -26931,6 +26993,9 @@ x_connection_closed (Display *dpy, const char *error_message, bool ioerror)
 	 delete_keyboard_wait_descriptor, so do that here.  */
       if (dpyinfo->connection >= 0)
 	delete_keyboard_wait_descriptor (dpyinfo->connection);
+#ifdef HAVE_GFX_GL
+      gl_display_closed (dpyinfo);
+#endif
       xg_display_close (dpy);
       dpyinfo->connection = -1;
 #else
@@ -32214,6 +32279,9 @@ x_delete_terminal (struct terminal *terminal)
   /* Normally, the display is available...  */
   if (dpyinfo->display)
     {
+#ifdef HAVE_GFX_GL
+      gl_display_closed (dpyinfo);
+#endif
       XSetCloseDownMode (dpyinfo->display, DestroyAll);
 
       /* Delete the scratch cursor GC, should it exist.  */

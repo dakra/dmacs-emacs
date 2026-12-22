@@ -1780,6 +1780,9 @@ extern void x_clear_errors (Display *);
 extern void x_set_window_size (struct frame *, bool, int, int);
 extern void x_set_window_size_and_position (struct frame *, int, int);
 extern void x_set_last_user_time_from_lisp (struct x_display_info *, Time);
+#if defined HAVE_XSYNC && defined HAVE_GTK3
+extern void xg_finish_frame_sync (struct frame *);
+#endif
 extern void x_make_frame_visible (struct frame *);
 extern void x_make_frame_invisible (struct frame *);
 extern void x_iconify_frame (struct frame *);

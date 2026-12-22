@@ -60,6 +60,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "window.h"
 #include "keyboard.h"
 #include "atimer.h"
+#ifdef HAVE_GFX_GL
+#include "gfxdrv.h"
+#include "glterm.h"
+#endif
 #include "buffer.h"
 #include "font.h"
 #include "xsettings.h"
@@ -1014,6 +1018,11 @@ pgtk_set_parent_frame (struct frame *f, Lisp_Object new_value,
 	  if (FRAME_DISPLAY_INFO (f) != FRAME_DISPLAY_INFO (p))
 	    error ("Cross display reparent");
 	}
+
+#ifdef HAVE_GFX_GL
+      /* The new toplevel is not prepared for OpenGL.  */
+      gl_disable_frame (f);
+#endif
 
       GtkWidget *fixed = FRAME_GTK_WIDGET (f);
 
@@ -3857,6 +3866,11 @@ recover_from_visible_bell (struct atimer *timer)
 
   if (FRAME_X_OUTPUT (f)->atimer_visible_bell != NULL)
     FRAME_X_OUTPUT (f)->atimer_visible_bell = NULL;
+
+#ifdef HAVE_GFX_GL
+  if (gfx_frame_gpu_p (f))
+    gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
+#endif
 }
 
 /* Invert the middle quarter of the frame for .15 sec.  */
@@ -3869,12 +3883,26 @@ pgtk_flash (struct frame *f)
   int width, height, flash_height, flash_left, flash_right;
   struct timespec delay;
 
-  if (!FRAME_CR_CONTEXT (f))
+#ifdef HAVE_GFX_GL
+  bool gpu = gfx_frame_gpu_p (f);
+#else
+  bool gpu = false;
+#endif
+  if (!gpu && !FRAME_CR_CONTEXT (f))
     return;
 
   block_input ();
 
-  surface_orig = FRAME_CR_SURFACE (f);
+  surface_orig = gpu ? NULL : FRAME_CR_SURFACE (f);
+#ifdef HAVE_GFX_GL
+  if (gpu)
+    surface_orig = gl_capture_frame (f);
+  if (!surface_orig)
+    {
+      unblock_input ();
+      return;
+    }
+#endif
 
   width = FRAME_CR_SURFACE_DESIRED_WIDTH (f);
   height = FRAME_CR_SURFACE_DESIRED_HEIGHT (f);
@@ -3887,6 +3915,8 @@ pgtk_flash (struct frame *f)
   cairo_rectangle (cr, 0, 0, width, height);
   cairo_clip (cr);
   cairo_paint (cr);
+  if (gpu)
+    cairo_surface_destroy (surface_orig);
 
   cairo_set_source_rgb (cr, 1, 1, 1);
   cairo_set_operator (cr, CAIRO_OPERATOR_DIFFERENCE);
@@ -3946,6 +3976,8 @@ pgtk_flash (struct frame *f)
   FRAME_X_OUTPUT (f)->atimer_visible_bell
     = start_atimer (ATIMER_RELATIVE, delay, recover_from_visible_bell, f);
 
+  if (gpu)
+    gtk_widget_queue_draw (FRAME_GTK_WIDGET (f));
 
   cairo_destroy (cr);
   unblock_input ();
@@ -4624,6 +4656,9 @@ pgtk_delete_terminal (struct terminal *terminal)
   /* Normally, the display is available...  */
   if (dpyinfo->gdpy)
     {
+#ifdef HAVE_GFX_GL
+      gl_display_closed (dpyinfo);
+#endif
       image_destroy_all_bitmaps (dpyinfo);
 
       g_clear_object (&dpyinfo->xg_cursor);
@@ -5154,6 +5189,11 @@ pgtk_handle_draw (GtkWidget *widget, cairo_t *cr, gpointer *data)
     {
       cairo_surface_t *src = NULL;
       f = pgtk_any_window_to_frame (win);
+#ifdef HAVE_GFX_GL
+      if (f != NULL && FRAME_X_OUTPUT (f)->cr_surface_visible_bell == NULL
+	  && gl_paint_widget (f, cr))
+	return FALSE;
+#endif
       if (f != NULL)
 	{
 	  src = FRAME_X_OUTPUT (f)->cr_surface_visible_bell;
@@ -7514,6 +7554,14 @@ pgtk_clear_area (struct frame *f, int x, int y, int width, int height)
 {
   cairo_t *cr;
 
+#ifdef HAVE_GFX_GL
+  if (gfx_frame_gpu_p (f))
+    {
+      gl_clear_area (f, x, y, width, height);
+      return;
+    }
+#endif
+
   eassert (width > 0 && height > 0);
 
   cr = pgtk_begin_cr_clip (f);
@@ -7712,6 +7760,16 @@ pgtk_set_cr_source_with_color (struct frame *f, unsigned long color,
 void
 pgtk_cr_draw_frame (cairo_t * cr, struct frame *f)
 {
+#ifdef HAVE_GFX_GL
+  cairo_surface_t *capture = gl_capture_frame (f);
+  if (capture)
+    {
+      cairo_set_source_surface (cr, capture, 0, 0);
+      cairo_paint (cr);
+      cairo_surface_destroy (capture);
+      return;
+    }
+#endif
   cairo_set_source_surface (cr, FRAME_CR_SURFACE (f), 0, 0);
   cairo_paint (cr);
 }
@@ -7803,8 +7861,14 @@ pgtk_cr_export_frames (Lisp_Object frames, cairo_surface_type_t surface_type)
     {
       cairo_t *saved_cr = FRAME_CR_CONTEXT (f);
       FRAME_CR_CONTEXT (f) = cr;
+#ifdef HAVE_GFX_GL
+      gfx_suspended = true;
+#endif
       pgtk_clear_area (f, 0, 0, width, height);
       expose_frame (f, 0, 0, width, height);
+#ifdef HAVE_GFX_GL
+      gfx_suspended = false;
+#endif
       FRAME_CR_CONTEXT (f) = saved_cr;
 
       if (NILP (frames))
