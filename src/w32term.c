@@ -697,7 +697,7 @@ w32_draw_vertical_window_border (struct window *w, int x, int y0, int y1)
   r.left = x;
   r.right = x + 1;
   r.top = y0;
-  r.bottom = y1;
+  r.bottom = y1 + 1;
 
   hdc = get_frame_dc (f);
   face = FACE_FROM_ID_OR_NULL (f, VERTICAL_BORDER_FACE_ID);
