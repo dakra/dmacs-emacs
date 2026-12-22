@@ -538,4 +538,12 @@ literals (Bug#20852)."
       (should (eq (nth 3 (car form)) 'c))
       (should (eql (cdr form) (length source))))))
 
+(ert-deftest lread-test-get-load-suffixes-types ()
+  "Suffixes that are not strings signal an error."
+  (let ((load-file-rep-suffixes (list 42)))
+    (should-error (get-load-suffixes) :type 'wrong-type-argument))
+  (let ((load-file-rep-suffixes (list ".gz" ""))
+        (load-suffixes (list 42)))
+    (should-error (get-load-suffixes) :type 'wrong-type-argument)))
+
 ;;; lread-tests.el ends here

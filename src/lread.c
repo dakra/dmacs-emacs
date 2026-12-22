@@ -941,9 +941,11 @@ This uses the variables `load-suffixes' and `load-file-rep-suffixes'.  */)
     {
       Lisp_Object exts = Vload_file_rep_suffixes;
       Lisp_Object suffix = XCAR (suffixes);
+      CHECK_STRING (suffix);
       FOR_EACH_TAIL (exts)
 	{
 	  Lisp_Object ext = XCAR (exts);
+	  CHECK_STRING (ext);
 #ifdef HAVE_MODULES
 	  if (SCHARS (ext) > 0
 	      && (suffix_p (suffix, MODULES_SUFFIX)
