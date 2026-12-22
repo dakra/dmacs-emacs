@@ -1912,6 +1912,7 @@ determines whether case is significant or ignored.  */)
 
 struct context;
 static void set_bit (unsigned char *, OFFSET);
+static void clear_bit (unsigned char *, OFFSET);
 static bool bit_is_set (const unsigned char *, OFFSET);
 static bool buffer_chars_equal (struct context *, OFFSET, OFFSET);
 static bool compareseq_early_abort (struct context *);
@@ -2258,11 +2259,233 @@ a buffer or a string.  But this is deprecated.  */)
   return Qt;
 }
 
+/* Move the changes in a sequence so that they start and end at places
+   that make sense to a reader, and merge changes that touch then.
+
+   CHARS and SIZE are the sequence, CHANGED its bit vector of changes
+   and OTHER_CHANGED that of the other sequence, whose size is
+   OTHER_SIZE.  A change can move by one when the element that it gains
+   at one end equals the one that it loses at the other.  Move each
+   change forward as far as it goes, or to the last place where the
+   other sequence has a change too.  This is 'shift_boundaries' of
+   src/analyze.c in GNU Diffutils.  */
+
+static void
+shift_changes (int const *chars, ptrdiff_t size, unsigned char *changed,
+	       unsigned char const *other_changed, ptrdiff_t other_size)
+{
+  /* I is a place in this sequence.  J is the one in the other sequence
+     that has as many unchanged elements before it, behind any changes
+     there.  */
+  ptrdiff_t i = 0, j = 0;
+
+  while (true)
+    {
+      /* Find the next run of changes, from START to I.  */
+      while (i < size && !bit_is_set (changed, i))
+	{
+	  while (j < other_size && bit_is_set (other_changed, j))
+	    j++;
+	  i++;
+	  j++;
+	}
+      if (i == size)
+	break;
+      ptrdiff_t start = i;
+      while (i < size && bit_is_set (changed, i))
+	i++;
+      while (j < other_size && bit_is_set (other_changed, j))
+	j++;
+
+      ptrdiff_t length, corresponding;
+      do
+	{
+	  length = i - start;
+
+	  /* Move back, and merge with changes before.  */
+	  while (start > 0 && chars[start - 1] == chars[i - 1])
+	    {
+	      set_bit (changed, --start);
+	      clear_bit (changed, --i);
+	      while (start > 0 && bit_is_set (changed, start - 1))
+		start--;
+	      j--;
+	      while (j > 0 && bit_is_set (other_changed, j))
+		j--;
+	    }
+
+	  /* The end of the run at the last place where the other sequence
+	     has a change as well, or SIZE if there is none.  */
+	  corresponding = (j > 0 && bit_is_set (other_changed, j - 1)
+			   ? i : size);
+
+	  /* Move forward, and merge with changes after.  */
+	  while (i < size && chars[start] == chars[i])
+	    {
+	      clear_bit (changed, start++);
+	      set_bit (changed, i++);
+	      while (i < size && bit_is_set (changed, i))
+		i++;
+	      j++;
+	      while (j < other_size && bit_is_set (other_changed, j))
+		{
+		  corresponding = i;
+		  j++;
+		}
+	    }
+	}
+      while (length != i - start);
+
+      while (corresponding < i)
+	{
+	  set_bit (changed, --start);
+	  clear_bit (changed, --i);
+	  j--;
+	  while (j > 0 && bit_is_set (other_changed, j))
+	    j--;
+	}
+    }
+}
+
+/* Find the elements of the sequence CHARS that the other sequence has too,
+   i.e. those whose value in SEEN is 3.  Store them in COMMON and their
+   places in PLACES, and return their number.  Mark all others in CHANGED,
+   the bit vector of changes.  SIZE is the size of the sequence.  */
+
+static ptrdiff_t
+find_common (int const *chars, ptrdiff_t size, unsigned char const *seen,
+	     int *common, ptrdiff_t *places, unsigned char *changed)
+{
+  ptrdiff_t n = 0;
+  for (ptrdiff_t i = 0; i < size; i++)
+    if (seen[chars[i]] == 3)
+      {
+	common[n] = chars[i];
+	places[n++] = i;
+      }
+    else
+      set_bit (changed, i);
+  return n;
+}
+
+DEFUN ("internal--string-diff", Finternal__string_diff,
+       Sinternal__string_diff, 2, 2, 0,
+       doc: /* Return the differences between the strings A and B.
+The value is a list with an element (A-BEG A-END B-BEG B-END) for each
+place where A and B differ, in increasing order: B has the characters
+from B-BEG to B-END where A has those from A-BEG to A-END.  Either of
+the two ranges can be empty.  The indices start at zero.
+
+The differences cover as few characters as possible, unless more than
+some 4000 characters are deleted and as many inserted, or the sizes of A
+and B differ by more than some 30000.  Text properties are ignored.  */)
+  (Lisp_Object a, Lisp_Object b)
+{
+  CHECK_STRING (a);
+  CHECK_STRING (b);
+
+  ptrdiff_t size_a = SCHARS (a), size_b = SCHARS (b);
+  ptrdiff_t diags = size_a + size_b + 3;
+  ptrdiff_t del_bytes = size_a / CHAR_BIT + 1;
+  ptrdiff_t ins_bytes = size_b / CHAR_BIT + 1;
+  ptrdiff_t *diag_vectors, *places_a;
+  int *chars_a;
+  USE_SAFE_ALLOCA;
+  SAFE_NALLOCA (diag_vectors, 2, diags);
+  SAFE_NALLOCA (places_a, 1, diags);
+  SAFE_NALLOCA (chars_a, 2, diags);
+  unsigned char *deletions = SAFE_ALLOCA (2 * (del_bytes + ins_bytes));
+  memset (deletions, 0, 2 * (del_bytes + ins_bytes));
+  unsigned char *insertions = deletions + del_bytes;
+
+  int *chars_b = chars_a + size_a;
+  int max_char = 0;
+  for (ptrdiff_t i = 0, i_byte = 0; i < size_a; )
+    {
+      int *p = chars_a + i;
+      *p = fetch_string_char_as_multibyte_advance (a, &i, &i_byte);
+      max_char = max (max_char, *p);
+    }
+  for (ptrdiff_t i = 0, i_byte = 0; i < size_b; )
+    {
+      int *p = chars_b + i;
+      *p = fetch_string_char_as_multibyte_advance (b, &i, &i_byte);
+      max_char = max (max_char, *p);
+    }
+
+  /* Characters that only one of the strings has always differ.  Compare
+     the strings without them, which is much faster for unlike strings.  */
+  unsigned char *seen = SAFE_ALLOCA (max_char + 1);
+  memset (seen, 0, max_char + 1);
+  for (ptrdiff_t i = 0; i < size_a; i++)
+    seen[chars_a[i]] |= 1;
+  for (ptrdiff_t i = 0; i < size_b; i++)
+    seen[chars_b[i]] |= 2;
+  int *common_a = chars_a + diags;
+  int *common_b = common_a + size_a;
+  ptrdiff_t *places_b = places_a + size_a;
+  ptrdiff_t n_a = find_common (chars_a, size_a, seen,
+			       common_a, places_a, deletions);
+  ptrdiff_t n_b = find_common (chars_b, size_b, seen,
+			       common_b, places_b, insertions);
+
+  /* If N characters are deleted and N + |N_A - N_B| inserted, or the
+     other way round, the search for the least differences takes
+     N + |N_A - N_B| / 2 rounds.  Limit both parts, so that very large
+     strings take seconds rather than minutes.  */
+  ptrdiff_t too_expensive = 4096 + min (eabs (n_a - n_b) / 2, 16384);
+
+  struct context ctx = {
+    .chars_a = common_a,
+    .chars_b = common_b,
+    .deletions = insertions + ins_bytes,
+    .insertions = insertions + ins_bytes + del_bytes,
+    .fdiag = diag_vectors + n_b + 1,
+    .bdiag = diag_vectors + diags + n_b + 1,
+    .too_expensive = too_expensive,
+    .time_limit = make_timespec (0, -1),
+  };
+  compareseq (0, n_a, 0, n_b, false, &ctx);
+  for (ptrdiff_t i = 0; i < n_a; i++)
+    if (bit_is_set (ctx.deletions, i))
+      set_bit (deletions, places_a[i]);
+  for (ptrdiff_t i = 0; i < n_b; i++)
+    if (bit_is_set (ctx.insertions, i))
+      set_bit (insertions, places_b[i]);
+  shift_changes (chars_a, size_a, deletions, insertions, size_b);
+  shift_changes (chars_b, size_b, insertions, deletions, size_a);
+
+  Lisp_Object result = Qnil;
+  ptrdiff_t i = size_a, j = size_b;
+  while (i > 0 || j > 0)
+    {
+      ptrdiff_t end_a = i, end_b = j;
+      while (i > 0 && bit_is_set (deletions, i - 1))
+	i--;
+      while (j > 0 && bit_is_set (insertions, j - 1))
+	j--;
+      if (i < end_a || j < end_b)
+	result = Fcons (list4i (i, end_a, j, end_b), result);
+      i--;
+      j--;
+    }
+
+  SAFE_FREE ();
+  return result;
+}
+
 static void
 set_bit (unsigned char *a, ptrdiff_t i)
 {
   eassume (0 <= i);
   a[i / CHAR_BIT] |= (1 << (i % CHAR_BIT));
+}
+
+static void
+clear_bit (unsigned char *a, ptrdiff_t i)
+{
+  eassume (0 <= i);
+  a[i / CHAR_BIT] &= ~(1 << (i % CHAR_BIT));
 }
 
 static bool
@@ -5037,6 +5260,7 @@ know how to get the kernel version on the underlying OS.  */);
   defsubr (&Sinsert_buffer_substring);
   defsubr (&Scompare_buffer_substrings);
   defsubr (&Sreplace_region_contents);
+  defsubr (&Sinternal__string_diff);
   defsubr (&Ssubst_char_in_region);
   defsubr (&Stranslate_region_internal);
   defsubr (&Sdelete_region);
