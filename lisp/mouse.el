@@ -1638,11 +1638,12 @@ command alters the kill ring or not."
   (select-window (posn-window (event-start click)))
   (let ((beg (or mouse-shift-adjust-point (posn-point (event-start click))))
         (end
-         (if (eq (posn-window (event-end click)) (selected-window))
-             (posn-point (event-end click))
-           ;; If the mouse ends up in any other window or on the menu
-           ;; bar, use `window-point' of selected window (Bug#23707).
-           (window-point)))
+         (or (and (eq (posn-window (event-end click)) (selected-window))
+                  (posn-point (event-end click)))
+             ;; If the mouse ends up in any other window, on the menu bar
+             ;; or on the mode line, use `window-point' of selected window
+             ;; (Bug#23707).
+             (window-point)))
         (click-count (event-click-count click)))
     (let ((drag-start (terminal-parameter nil 'mouse-drag-start)))
       (when (and drag-start (not mouse-shift-adjust-point))
