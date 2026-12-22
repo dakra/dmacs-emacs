@@ -721,7 +721,7 @@ scan_for_column (ptrdiff_t *endpos, EMACS_INT *goalcol,
       int c;
 
       /* Occasionally we may need to skip invisible text.  */
-      while (scan == next_boundary)
+      while (scan >= next_boundary)
 	{
 	  ptrdiff_t old_scan = scan;
 	  /* This updates NEXT_BOUNDARY to the next place
@@ -1409,7 +1409,7 @@ compute_motion (ptrdiff_t from, ptrdiff_t frombyte, EMACS_INT fromvpos,
     {
       rarely_quit (++quit_count);
 
-      while (pos == next_boundary)
+      while (pos >= next_boundary)
 	{
 	  ptrdiff_t pos_here = pos;
 	  ptrdiff_t newpos;

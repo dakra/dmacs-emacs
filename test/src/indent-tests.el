@@ -491,4 +491,29 @@ take much longer than a search for the end of the `invisible' property."
           '(1000 100000))))
     (should (< (cadr times) (* 20 (car times))))))
 
+(ert-deftest indent-tests-composition-over-boundary ()
+  "Invisible text is recognized after a composition.
+The composition spans the position where the scan would next look for
+invisible text."
+  (dolist (compose '(nil t))
+    (with-temp-buffer
+      (setq-local truncate-lines t)
+      ;; Because of the face, the next check is due 100 characters ahead.
+      (insert (make-string 99 ?x) (if compose "abc" "a") (make-string 20 ?y)
+              (make-string 20 ?h) "END\n")
+      (when compose
+        (compose-region 100 103 ?a))
+      (put-text-property 10 20 'face 'bold)
+      (let ((end (- (point-max) 4)))
+        (put-text-property (- end 20) end 'invisible t)
+        (set-window-buffer (selected-window) (current-buffer))
+        (goto-char end)
+        (should (= (current-column) 120))
+        (goto-char 1)
+        (should (= (move-to-column 122) 122))
+        (should (= (point) (+ end 2)))
+        (should (= (nth 1 (compute-motion 1 '(0 . 0) end '(1000 . 0)
+                                          1000 nil (selected-window)))
+                   120))))))
+
 ;;; indent-tests.el ends here
