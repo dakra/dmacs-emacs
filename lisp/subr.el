@@ -6534,7 +6534,7 @@ only list member.  This means that if text exists with non-t
 invisibility values, that text will become visible."
   (setq buffer-invisibility-spec
         (if (consp buffer-invisibility-spec)
-	    (delete element buffer-invisibility-spec)
+	    (remove element buffer-invisibility-spec)
           (list t))))
 
 ;;;; Syntax tables.
