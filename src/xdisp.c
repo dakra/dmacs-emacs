@@ -2650,6 +2650,9 @@ get_glyph_string_clip_rects (struct glyph_string *s, NativeRectangle *rects, int
       Emacs_Rectangle *rs = rects;
 #endif
       int i = 0, row_y = WINDOW_TO_FRAME_PIXEL_Y (s->w, s->row->y);
+      /* The bottom of the whole row, including the part above the
+	 window.  R ends at the bottom of the window.  */
+      int row_bottom_y = row_y + s->row->height;
 
       if (s->for_overlaps & OVERLAPS_PRED)
 	{
@@ -2666,11 +2669,11 @@ get_glyph_string_clip_rects (struct glyph_string *s, NativeRectangle *rects, int
       if (s->for_overlaps & OVERLAPS_SUCC)
 	{
 	  rs[i] = r;
-	  if (r.y < row_y + s->row->visible_height)
+	  if (r.y < row_bottom_y)
 	    {
-	      if (r.y + (int) r.height > row_y + s->row->visible_height)
+	      if (r.y + (int) r.height > row_bottom_y)
 		{
-		  rs[i].y = row_y + s->row->visible_height;
+		  rs[i].y = row_bottom_y;
 		  rs[i].height = r.y + (int) r.height - rs[i].y;
 		}
 	      else
