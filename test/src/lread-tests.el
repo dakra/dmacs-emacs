@@ -26,6 +26,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'ert-x)
 
 (ert-deftest lread-char-number ()
@@ -510,5 +511,31 @@ literals (Bug#20852)."
   (should-error (read-positioning-symbols (make-marker)))
   (let ((marker (with-temp-buffer (insert "foo") (point-min-marker))))
     (should-error (read marker))))
+
+(ert-deftest lread-test-nested-read ()
+  "Test calling the reader from Lisp that runs while reading."
+  (let ((source "(#1=(a b) \"cd\" #1#)")
+        (inner "(#2=(q) #2# \"xy\")")
+        (index 0))
+    (let ((form (read (lambda (&optional char)
+                        (if char
+                            (setq index (1- index))
+                          (should (equal (car (read-from-string inner))
+                                         '((q) (q) "xy")))
+                          (prog1 (aref source index)
+                            (setq index (1+ index))))))))
+      (should (equal form '((a b) "cd" (a b))))
+      (should (eq (car form) (nth 2 form)))))
+  ;; The first use of a character name can load a file.
+  (dolist (source '("(#1=(a) \"\\N{LATIN SMALL LETTER B}\" #1# c)"
+                    "(#1=(a) ?\\N{LATIN SMALL LETTER B} #1# c)"))
+    (let ((form (cl-letf (((symbol-function 'char-from-name)
+                           (lambda (&rest _)
+                             (read "(#1=(x) y #1# (z))")
+                             ?b)))
+                  (read-from-string source))))
+      (should (eq (nth 0 (car form)) (nth 2 (car form))))
+      (should (eq (nth 3 (car form)) 'c))
+      (should (eql (cdr form) (length source))))))
 
 ;;; lread-tests.el ends here
