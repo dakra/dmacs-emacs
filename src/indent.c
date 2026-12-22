@@ -1206,7 +1206,7 @@ display.  */)
       c = FETCH_CHAR (prev_bpos);
       if (c == '\t' && prev_col < goal && prev_bpos < PT_BYTE)
 	{
-	  ptrdiff_t goal_pt, goal_pt_byte;
+	  ptrdiff_t goal_pt;
 
 	  /* Insert spaces in front of the tab to reach GOAL.  Do this
 	     first so that a marker at the end of the tab gets
@@ -1217,9 +1217,8 @@ display.  */)
 	  /* Now delete the tab, and indent to COL.  */
 	  del_range (PT, PT + 1);
 	  goal_pt = PT;
-	  goal_pt_byte = PT_BYTE;
 	  Findent_to (make_fixnum (col), Qnil);
-	  SET_PT_BOTH (goal_pt, goal_pt_byte);
+	  SET_PT (clip_to_bounds (BEGV, goal_pt, ZV));
 
 	  /* Set the last_known... vars consistently.  */
 	  col = goal;

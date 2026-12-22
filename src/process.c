@@ -6408,12 +6408,10 @@ read_process_output (Lisp_Object proc, int channel)
 static void
 read_process_output_before_insert (struct Lisp_Process *p, Lisp_Object *old_read_only,
 				   ptrdiff_t *old_begv, ptrdiff_t *old_zv,
-				   ptrdiff_t *before, ptrdiff_t *before_byte,
-				   ptrdiff_t *opoint, ptrdiff_t *opoint_byte)
+				   ptrdiff_t *before, ptrdiff_t *opoint)
 {
   Fset_buffer (p->buffer);
   *opoint = PT;
-  *opoint_byte = PT_BYTE;
   *old_read_only = BVAR (current_buffer, read_only);
   *old_begv = BEGV;
   *old_zv = ZV;
@@ -6427,7 +6425,6 @@ read_process_output_before_insert (struct Lisp_Process *p, Lisp_Object *old_read
   else
     SET_PT_BOTH (ZV, ZV_BYTE);
   *before = PT;
-  *before_byte = PT_BYTE;
 
   /* If the output marker is outside of the visible region, save
      the restriction and widen.  */
@@ -6438,10 +6435,14 @@ read_process_output_before_insert (struct Lisp_Process *p, Lisp_Object *old_read
 static void
 read_process_output_after_insert (struct Lisp_Process *p, Lisp_Object *old_read_only,
 				  ptrdiff_t old_begv, ptrdiff_t old_zv,
-				  ptrdiff_t before, ptrdiff_t before_byte,
-				  ptrdiff_t opoint, ptrdiff_t opoint_byte)
+				  ptrdiff_t before, ptrdiff_t opoint,
+				  struct buffer *output_buffer)
 {
   struct buffer *b;
+
+  /* The change hooks can have killed the buffer.  */
+  if (current_buffer != output_buffer)
+    return;
 
   /* Make sure the process marker's position is valid when the
      process buffer is changed in the signal_after_change above.
@@ -6457,21 +6458,22 @@ read_process_output_after_insert (struct Lisp_Process *p, Lisp_Object *old_read_
   /* Make sure opoint and the old restrictions
      float ahead of any new text just as point would.  */
   if (opoint >= before)
-    {
-      opoint += PT - before;
-      opoint_byte += PT_BYTE - before_byte;
-    }
+    opoint += PT - before;
   if (old_begv > before)
     old_begv += PT - before;
   if (old_zv >= before)
     old_zv += PT - before;
+
+  /* The change hooks can have deleted text.  */
+  old_begv = clip_to_bounds (BEG, old_begv, Z);
+  old_zv = clip_to_bounds (old_begv, old_zv, Z);
 
   /* If the restriction isn't what it should be, set it.  */
   if (old_begv != BEGV || old_zv != ZV)
     Fnarrow_to_region (make_fixnum (old_begv), make_fixnum (old_zv));
 
   bset_read_only (current_buffer, *old_read_only);
-  SET_PT_BOTH (opoint, opoint_byte);
+  SET_PT (clip_to_bounds (BEGV, opoint, ZV));
 }
 
 static void
@@ -6526,12 +6528,11 @@ read_and_insert_process_output (struct Lisp_Process *p, char *buf,
 
   Lisp_Object old_read_only;
   ptrdiff_t old_begv, old_zv;
-  ptrdiff_t before, before_byte;
-  ptrdiff_t opoint, opoint_byte;
+  ptrdiff_t before, opoint;
 
   read_process_output_before_insert (p, &old_read_only, &old_begv, &old_zv,
-				     &before, &before_byte, &opoint,
-				     &opoint_byte);
+				     &before, &opoint);
+  struct buffer *output_buffer = current_buffer;
 
   /* Adapted from call_process.  */
   prepare_to_modify_buffer (PT, PT, NULL);
@@ -6572,7 +6573,7 @@ read_and_insert_process_output (struct Lisp_Process *p, char *buf,
     }
 
   read_process_output_after_insert (p, &old_read_only, old_begv, old_zv,
-				    before, before_byte, opoint, opoint_byte);
+				    before, opoint, output_buffer);
 }
 
 static void
@@ -6661,11 +6662,11 @@ Otherwise it discards the output.  */)
     {
       Lisp_Object old_read_only;
       ptrdiff_t old_begv, old_zv;
-      ptrdiff_t before, before_byte;
-      ptrdiff_t opoint, opoint_byte;
+      ptrdiff_t before, opoint;
 
       read_process_output_before_insert (p, &old_read_only, &old_begv, &old_zv,
-					 &before, &before_byte, &opoint, &opoint_byte);
+					 &before, &opoint);
+      struct buffer *output_buffer = current_buffer;
 
       /* Adjust the multibyteness of TEXT to that of the buffer.  */
       if (NILP (BVAR (current_buffer, enable_multibyte_characters))
@@ -6679,7 +6680,7 @@ Otherwise it discards the output.  */)
 					 SCHARS (text), SBYTES (text), 0);
 
       read_process_output_after_insert (p, &old_read_only, old_begv, old_zv,
-					before, before_byte, opoint, opoint_byte);
+					before, opoint, output_buffer);
     }
   return Qnil;
 }

@@ -4156,6 +4156,7 @@ by calling `format-decode', which see.  */)
   ptrdiff_t same_at_end = ZV_BYTE;
   /* SAME_AT_END_CHARPOS counts characters, because
      restore_window_points needs the old character count.  */
+  ptrdiff_t same_at_start_charpos = BEGV;
   ptrdiff_t same_at_end_charpos = ZV;
 
   /* The size reported by fstat, or -1 if the file was not found or its
@@ -4640,7 +4641,6 @@ by calling `format-decode', which see.  */)
 
       if (! giveup_match_end)
 	{
-	  ptrdiff_t temp;
           specpdl_ref this_count = SPECPDL_INDEX ();
 
 	  /* We win!  We can handle REPLACE the optimized way.  */
@@ -4659,6 +4659,7 @@ by calling `format-decode', which see.  */)
 		   && ! CHAR_HEAD_P (FETCH_BYTE (same_at_end)))
 	      same_at_end++;
 
+	  same_at_start_charpos = BYTE_TO_CHAR (same_at_start);
 	  same_at_end_charpos = BYTE_TO_CHAR (same_at_end);
 
 	  /* Arrange to read only the nonmatching middle part of the file.  */
@@ -4681,8 +4682,7 @@ by calling `format-decode', which see.  */)
             specbind (Qbuffer_file_name, Qnil);
 	  del_range_byte (same_at_start, same_at_end);
 	  /* Insert from the file at the proper position.  */
-	  temp = BYTE_TO_CHAR (same_at_start);
-	  SET_PT_BOTH (temp, same_at_start);
+	  SET_PT (clip_to_bounds (BEGV, same_at_start_charpos, ZV));
           unbind_to (this_count, Qnil);
 
 	  /* If display currently starts at beginning of line,
@@ -4707,7 +4707,7 @@ by calling `format-decode', which see.  */)
        && !BASE_EQ (replace, Qunbound))
       && ! replace_handled && BEGV < ZV)
     {
-      ptrdiff_t same_at_start_charpos;
+      ptrdiff_t conversion_start;
       ptrdiff_t inserted_chars;
       ptrdiff_t bufpos;
       unsigned char *decoded;
@@ -4835,6 +4835,7 @@ by calling `format-decode', which see.  */)
 	       && ! CHAR_HEAD_P (FETCH_BYTE (same_at_end)))
 	  same_at_end++;
 
+      same_at_start_charpos = BYTE_TO_CHAR (same_at_start);
       same_at_end_charpos = BYTE_TO_CHAR (same_at_end);
 
       /* If display currently starts at beginning of line,
@@ -4850,35 +4851,27 @@ by calling `format-decode', which see.  */)
       if (!NILP (visit) && BEG == BEGV && Z == ZV)
         /* See previous specbind for the reason behind this.  */
         specbind (Qbuffer_file_name, Qnil);
-      if (same_at_end != same_at_start)
-	{
-	  del_range_byte (same_at_start, same_at_end);
-	  temp = GPT;
-	  eassert (same_at_start == GPT_BYTE);
-	  same_at_start = GPT_BYTE;
-	}
-      else
-	{
-	  temp = same_at_end_charpos;
-	}
-      /* Insert from the file at the proper position.  */
-      SET_PT_BOTH (temp, same_at_start);
-      same_at_start_charpos
+      conversion_start
 	= buf_bytepos_to_charpos (XBUFFER (conversion_buffer),
 				  same_at_start - BEGV_BYTE
 				  + BUF_BEG_BYTE (XBUFFER (conversion_buffer)));
-      eassert (same_at_start_charpos == temp - (BEGV - BEG));
+      eassert (conversion_start == same_at_start_charpos - (BEGV - BEG));
       inserted_chars
 	= (buf_bytepos_to_charpos (XBUFFER (conversion_buffer),
 				   same_at_start + inserted - BEGV_BYTE
 				  + BUF_BEG_BYTE (XBUFFER (conversion_buffer)))
-	   - same_at_start_charpos);
+	   - conversion_start);
+      if (same_at_end != same_at_start)
+	del_range_byte (same_at_start, same_at_end);
+      /* Insert from the file at the proper position.  */
+      SET_PT (clip_to_bounds (BEGV, same_at_start_charpos, ZV));
+      temp = PT;
       insert_from_buffer (XBUFFER (conversion_buffer),
-			  same_at_start_charpos, inserted_chars, 0);
+			  conversion_start, inserted_chars, 0);
       /* Set `inserted' to the number of inserted characters.  */
-      inserted = PT - temp;
+      inserted = inserted_chars;
       /* Set point before the inserted characters.  */
-      SET_PT_BOTH (temp, same_at_start);
+      SET_PT (clip_to_bounds (BEGV, temp, ZV));
 
       unbind_to (this_count, Qnil);
 
@@ -5042,13 +5035,11 @@ by calling `format-decode', which see.  */)
       /* The coding system is not yet decided.  Decide it by an
 	 optimized method for handling `coding:' tag.
 
-	 Note that we can get here only if the buffer was empty
-	 before the insertion.  */
-      eassert (Z == BEG);
-
+	 Note that we can get here only if the buffer was empty before
+	 the insertion, or if a change hook has inserted text.  */
       if (!NILP (Vcoding_system_for_read))
 	coding_system = Vcoding_system_for_read;
-      else
+      else if (Z == BEG)
 	{
 	  /* Since we are sure that the current buffer was empty
 	     before the insertion, we can toggle
@@ -5164,8 +5155,7 @@ by calling `format-decode', which see.  */)
 
   if (inserted > 0)
     restore_window_points (window_markers, inserted,
-			   BYTE_TO_CHAR (same_at_start),
-			   same_at_end_charpos);
+			   same_at_start_charpos, same_at_end_charpos);
 
   if (!NILP (visit))
     {

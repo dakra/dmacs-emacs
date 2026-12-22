@@ -4101,6 +4101,49 @@ This produces the URL variant of base 64 encoding defined in RFC 4648.  */)
   return base64_encode_region_1 (beg, end, false, NILP(no_pad), true);
 }
 
+/* Replace the text between BEG and END in the current buffer by TEXT,
+   which has CHARS characters and BYTES bytes.  Move point to the start
+   of the text if it is in the old text, else leave it where it is.  */
+
+static void
+replace_with_converted_text (ptrdiff_t beg, ptrdiff_t end, char *text,
+			     ptrdiff_t chars, ptrdiff_t bytes)
+{
+  /* The change hooks can move point and change the text, so keep the
+     places of point and of the old text in markers.  */
+  Lisp_Object old_pt = build_marker (current_buffer, PT, PT_BYTE);
+  Lisp_Object old_beg = Fcopy_marker (make_fixnum (beg), Qt);
+  Lisp_Object old_end = Fcopy_marker (make_fixnum (end), Qnil);
+  bool inside = beg < PT && PT < end;
+
+  /* Insert first in order to preserve markers.  */
+  if (chars > 0)
+    {
+      ptrdiff_t to = beg;
+      prepare_to_modify_range (&beg, &to);
+      TEMP_SET_PT (beg);
+      insert_1_both (text, chars, bytes, 0, 0, 0);
+      if (inside)
+	set_marker_both (old_pt, Qnil, beg, CHAR_TO_BYTE (beg));
+      signal_after_change (beg, 0, chars);
+      update_compositions (beg, beg + chars, CHECK_BORDER);
+    }
+  beg = marker_position (old_beg);
+  end = max (beg, marker_position (old_end));
+  ptrdiff_t pt = marker_position (old_pt);
+  /* The undo list records the markers in the deleted text; keep these
+     ones out of it.  */
+  if (beg < pt && pt <= end)
+    set_marker_both (old_pt, Qnil, beg, CHAR_TO_BYTE (beg));
+  detach_marker (old_beg);
+  detach_marker (old_end);
+  del_range (beg, end);
+  /* This signals an error if a hook has killed the buffer.  */
+  pt = marker_position (old_pt);
+  detach_marker (old_pt);
+  SET_PT (clip_to_bounds (BEGV, pt, ZV));
+}
+
 static Lisp_Object
 base64_encode_region_1 (Lisp_Object beg, Lisp_Object end, bool line_break,
 			bool pad, bool base64url)
@@ -4108,7 +4151,6 @@ base64_encode_region_1 (Lisp_Object beg, Lisp_Object end, bool line_break,
   char *encoded;
   ptrdiff_t allength, length;
   ptrdiff_t ibeg, iend, encoded_length;
-  ptrdiff_t old_pos = PT;
   USE_SAFE_ALLOCA;
 
   validate_region (&beg, &end);
@@ -4139,20 +4181,9 @@ base64_encode_region_1 (Lisp_Object beg, Lisp_Object end, bool line_break,
       error ("Multibyte character in data for base64 encoding");
     }
 
-  /* Now we have encoded the region, so we insert the new contents
-     and delete the old.  (Insert first in order to preserve markers.)  */
-  SET_PT_BOTH (XFIXNAT (beg), ibeg);
-  insert (encoded, encoded_length);
+  replace_with_converted_text (XFIXNAT (beg), XFIXNAT (end),
+			       encoded, encoded_length, encoded_length);
   SAFE_FREE ();
-  del_range_byte (ibeg + encoded_length, iend + encoded_length);
-
-  /* If point was outside of the region, restore it exactly; else just
-     move to the beginning of the region.  */
-  if (old_pos >= XFIXNAT (end))
-    old_pos += encoded_length - (XFIXNAT (end) - XFIXNAT (beg));
-  else if (old_pos > XFIXNAT (beg))
-    old_pos = XFIXNAT (beg);
-  SET_PT (old_pos);
 
   /* We return the length of the encoded text. */
   return make_fixnum (encoded_length);
@@ -4344,7 +4375,6 @@ are ignored instead of signaling an error.  */)
 {
   ptrdiff_t ibeg, iend, length, allength;
   char *decoded;
-  ptrdiff_t old_pos = PT;
   ptrdiff_t decoded_length;
   ptrdiff_t inserted_chars;
   bool multibyte = !NILP (BVAR (current_buffer, enable_multibyte_characters));
@@ -4377,24 +4407,9 @@ are ignored instead of signaling an error.  */)
       error ("Invalid base64 data");
     }
 
-  /* Now we have decoded the region, so we insert the new contents
-     and delete the old.  (Insert first in order to preserve markers.)  */
-  TEMP_SET_PT_BOTH (XFIXNAT (beg), ibeg);
-  insert_1_both (decoded, inserted_chars, decoded_length, 0, 1, 0);
-  signal_after_change (XFIXNAT (beg), 0, inserted_chars);
+  replace_with_converted_text (XFIXNAT (beg), XFIXNAT (end),
+			       decoded, inserted_chars, decoded_length);
   SAFE_FREE ();
-
-  /* Delete the original text.  */
-  del_range_both (PT, PT_BYTE, XFIXNAT (end) + inserted_chars,
-		  iend + decoded_length, 1);
-
-  /* If point was outside of the region, restore it exactly; else just
-     move to the beginning of the region.  */
-  if (old_pos >= XFIXNAT (end))
-    old_pos += inserted_chars - (XFIXNAT (end) - XFIXNAT (beg));
-  else if (old_pos > XFIXNAT (beg))
-    old_pos = XFIXNAT (beg);
-  SET_PT (old_pos > ZV ? ZV : old_pos);
 
   return make_fixnum (inserted_chars);
 }
