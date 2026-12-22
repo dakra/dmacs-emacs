@@ -8452,7 +8452,8 @@ and `current-column' to be able to ignore invisible text."
       (if (> (current-column) normal-column)
 	  ;; We have made some progress towards the desired column.
 	  ;; See if we can make any further progress.
-	  (line-move-to-column (+ (current-column) (- col normal-column)))
+	  (line-move-to-column (min most-positive-fixnum
+				    (+ (current-column) (- col normal-column))))
 	;; Otherwise, go to the place we originally found
 	;; and move back over invisible text.
 	;; that will get us to the same place on the screen
