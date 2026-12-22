@@ -814,4 +814,52 @@ the previews are those of `replacement-only'."
     (goto-char (point-min))
     (should (= (count-matches "^$") 4))))
 
+(ert-deftest replace-tests-copy-matching-lines ()
+  "`copy-matching-lines' makes one kill of all the lines."
+  (with-temp-buffer
+    (insert "foo 1\nbar\nfoo 2 foo\nbar\nfoo 3")
+    (let* ((kill-ring (list "old"))
+           (kill-ring-yank-pointer kill-ring)
+           (last-command 'ignore)
+           (cuts nil)
+           (interprogram-paste-function nil)
+           (interprogram-cut-function (lambda (text) (push text cuts))))
+      (should (= (copy-matching-lines "foo" (point-min) (point-max)) 3))
+      (should (equal kill-ring '("foo 1\nfoo 2 foo\nfoo 3" "old")))
+      (should (equal cuts '("foo 1\nfoo 2 foo\nfoo 3")))
+      (should (= (copy-matching-lines "none" (point-min) (point-max)) 0))
+      (should (length= kill-ring 2))
+      ;; After a kill, the lines are added to it.
+      (setq last-command 'kill-region)
+      (should (= (copy-matching-lines "bar" (point-min) (point-max)) 2))
+      (should (equal kill-ring '("foo 1\nfoo 2 foo\nfoo 3bar\nbar\n" "old"))))))
+
+(ert-deftest replace-tests-kill-matching-lines ()
+  "`kill-matching-lines' makes one kill of all the lines."
+  (with-temp-buffer
+    (insert "foo 1\nbar\nfoo 2 foo\nbar\nfoo 3")
+    (let* ((kill-ring (list "old"))
+           (kill-ring-yank-pointer kill-ring)
+           (last-command 'ignore)
+           (this-command 'ignore)
+           (cuts nil)
+           (interprogram-paste-function nil)
+           (interprogram-cut-function (lambda (text) (push text cuts))))
+      (should (= (kill-matching-lines "foo" (point-min) (point-max)) 3))
+      (should (equal (buffer-string) "bar\nbar\n"))
+      (should (equal kill-ring '("foo 1\nfoo 2 foo\nfoo 3" "old")))
+      (should (equal cuts '("foo 1\nfoo 2 foo\nfoo 3")))
+      (should (eq this-command 'kill-region))
+      ;; An error keeps what was killed before it.
+      (erase-buffer)
+      (insert (concat "a 1\nb\n" (propertize "a 2\n" 'read-only t) "a 3\n"))
+      (should-error (kill-matching-lines "a" (point-min) (point-max))
+                    :type 'text-read-only)
+      (should (equal (buffer-string) "b\na 2\na 3\n"))
+      (should (equal (car kill-ring) "a 1\na 2\n"))
+      (let ((kill-read-only-ok t))
+        (should (= (kill-matching-lines "a" (point-min) (point-max)) 2)))
+      (should (equal (buffer-string) "b\na 2\n"))
+      (should (equal (car kill-ring) "a 2\na 3\n")))))
+
 ;;; replace-tests.el ends here
