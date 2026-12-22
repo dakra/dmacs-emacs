@@ -6041,6 +6041,10 @@ write_row (struct frame *f, int vpos, bool updating_menu_p)
 			 || CHAR_GLYPH_PADDING_P (nbody[j])))
 		++j;
 
+	      /* Output wide characters as a whole.  */
+	      while (i > 0 && CHAR_GLYPH_PADDING_P (nbody[i]))
+		--i;
+
 	      /* Output this run of non-matching chars.  */
 	      cursor_to (f, vpos, i);
 	      write_glyphs (f, nbody + i, j - i);
@@ -6096,6 +6100,12 @@ write_row (struct frame *f, int vpos, bool updating_menu_p)
       while (np1 + begmatch < nend && CHAR_GLYPH_SPACE_P (f, np1[begmatch]))
 	++begmatch;
     }
+
+  /* A wide character must be output as a whole.  The old row can have
+     its first half only, e.g. next to a menu.  */
+  while (begmatch > 0 && nsp + begmatch < nlen
+	 && CHAR_GLYPH_PADDING_P (nbody[nsp + begmatch]))
+    --begmatch;
 
   /* Avoid doing insert/delete char
      just cause number of leading spaces differs
