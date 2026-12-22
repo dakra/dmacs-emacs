@@ -4842,7 +4842,6 @@ ring.  */)
       memcpy (start1_addr + len2_byte + len_mid_byte, temp, len1_byte);
     }
   SAFE_FREE ();
-
   if (len1 != len2)
     /* Restore intervals of the mid.  */
     {
@@ -4872,7 +4871,15 @@ ring.  */)
 	 transposed regions might include multibyte sequences which
 	 make some original byte positions of the markers invalid.  */
       adjust_markers_bytepos (start1, start1_byte, end2, end2_byte, 0);
+      if (start1 < PT && PT < end2)
+	{
+	  ptrdiff_t opoint = PT;
+	  TEMP_SET_PT_BOTH (start1, start1_byte);
+	  TEMP_SET_PT (opoint);
+	}
     }
+  /* The cached position can be in the transposed text.  */
+  clear_charpos_cache (current_buffer);
 
 #ifdef HAVE_TREE_SITTER
   treesit_record_change (start1_byte, end2_byte, end2_byte,
