@@ -2172,6 +2172,8 @@ a buffer or a string.  But this is deprecated.  */)
 
   Fundo_boundary ();
   bool modification_hooks_inhibited = false;
+  ptrdiff_t i = size_a;
+  ptrdiff_t j = size_b;
 
   /* We are going to make a lot of small modifications, and having the
      modification hooks called for each of them will slow us down.
@@ -2180,13 +2182,26 @@ a buffer or a string.  But this is deprecated.  */)
      modification hooks, because then they don't want that.  */
   if (!inhibit_modification_hooks)
     {
-      prepare_to_modify_buffer (min_a, min_a + size_a, NULL);
+      modiff_count modiff_a = BUF_CHARS_MODIFF (a);
+      modiff_count modiff_b = BUF_CHARS_MODIFF (b);
+      ptrdiff_t max_a = min_a + size_a;
+      prepare_to_modify_range (&min_a, &max_a);
       specbind (Qinhibit_modification_hooks, Qt);
       modification_hooks_inhibited = true;
+      if (BUF_CHARS_MODIFF (a) != modiff_a || BUF_CHARS_MODIFF (b) != modiff_b
+	  || max_a - min_a != size_a)
+	{
+	  /* The hooks have changed the text that was compared, so replace
+	     all of it.  */
+	  size_a = max_a - min_a;
+	  Lisp_Object whole = CALLN (Fvector, source_buffer,
+				     make_fixnum (min_b),
+				     make_fixnum (min_b + size_b));
+	  replace_range (min_a, max_a, whole, true, inh, false);
+	  i = j = -1;
+	}
     }
 
-  ptrdiff_t i = size_a;
-  ptrdiff_t j = size_b;
   Lisp_Object src = CALLN (Fvector, source_buffer, Qnil, Qnil);
   /* Walk backwards through the lists of changes.  This was also
      cargo-culted from src/analyze.c in GNU Diffutils.  Because we
@@ -2291,13 +2306,13 @@ compareseq_early_abort (struct context *ctx)
 static void
 subst_char_in_region_unwind (Lisp_Object arg)
 {
-  bset_undo_list (current_buffer, arg);
+  bset_undo_list (XBUFFER (XCAR (arg)), XCDR (arg));
 }
 
 static void
 subst_char_in_region_unwind_1 (Lisp_Object arg)
 {
-  bset_filename (current_buffer, arg);
+  bset_filename (XBUFFER (XCAR (arg)), XCDR (arg));
 }
 
 DEFUN ("subst-char-in-region", Fsubst_char_in_region,
@@ -2338,6 +2353,9 @@ Both characters must have the same length of multi-byte form.  */)
  restart:
 
   validate_region (&start, &end);
+  if (changed)
+    /* The change hooks can have moved the first match.  */
+    invalidate_buffer_caches (current_buffer, XFIXNUM (start), XFIXNUM (end));
   CHECK_CHARACTER (fromchar);
   CHECK_CHARACTER (tochar);
   fromc = XFIXNAT (fromchar);
@@ -2367,12 +2385,13 @@ Both characters must have the same length of multi-byte form.  */)
      Also inhibit locking the file.  */
   if (!changed && !NILP (noundo))
     {
+      Lisp_Object buffer = Fcurrent_buffer ();
       record_unwind_protect (subst_char_in_region_unwind,
-			     BVAR (current_buffer, undo_list));
+			     Fcons (buffer, BVAR (current_buffer, undo_list)));
       bset_undo_list (current_buffer, Qt);
       /* Don't do file-locking.  */
       record_unwind_protect (subst_char_in_region_unwind_1,
-			     BVAR (current_buffer, filename));
+			     Fcons (buffer, BVAR (current_buffer, filename)));
       bset_filename (current_buffer, Qnil);
     }
 
@@ -2541,14 +2560,39 @@ It returns the number of characters changed.  */)
     error ("Not a translation table");
 
   ptrdiff_t pos = XFIXNUM (start);
-  ptrdiff_t pos_byte = CHAR_TO_BYTE (pos);
   ptrdiff_t end_pos = XFIXNUM (end);
   modify_text (pos, end_pos);
+  ptrdiff_t pos_byte = CHAR_TO_BYTE (pos);
+  struct buffer *buffer = current_buffer;
+  modiff_count modiff = CHARS_MODIFF;
+  bool hooks_run = false;
 
   ptrdiff_t characters_changed = 0;
 
   while (pos < end_pos)
     {
+      if (hooks_run)
+	{
+	  /* The change hooks can have killed the buffer or changed its
+	     text.  */
+	  hooks_run = false;
+	  if (current_buffer != buffer)
+	    break;
+	  bool new_multibyte
+	    = !NILP (BVAR (buffer, enable_multibyte_characters));
+	  if (CHARS_MODIFF != modiff || multibyte != new_multibyte
+	      || pos < BEGV || ZV < end_pos)
+	    {
+	      multibyte = new_multibyte;
+	      modiff = CHARS_MODIFF;
+	      pos = max (pos, BEGV);
+	      end_pos = min (end_pos, ZV);
+	      if (pos >= end_pos)
+		break;
+	      pos_byte = CHAR_TO_BYTE (pos);
+	    }
+	}
+
       unsigned char *p = BYTE_POS_ADDR (pos_byte);
       unsigned char *str UNINIT;
       unsigned char buf[MAX_MULTIBYTE_LENGTH];
@@ -2633,10 +2677,13 @@ It returns the number of characters changed.  */)
 					     start_linecol);
 #endif
 		  record_change (pos, 1);
+		  /* The change hooks can have filled the caches.  */
+		  if (oc == '\n' || nc == '\n')
+		    invalidate_buffer_caches (current_buffer,
+					      min (XFIXNUM (start), pos),
+					      pos + 1);
 		  while (str_len-- > 0)
 		    *p++ = *str++;
-		  signal_after_change (pos, 1, 1);
-		  update_compositions (pos, pos + 1, CHECK_BORDER);
 
 #ifdef HAVE_TREE_SITTER
 		  /* In the previous branch, replace_range notifies
@@ -2647,8 +2694,11 @@ It returns the number of characters changed.  */)
 					 pos_byte + len, start_linecol,
 					 old_end_linecol, pos + 1);
 #endif
+		  signal_after_change (pos, 1, 1);
+		  update_compositions (pos, pos + 1, CHECK_BORDER);
 		}
 	      characters_changed++;
+	      hooks_run = true;
 	    }
 	  else if (nc < 0)
 	    {
@@ -2677,6 +2727,7 @@ It returns the number of characters changed.  */)
 	      pos += SCHARS (string);
 	      characters_changed += SCHARS (string);
 	      end_pos += SCHARS (string) - len;
+	      hooks_run = true;
 	      continue;
 	    }
 	}
@@ -4588,7 +4639,6 @@ ring.  */)
   end1 = XFIXNAT (endr1);
   start2 = XFIXNAT (startr2);
   end2 = XFIXNAT (endr2);
-  gap = GPT;
 
   /* Swap the regions if they're reversed.  We do not swap the
      corresponding Lisp objects as well, since we reference these only
@@ -4612,6 +4662,10 @@ ring.  */)
   else if ((start1 == end1 || start2 == end2) && end1 == start2)
     return Qnil;
 
+  /* Run the before-change-functions *before* we move the gap.  They can
+     change the text.  */
+  modify_text (start1, end2);
+  gap = GPT;
   start1_byte = CHAR_TO_BYTE (start1);
   end2_byte = CHAR_TO_BYTE (end2);
 
@@ -4623,9 +4677,6 @@ ring.  */)
     = treesit_linecol_maybe (end2, end2_byte,
 			     BUF_TS_LINECOL_POINT (current_buffer));
 #endif
-
-  /* Run the before-change-functions *before* we move the gap.  */
-  modify_text (start1, end2);
 
   /* It must be pointed out that the really studly thing to do would
      be not to move the gap at all, but to leave it in place and work
@@ -4799,9 +4850,6 @@ ring.  */)
   graft_intervals_into_buffer (tmp_interval2, start1,
                                len2, current_buffer, 0);
 
-  update_compositions (start1, start1 + len2, CHECK_BORDER);
-  update_compositions (end2 - len1, end2, CHECK_BORDER);
-
   /* When doing multiple transpositions, it might be nice
      to optimize this.  Perhaps the markers in any one buffer
      should be organized in some sorted data tree.  */
@@ -4828,6 +4876,8 @@ ring.  */)
 #endif
 
   signal_after_change (start1, end2 - start1, end2 - start1);
+  update_compositions (start1, start1 + len2, CHECK_BORDER);
+  update_compositions (end2 - len1, end2, CHECK_BORDER);
   return Qnil;
 }
 

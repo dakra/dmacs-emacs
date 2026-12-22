@@ -2757,7 +2757,9 @@ since only regular expressions have distinguished subexpressions.  */)
 
   /* Put point back where it was in the text, if possible.  */
   TEMP_SET_PT (clip_to_bounds (BEGV, opoint + (opoint <= 0 ? ZV : 0), ZV));
-  /* Now move point "officially" to the end of the inserted replacement.  */
+  /* Now move point "officially" to the end of the inserted replacement.
+     The change hooks can have deleted that text.  */
+  newpoint = clip_to_bounds (BEGV, newpoint, ZV);
   move_if_not_intangible (newpoint);
 
   update_compositions (sub_start, newpoint, CHECK_BORDER);
