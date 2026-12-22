@@ -125,16 +125,13 @@ https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)."
 			  (cdr event))))
 	   ((equal ev-where down-where) vec)
            (t
-	    (let ((drag (if (symbolp ev-where)
-			    0		;FIXME: Why?!?
-			  (list (intern (replace-regexp-in-string
-					 "\\`\\([ACMHSs]-\\)*" "\\&drag-"
-					 (symbol-name ev-command) t))
-				down-data ev-data))))
+	    (let ((drag (list (intern (replace-regexp-in-string
+				       "\\`\\([ACMHSs]-\\)*" "\\&drag-"
+				       (symbol-name ev-command) t))
+			      down-data ev-data)))
 	      ;; Without an `event-kind', a drag that starts on a mode line
 	      ;; or a window border is taken for one in the text area.
-	      (when (consp drag)
-		(put (car drag) 'event-kind 'mouse-click))
+	      (put (car drag) 'event-kind 'mouse-click)
 	      (if (null track-mouse)
 		  (vector drag)
 		(push drag unread-command-events)
