@@ -516,4 +516,42 @@ invisible text."
                                           1000 nil (selected-window)))
                    120))))))
 
+(ert-deftest indent-tests-current-column-after-display-change ()
+  "`current-column' follows the variables that change the display."
+  (with-temp-buffer
+    (insert "\tx")
+    (should (= (current-column) 9))
+    (setq tab-width 4)
+    (should (= (current-column) 5)))
+  (with-temp-buffer
+    (insert "\1x")
+    (should (= (current-column) 3))
+    (setq ctl-arrow nil)
+    (should (= (current-column) 5)))
+  (with-temp-buffer
+    (let ((table (make-display-table)))
+      (insert "ax")
+      (should (= (current-column) 2))
+      (aset table ?a (vector ?1 ?2 ?3))
+      (setq buffer-display-table table)
+      (should (= (current-column) 4))))
+  (with-temp-buffer
+    (insert (propertize "abc" 'invisible 'foo) "x")
+    (setq buffer-invisibility-spec '(foo))
+    (should (= (current-column) 1))
+    (setq buffer-invisibility-spec nil)
+    (should (= (current-column) 4))
+    (setq buffer-invisibility-spec (list 'bar 'foo))
+    (should (= (current-column) 1))
+    (remove-from-invisibility-spec 'foo)
+    (should (= (current-column) 4)))
+  (with-temp-buffer
+    (insert "abcx")
+    (should (= (current-column) 4))
+    (let ((overlay (make-overlay 1 4)))
+      (overlay-put overlay 'invisible t)
+      (should (= (current-column) 1))
+      (delete-overlay overlay)
+      (should (= (current-column) 4)))))
+
 ;;; indent-tests.el ends here

@@ -50,6 +50,15 @@ ptrdiff_t last_known_column_point;
 
 static modiff_count last_known_column_modified;
 
+/* Value of OVERLAY_MODIFF when current_column was called.  */
+
+static modiff_count last_known_column_overlay_modified;
+
+/* The variables that the value depends on, see column_settings.  */
+
+enum { COLUMN_SETTINGS = 6 };
+static Lisp_Object last_known_column_settings[COLUMN_SETTINGS];
+
 static ptrdiff_t current_column_1 (void);
 static ptrdiff_t position_indentation (ptrdiff_t);
 
@@ -340,6 +349,52 @@ display.  */)
   return temp;
 }
 
+/* Store in SETTINGS the variables of the current buffer that determine
+   how its text is displayed.  */
+
+static void
+column_settings (Lisp_Object settings[COLUMN_SETTINGS])
+{
+  struct Lisp_Char_Table *dp = buffer_display_table ();
+
+  settings[0] = BVAR (current_buffer, tab_width);
+  settings[1] = BVAR (current_buffer, ctl_arrow);
+  settings[2] = BVAR (current_buffer, selective_display);
+  settings[3] = BVAR (current_buffer, invisibility_spec);
+  settings[4] = dp ? make_lisp_ptr (dp, Lisp_Vectorlike) : Qnil;
+  settings[5] = column_ignore_props ? Qt : Qnil;
+}
+
+/* Record COL as the horizontal position of point.  */
+
+static void
+record_current_column (ptrdiff_t col)
+{
+  last_known_column = col;
+  last_known_column_point = PT;
+  last_known_column_modified = MODIFF;
+  last_known_column_overlay_modified = OVERLAY_MODIFF;
+  column_settings (last_known_column_settings);
+}
+
+/* Return true if the recorded horizontal position is that of point.  */
+
+static bool
+current_column_recorded_p (void)
+{
+  if (PT != last_known_column_point
+      || MODIFF != last_known_column_modified
+      || OVERLAY_MODIFF != last_known_column_overlay_modified)
+    return false;
+
+  Lisp_Object settings[COLUMN_SETTINGS];
+  column_settings (settings);
+  for (int i = 0; i < COLUMN_SETTINGS; i++)
+    if (!BASE_EQ (settings[i], last_known_column_settings[i]))
+      return false;
+  return true;
+}
+
 /* Cancel any recorded value of the horizontal position.  */
 
 void
@@ -360,8 +415,7 @@ current_column (void)
   bool ctl_arrow = !NILP (BVAR (current_buffer, ctl_arrow));
   struct Lisp_Char_Table *dp = column_ignore_props ? NULL : buffer_display_table ();
 
-  if (PT == last_known_column_point
-      && MODIFF == last_known_column_modified)
+  if (current_column_recorded_p ())
     return last_known_column;
 
   ptrdiff_t line_beg = find_newline (PT, PT_BYTE, BEGV, BEGV_BYTE, -1,
@@ -481,9 +535,7 @@ current_column (void)
       col += post_tab;
     }
 
-  last_known_column = col;
-  last_known_column_point = PT;
-  last_known_column_modified = MODIFF;
+  record_current_column (col);
 
   return col;
 }
@@ -878,9 +930,7 @@ scan_for_column (ptrdiff_t *endpos, EMACS_INT *goalcol,
     }
  endloop:
 
-  last_known_column = col;
-  last_known_column_point = PT;
-  last_known_column_modified = MODIFF;
+  record_current_column (col);
 
   if (goalcol)
     *goalcol = col;
@@ -1031,9 +1081,7 @@ The return value is the column where the insertion ends.  */)
   XSETFASTINT (column, mincol - fromcol);
   Finsert_char (make_fixnum (' '), column, Qt);
 
-  last_known_column = mincol;
-  last_known_column_point = PT;
-  last_known_column_modified = MODIFF;
+  record_current_column (mincol);
 
   XSETINT (column, mincol);
   return column;
@@ -1229,9 +1277,7 @@ display.  */)
   if (col < goal && EQ (force, Qt))
     Findent_to (make_fixnum (col = goal), Qnil);
 
-  last_known_column = col;
-  last_known_column_point = PT;
-  last_known_column_modified = MODIFF;
+  record_current_column (col);
 
   return make_fixnum (col);
 }
@@ -2647,6 +2693,12 @@ buffer, whether or not it is currently displayed in some window.  */)
 void
 syms_of_indent (void)
 {
+  for (int i = 0; i < COLUMN_SETTINGS; i++)
+    {
+      last_known_column_settings[i] = Qnil;
+      staticpro (&last_known_column_settings[i]);
+    }
+
   DEFVAR_BOOL ("indent-tabs-mode", indent_tabs_mode,
 	       doc: /* Indentation can insert tabs if this is non-nil.  */);
   indent_tabs_mode = 1;
