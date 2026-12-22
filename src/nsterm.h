@@ -686,6 +686,8 @@ enum ns_return_frame_mode
                          fg: (unsigned long)fg bg: (unsigned long)bg
                reverseBytes: (BOOL)reverse;
 - (instancetype)initForXPMWithDepth: (int)depth width: (int)width height: (int)height;
+- (instancetype)initWithARGB: (const uint32_t *)data
+		       width: (int)width height: (int)height;
 - (void)setPixmapData;
 - (unsigned long)getPixelAtX: (int)x Y: (int)y;
 - (void)setPixelAtX: (int)x Y: (int)y toRed: (unsigned char)r
@@ -1215,7 +1217,8 @@ extern void ns_image_set_smoothing (void *img, bool smooth);
 extern unsigned long ns_get_pixel (void *img, int x, int y);
 extern void ns_put_pixel (void *img, int x, int y, unsigned long argb);
 extern void ns_set_alpha (void *img, int x, int y, unsigned char a);
-extern void *ns_image_reset (void *img, int width, int height);
+extern void *ns_image_reset (void *img, const uint32_t *data,
+			     int width, int height);
 
 extern int ns_display_pixel_height (struct ns_display_info *);
 extern int ns_display_pixel_width (struct ns_display_info *);

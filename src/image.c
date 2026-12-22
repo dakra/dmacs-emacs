@@ -5857,12 +5857,9 @@ canvas_prepare_for_display (struct frame *f, struct image *img)
       image_destroy_x_image (ximg);
     }
 #elif defined HAVE_NS
-  /* NS: Recreates and fills the pixmap.  This is a workaround, ideally
-     we'd like to recache the NSImage instead.  */
-  img->pixmap = ns_image_reset(img->pixmap, width, height);
-  for (int y = 0; y < height; ++y)
-    for (int x = 0; x < width; ++x)
-      PUT_PIXEL (img->pixmap, x, y, src[y * width + x]);
+  /* NS: Recreates the pixmap.  This is a workaround, ideally we'd like
+     to recache the NSImage instead.  */
+  img->pixmap = ns_image_reset (img->pixmap, src, width, height);
 #else
   /* Platform independent canvas reloading.  Less efficient, since it
      recreates images and pixmaps.  */

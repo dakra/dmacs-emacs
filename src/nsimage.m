@@ -256,14 +256,17 @@ ns_set_alpha (void *img, int x, int y, unsigned char a)
   [(EmacsImage *)img setAlphaAtX: x Y: y to: a];
 }
 
-/* Replace IMG with a new, zero-filled image of size WIDTH x HEIGHT.
-   The transform and smoothing settings stored by image_set_transform
-   are carried over to the new image.  */
+/* Replace IMG with a new image of the WIDTH x HEIGHT pixels at DATA,
+   which are in ARGB32 format.  As in ns_put_pixel, an alpha of zero
+   makes a pixel opaque.  The transform and smoothing settings stored by
+   image_set_transform are carried over to the new image.  */
 void *
-ns_image_reset (void *img, int width, int height)
+ns_image_reset (void *img, const uint32_t *data, int width, int height)
 {
   EmacsImage *old = (EmacsImage *) img;
-  EmacsImage *fresh = ns_image_for_XPM (width, height, 32);
+  EmacsImage *fresh = [[EmacsImage alloc] initWithARGB: data
+						 width: width
+						height: height];
 
   if (old != nil && fresh != nil)
     {
@@ -448,6 +451,38 @@ ns_image_size_in_bytes (void *img)
   [bmRep getBitmapDataPlanes: pixmapData];
   for (i =0; i<4; i++)
     memset (pixmapData[i], 0, width*height);
+  [self addRepresentation: bmRep];
+  return self;
+}
+
+
+/* Create an image of the WIDTH x HEIGHT pixels at DATA in ARGB32 format.
+   The samples of the bitmap are interleaved: AppKit has to interleave
+   the planes of a planar bitmap each time it draws one.  */
+- (instancetype)initWithARGB: (const uint32_t *)data
+		       width: (int)width height: (int)height
+{
+  [self initWithSize: NSMakeSize (width, height)];
+
+  bmRep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes: NULL
+				    pixelsWide: width pixelsHigh: height
+				    bitsPerSample: 8 samplesPerPixel: 4
+				    hasAlpha: YES isPlanar: NO
+				    colorSpaceName: COLORSPACE_NAME
+				    bytesPerRow: 4 * width bitsPerPixel: 32];
+
+  unsigned char *dst = [bmRep bitmapData];
+  if (dst)
+    for (ptrdiff_t i = 0; i < (ptrdiff_t) width * height; i++)
+      {
+	uint32_t argb = data[i];
+	unsigned char alpha = argb >> 24;
+	dst[4 * i] = argb >> 16;
+	dst[4 * i + 1] = argb >> 8;
+	dst[4 * i + 2] = argb;
+	dst[4 * i + 3] = alpha ? alpha : 0xFF;
+      }
+
   [self addRepresentation: bmRep];
   return self;
 }
