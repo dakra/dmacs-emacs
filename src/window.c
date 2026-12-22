@@ -6502,7 +6502,21 @@ window_scroll_pixel_based (Lisp_Object window, int n, bool whole, bool noerror)
 	     looking at an image that is taller that the window height.  */
 	  while (start_pos == IT_CHARPOS (it)
 		 && start_pos > BEGV)
-	    move_it_by_lines (&it, -1);
+	    {
+	      int prev_vpos = it.vpos;
+	      struct display_pos prev = it.current;
+
+	      move_it_by_lines (&it, -1);
+	      /* There is no earlier line to move to if all the text
+		 before START_POS is invisible.  */
+	      if (it.vpos >= prev_vpos
+		  || (start_pos == IT_CHARPOS (it)
+		      && (it.current.overlay_string_index
+			  == prev.overlay_string_index)
+		      && (IT_STRING_CHARPOS (it)
+			  == CHARPOS (prev.string_pos))))
+		break;
+	    }
 	}
       else if (dy > 0)
 	{
