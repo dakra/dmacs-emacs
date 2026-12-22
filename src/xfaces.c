@@ -2444,60 +2444,41 @@ face_inherited_attr (struct window *w, struct frame *f,
   return attr_val;
 }
 
-/* Chase the chain of inheritance for FACE on frame F, and return
-   non-zero if FACE inherits from its CHILD face, directly or
-   indirectly.  FACE is either a symbol or a list of face symbols, which
-   are two forms of values for the :inherit attribute of a face.  CHILD
-   must be a face symbol.  */
+/* Chase the chain of inheritance for FACE on frame F, and return true
+   if FACE is or inherits from its CHILD face, directly or indirectly,
+   or if the chain already has a cycle.  FACE is a value of the :inherit
+   attribute of a face, normally a symbol or a list of face symbols.
+   CHILD must be a face symbol.  NAMED_MERGE_POINTS are the faces on the
+   way to FACE.  */
 static bool
-face_inheritance_cycle (struct frame *f, Lisp_Object face, Lisp_Object child)
+face_inheritance_cycle (struct frame *f, Lisp_Object face, Lisp_Object child,
+			struct named_merge_point *named_merge_points)
 {
-  Lisp_Object face_attrs[LFACE_VECTOR_SIZE];
-  Lisp_Object parent_face;
-  bool ok, cycle_found = false;
-
   eassert (SYMBOLP (child));
   if (CONSP (face))
     {
-      Lisp_Object tail;
-      for (tail = face; CONSP (tail); tail = XCDR (tail))
-	{
-	  Lisp_Object member_face = XCAR (tail);
-	  ok = get_lface_attributes (NULL, f, member_face, face_attrs,
-				     false, NULL);
-	  if (!ok)
-	    break;
-	  parent_face = face_attrs[LFACE_INHERIT_INDEX];
-	  if (EQ (parent_face, member_face)
-	      || EQ (parent_face, child))
-	    cycle_found = true;
-	  else if (!NILP (parent_face)
-		   && !UNSPECIFIEDP (parent_face)
-		   && !IGNORE_DEFFACE_P (parent_face)
-		   && !RESET_P (parent_face))
-	    cycle_found = face_inheritance_cycle (f, parent_face, child);
-	  if (cycle_found)
-	    break;
-	}
-    }
-  else if (SYMBOLP (face))
-    {
-      ok = get_lface_attributes (NULL, f, face, face_attrs, false, NULL);
-      if (ok)
-	{
-	  parent_face = face_attrs[LFACE_INHERIT_INDEX];
-	  if (EQ (parent_face, face)
-	      || EQ (parent_face, child))
-	    cycle_found = true;
-	  else if (!NILP (parent_face)
-		   && !UNSPECIFIEDP (parent_face)
-		   && !IGNORE_DEFFACE_P (parent_face)
-		   && !RESET_P (parent_face))
-	    cycle_found = face_inheritance_cycle (f, parent_face, child);
-	}
+      FOR_EACH_TAIL_SAFE (face)
+	if (SYMBOLP (XCAR (face))
+	    && face_inheritance_cycle (f, XCAR (face), child,
+				       named_merge_points))
+	  return true;
+      return false;
     }
 
-  return cycle_found;
+  if (!SYMBOLP (face) || NILP (face) || UNSPECIFIEDP (face)
+      || IGNORE_DEFFACE_P (face) || RESET_P (face))
+    return false;
+
+  struct named_merge_point merge_point;
+  Lisp_Object face_attrs[LFACE_VECTOR_SIZE];
+  face = resolve_face_name (face, false);
+  return (EQ (face, child)
+	  || !push_named_merge_point (&merge_point, face,
+				      NAMED_MERGE_POINT_NORMAL,
+				      &named_merge_points)
+	  || (get_lface_attributes (NULL, f, face, face_attrs, false, NULL)
+	      && face_inheritance_cycle (f, face_attrs[LFACE_INHERIT_INDEX],
+					 child, named_merge_points)));
 }
 
 /* Merge the named face FACE_NAME on frame F, into the vector of face
@@ -3857,14 +3838,11 @@ FRAME 0 means change the face on all frames, and change the default
     }
   else if (EQ (attr, QCinherit))
     {
-      Lisp_Object tail;
-      if (SYMBOLP (value))
-	tail = Qnil;
-      else
-	for (tail = value; CONSP (tail); tail = XCDR (tail))
-	  if (!SYMBOLP (XCAR (tail)))
-	    break;
-      if (EQ (value, face) || face_inheritance_cycle (f, value, face))
+      Lisp_Object tail = SYMBOLP (value) ? Qnil : value;
+      FOR_EACH_TAIL (tail)
+	if (!SYMBOLP (XCAR (tail)))
+	  break;
+      if (face_inheritance_cycle (f, value, face, NULL))
 	signal_error ("Face inheritance results in inheritance cycle", value);
       else if (NILP (tail))
 	{
