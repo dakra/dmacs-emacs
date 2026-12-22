@@ -2232,16 +2232,16 @@ though when run from an idle timer with a delay of zero seconds.  */)
   row = (!NILP (first)
 	 ? MATRIX_ROW (w->current_matrix,
 		       check_integer_range (first, 0,
-					    w->current_matrix->nrows))
+					    w->current_matrix->nrows - 1))
 	 : NILP (body)
 	 ? MATRIX_ROW (w->current_matrix, 0)
 	 : MATRIX_FIRST_TEXT_ROW (w->current_matrix));
   end_row = (!NILP (last)
 	     ? MATRIX_ROW (w->current_matrix,
 			   check_integer_range (last, 0,
-						w->current_matrix->nrows))
+						w->current_matrix->nrows - 1))
 	     : NILP (body)
-	     ? MATRIX_ROW (w->current_matrix, w->current_matrix->nrows)
+	     ? MATRIX_ROW (w->current_matrix, w->current_matrix->nrows - 1)
 	     : MATRIX_BOTTOM_TEXT_ROW (w->current_matrix, w));
 
   while (row <= end_row && row->enabled_p
