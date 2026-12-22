@@ -11702,6 +11702,44 @@ move_it_by_lines (struct it *it, ptrdiff_t dvpos)
     }
 }
 
+/* Move IT from the beginning of a line, or from the text after the
+   invisible text there, to the start of the last screen line before that
+   line.  Return false, without moving IT, if there is no such line.  */
+
+bool
+move_it_to_line_before (struct it *it)
+{
+  struct text_pos pos = it->current.pos;
+  int continuation_lines_width = it->continuation_lines_width;
+
+  /* Find the start of this line also if IT is there already.  */
+  if (IT_CHARPOS (*it) < ZV)
+    inc_both (&IT_CHARPOS (*it), &IT_BYTEPOS (*it));
+  back_to_previous_visible_line_start (it);
+  ptrdiff_t line_start = IT_CHARPOS (*it);
+  if (line_start <= BEGV)
+    {
+      it->current.pos = pos;
+      it->continuation_lines_width = continuation_lines_width;
+      return false;
+    }
+
+  back_to_previous_visible_line_start (it);
+  reseat (it, it->current.pos, true);
+  it->current_x = it->hpos = it->wrap_prefix_width = 0;
+
+  struct it it2;
+  void *it2data = NULL;
+  SAVE_IT (it2, *it, it2data);
+  it2.vpos = it2.current_y = 0;
+  move_it_to (&it2, line_start, -1, -1, -1, MOVE_TO_POS);
+  int nrows = it2.vpos;
+  RESTORE_IT (it, it, it2data);
+  if (nrows > 1)
+    move_it_by_lines (it, nrows - 1);
+  return true;
+}
+
 int
 partial_line_height (struct it *it_origin)
 {
