@@ -785,7 +785,8 @@ exec_byte_code (Lisp_Object fun, ptrdiff_t args_template,
 		if (max_lisp_eval_depth < 100)
 		  max_lisp_eval_depth = 100;
 		if (lisp_eval_depth > max_lisp_eval_depth)
-		  error ("Lisp nesting exceeds `max-lisp-eval-depth'");
+		  xsignal1 (Qexcessive_lisp_nesting,
+			    make_fixnum (lisp_eval_depth));
 	      }
 
 	    ptrdiff_t call_nargs = arg;
