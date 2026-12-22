@@ -26540,7 +26540,7 @@ display_line (struct it *it, int cursor_vpos)
 			  || WINDOW_RIGHT_MARGIN_WIDTH (it->w) > 0)
 			extend_face_to_end_of_line (it);
 		    }
-		  else if (!FRAME_WINDOW_P (it->f)
+		  else if (!FRAME_WINDOW_P (it->f) && wrap_row_used <= 0
 			   && (CHAR_GLYPH_PADDING_P (*glyph)
 			       || (row->reversed_p && i > 0
 				   && CHAR_GLYPH_PADDING_P (glyph[1]))))
