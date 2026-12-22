@@ -24169,17 +24169,26 @@ insert_left_trunc_glyphs (struct it *it)
 	    }
 	}
 
+      bool padding_p = false;
       while (from >= end && to >= toend)
-	*to-- = *from--;
+	{
+	  padding_p = CHAR_GLYPH_PADDING_P (*to);
+	  *to-- = *from--;
+	}
       if (!FRAME_WINDOW_P (it->f))
 	{
-	  while (to >= toend && CHAR_GLYPH_PADDING_P (*to))
+	  /* Overwrite the rest of a character whose padding glyph was
+	     overwritten.  */
+	  while (to >= toend && padding_p)
 	    {
 	      from =
 		truncate_it.glyph_row->glyphs[TEXT_AREA]
 		+ truncate_it.glyph_row->used[TEXT_AREA] - 1;
 	      while (from >= end && to >= toend)
-		*to-- = *from--;
+		{
+		  padding_p = CHAR_GLYPH_PADDING_P (*to);
+		  *to-- = *from--;
+		}
 	    }
 	}
       if (from >= end)
@@ -26531,12 +26540,15 @@ display_line (struct it *it, int cursor_vpos)
 			  || WINDOW_RIGHT_MARGIN_WIDTH (it->w) > 0)
 			extend_face_to_end_of_line (it);
 		    }
-		  else if (CHAR_GLYPH_PADDING_P (*glyph)
-			   && !FRAME_WINDOW_P (it->f))
+		  else if (!FRAME_WINDOW_P (it->f)
+			   && (CHAR_GLYPH_PADDING_P (*glyph)
+			       || (row->reversed_p && i > 0
+				   && CHAR_GLYPH_PADDING_P (glyph[1]))))
 		    {
-		      /* A padding glyph that doesn't fit on this line.
-			 This means the whole character doesn't fit
-			 on the line.  */
+		      /* A padding glyph that doesn't fit on this line,
+			 or, in R2L rows, a character whose padding
+			 glyph does.  This means the whole character
+			 doesn't fit on the line.  */
 		      if (row->reversed_p)
 			unproduce_glyphs (it, row->used[TEXT_AREA]
 					       - n_glyphs_before);
@@ -26803,17 +26815,16 @@ display_line (struct it *it, int cursor_vpos)
 		}
 	      else
 		{
-		  for (i = 0; i < row->used[TEXT_AREA]; i++)
+		  /* Remove the last character added to ROW, which is at
+		     its front, to make room for the truncation glyphs
+		     we will be adding below.  The padding glyphs of a
+		     character follow it in R2L rows as well.  */
+		  for (i = 1; i < row->used[TEXT_AREA]; i++)
 		    if (!CHAR_GLYPH_PADDING_P (row->glyphs[TEXT_AREA][i]))
 		      break;
-		  /* Remove any padding glyphs at the front of ROW, to
-		     make room for the truncation glyphs we will be
-		     adding below.  The loop below always inserts at
-		     least one truncation glyph, so also remove the
-		     last glyph added to ROW.  */
-		  unproduce_glyphs (it, i + 1);
+		  unproduce_glyphs (it, i);
 		  /* Adjust i for the loop below.  */
-		  i = row->used[TEXT_AREA] - (i + 1);
+		  i = row->used[TEXT_AREA] - i;
 		}
 
 	      /* produce_special_glyphs overwrites the last glyph, so
@@ -30410,11 +30421,11 @@ display_string (const char *string, Lisp_Object lisp_string, Lisp_Object face_st
 			}
 		      else
 			{
-			  for (ii = 0; ii < row->used[TEXT_AREA]; ii++)
+			  for (ii = 1; ii < row->used[TEXT_AREA]; ii++)
 			    if (!CHAR_GLYPH_PADDING_P (row->glyphs[TEXT_AREA][ii]))
 			      break;
-			  unproduce_glyphs (it, ii + 1);
-			  ii = row->used[TEXT_AREA] - (ii + 1);
+			  unproduce_glyphs (it, ii);
+			  ii = row->used[TEXT_AREA] - ii;
 			}
 		      for (n = row->used[TEXT_AREA]; ii < n; ++ii)
 			{
