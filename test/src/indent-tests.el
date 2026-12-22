@@ -554,4 +554,17 @@ invisible text."
       (delete-overlay overlay)
       (should (= (current-column) 4)))))
 
+(ert-deftest indent-tests-move-to-column-narrowed-display ()
+  "Check `move-to-column' when a display property crosses `point-max'."
+  (dolist (overlay '(nil t))
+    (with-temp-buffer
+      (insert "abcdefghij\nxyz\n")
+      (if overlay
+          (overlay-put (make-overlay 3 9) 'display "X")
+        (put-text-property 3 9 'display "X"))
+      (narrow-to-region 1 6)
+      (goto-char (point-min))
+      (should (= (move-to-column 20) 3))
+      (should (= (point) (point-max))))))
+
 ;;; indent-tests.el ends here

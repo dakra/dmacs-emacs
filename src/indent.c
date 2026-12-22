@@ -818,7 +818,8 @@ scan_for_column (ptrdiff_t *endpos, EMACS_INT *goalcol,
 	      /* Avoid infinite loops with 0-width overlays.  */
 	      if (endp > scan)
 		{
-		  scan = endp;
+		  /* The property can end beyond the accessible portion.  */
+		  scan = min (endp, ZV);
 		  scan_byte = CHAR_TO_BYTE (scan);
 		  continue;
 		}
