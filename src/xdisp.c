@@ -3855,6 +3855,29 @@ start_display (struct it *it, struct window *w, struct text_pos pos)
   init_iterator (it, w, CHARPOS (pos), BYTEPOS (pos), row, DEFAULT_FACE_ID);
   it->first_vpos = first_vpos;
 
+  bool start_at_line_beg_p = (CHARPOS (pos) == BEGV
+			      || FETCH_BYTE (BYTEPOS (pos) - 1) == '\n');
+
+  /* In bidirectional text, POS can be displayed first in its line
+     without being the first position of the line.  Start with the whole
+     line then, to compose its characters and to show its number.  */
+  if (it->bidi_p && !start_at_line_beg_p && it->method == GET_FROM_BUFFER)
+    {
+      struct it it2;
+      void *itdata = NULL;
+
+      SAVE_IT (it2, *it, itdata);
+      reseat_at_previous_visible_line_start (it);
+      if (get_next_display_element (it)
+	  && it->method == GET_FROM_BUFFER
+	  && IT_CHARPOS (*it) == CHARPOS (pos))
+	{
+	  bidi_unshelve_cache (itdata, true);
+	  return;
+	}
+      RESTORE_IT (it, &it2, itdata);
+    }
+
   /* Don't reseat to previous visible line start if current start
      position is in a string or image.  */
   if (it->line_wrap != TRUNCATE)
@@ -3864,8 +3887,6 @@ start_display (struct it *it, struct window *w, struct text_pos pos)
       /* If window start is not at a line start, skip forward to POS
 	 from the beginning of physical line to get the correct
 	 continuation lines width.  */
-      bool start_at_line_beg_p = (CHARPOS (pos) == BEGV
-				  || FETCH_BYTE (BYTEPOS (pos) - 1) == '\n');
       if (!start_at_line_beg_p)
 	{
 	  int first_y = it->current_y;
