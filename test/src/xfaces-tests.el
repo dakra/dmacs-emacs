@@ -222,6 +222,47 @@ The change must neither signal an error nor hang."
     ;; The mode line.
     (should (string-search "\e[42m" (nth 1 output)))))
 
+(ert-deftest xfaces-test-remapped-faces-share-list ()
+  "Test two remapped faces whose remappings share a list."
+  (make-face 'xfaces-test-a)
+  (make-face 'xfaces-test-b)
+  (set-face-attribute 'xfaces-test-a nil :weight 'bold)
+  (set-face-attribute 'xfaces-test-b nil :slant 'italic)
+  (with-temp-buffer
+    (let ((spec '(:inherit xfaces-test-b :underline t)))
+      (setq-local face-remapping-alist
+                  `((xfaces-test-a ,spec xfaces-test-a)
+                    (xfaces-test-b ,spec xfaces-test-b))))
+    (let ((attributes (face-attributes-as-vector 'xfaces-test-a)))
+      (should (memq 'bold (append attributes nil)))
+      (should (memq 'italic (append attributes nil)))
+      (should (memq t (append attributes nil))))))
+
+(ert-deftest xfaces-test-malformed-face-filter ()
+  "Test face filters without a parameter."
+  (dolist (filter '((:window) (:window . x) (:window x) (:window x 1 2)))
+    (should (vectorp (face-attributes-as-vector
+                      (list :filtered filter 'bold))))))
+
+(ert-deftest xfaces-test-circular-face-list ()
+  "Test merging a face list that contains itself."
+  (let ((tail (list 'bold))
+        (element (list 'bold 'italic))
+        (inherit (list :inherit nil :weight 'bold))
+        (plist (list :weight 'bold))
+        (filtered (list :filtered nil nil)))
+    (setcdr tail tail)
+    (setcar element element)
+    (setf (plist-get inherit :inherit) inherit)
+    (setcdr (cdr plist) plist)
+    (setf (nth 2 filtered) (list :filtered nil filtered))
+    (with-temp-buffer
+      (dolist (face (list tail element inherit plist filtered))
+        (should (vectorp (face-attributes-as-vector face)))
+        (erase-buffer)
+        (insert (propertize "x" 'face face))
+        (should (consp (window-text-pixel-size nil nil nil nil nil nil)))))))
+
 (provide 'xfaces-tests)
 
 ;;; xfaces-tests.el ends here

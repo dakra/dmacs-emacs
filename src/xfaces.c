@@ -1983,7 +1983,11 @@ push_named_merge_point (struct named_merge_point *new_named_merge_point,
   struct named_merge_point *prev;
 
   for (prev = *named_merge_points; prev; prev = prev->prev)
-    if (EQ (face_name, prev->face_name))
+    if (CONSP (face_name)
+	&& prev->named_merge_point_kind == NAMED_MERGE_POINT_REMAP)
+      /* The names in a list can mean other faces after a remap.  */
+      break;
+    else if (EQ (face_name, prev->face_name))
       {
 	if (prev->named_merge_point_kind == named_merge_point_kind)
 	  /* A cycle, so fail.  */
@@ -2575,6 +2579,8 @@ evaluate_face_filter (Lisp_Object filter, struct window *w,
     if (!EQ (XCAR (filter), QCwindow))
       goto err;
     filter = XCDR (filter);
+    if (!CONSP (filter))
+      goto err;
 
     Lisp_Object parameter = XCAR (filter);
     filter = XCDR (filter);
@@ -2705,19 +2711,8 @@ merge_face_ref (struct window *w,
                 enum lface_attribute_index attr_filter)
 {
   bool ok = true;		/* Succeed without an error? */
-  Lisp_Object filtered_face_ref;
   bool attr_filter_passed = false;
-
-  filtered_face_ref = face_ref;
-  do
-    {
-      face_ref = filtered_face_ref;
-      filtered_face_ref = filter_face_ref (face_ref, w, &ok, err_msgs);
-    }
-  while (ok && !EQ (face_ref, filtered_face_ref));
-
-  if (!ok)
-    return false;
+  struct named_merge_point merge_point;
 
   if (NILP (face_ref))
     return true;
@@ -2725,6 +2720,25 @@ merge_face_ref (struct window *w,
   if (CONSP (face_ref))
     {
       Lisp_Object first = XCAR (face_ref);
+
+      /* A list can contain itself, in its tail, as an element, as the
+	 value of :inherit or as the face of a :filtered list.  */
+      if (!push_named_merge_point (&merge_point, face_ref,
+				   NAMED_MERGE_POINT_NORMAL,
+				   &named_merge_points))
+	{
+	  if (err_msgs)
+	    add_to_log ("Circular face reference");
+	  return false;
+	}
+
+      Lisp_Object filtered_face_ref
+	= filter_face_ref (face_ref, w, &ok, err_msgs);
+      if (!ok)
+	return false;
+      if (!EQ (face_ref, filtered_face_ref))
+	return merge_face_ref (w, f, filtered_face_ref, to, err_msgs,
+			       named_merge_points, attr_filter);
 
       if (EQ (first, Qforeground_color)
 	  || EQ (first, Qbackground_color))
@@ -2764,8 +2778,10 @@ merge_face_ref (struct window *w,
 	      Lisp_Object parent_face = Qnil;
 	      bool attr_filter_seen = false;
 	      Lisp_Object face_ref_tem = face_ref;
-	      while (CONSP (face_ref_tem) && CONSP (XCDR (face_ref_tem)))
+	      FOR_EACH_TAIL_SAFE (face_ref_tem)
 		{
+		  if (!CONSP (XCDR (face_ref_tem)))
+		    break;
 		  Lisp_Object keyword = XCAR (face_ref_tem);
 		  Lisp_Object value = XCAR (XCDR (face_ref_tem));
 
@@ -2777,7 +2793,7 @@ merge_face_ref (struct window *w,
 		    }
 		  else if (EQ (keyword, QCinherit))
 		    parent_face = value;
-		  face_ref_tem = XCDR (XCDR (face_ref_tem));
+		  face_ref_tem = XCDR (face_ref_tem);
 		}
 	      if (!attr_filter_seen)
 		{
@@ -2803,8 +2819,10 @@ merge_face_ref (struct window *w,
 		}
 	      attr_filter_passed = true;
 	    }
-	  while (CONSP (face_ref) && CONSP (XCDR (face_ref)))
+	  FOR_EACH_TAIL_SAFE (face_ref)
 	    {
+	      if (!CONSP (XCDR (face_ref)))
+		break;
 	      Lisp_Object keyword = XCAR (face_ref);
 	      Lisp_Object value = XCAR (XCDR (face_ref));
 	      bool err = false;
@@ -2998,7 +3016,7 @@ merge_face_ref (struct window *w,
 		  ok = false;
 		}
 
-	      face_ref = XCDR (XCDR (face_ref));
+	      face_ref = XCDR (face_ref);
 	    }
 	}
       else
