@@ -520,4 +520,23 @@ the `parse-partial-sexp's are expected to stop.  See
         (should (equal (eval '(char-syntax 128) t) ?_))
         (should (equal (funcall cs 128) ?_))))))
 
+(ert-deftest syntax-tests-skip-chars-wide-range ()
+  "Test ranges of non-ASCII characters on ASCII text and on raw bytes."
+  (with-temp-buffer
+    (insert "abc\u00e9\U0001f600\x3fff80z")
+    (dolist (test '(("a-z\u0100-\U0010ffff" 1 4)
+                    ("^\u0100-\U0010ffff" 1 5)
+                    ("^\U00010000-\U0010ffff" 1 5)
+                    ("a-z\u00e9-\U0010ffff" 1 6)
+                    ("\u00e9-\U0010ffff\x3fff80" 4 7)))
+      (goto-char (nth 1 test))
+      (skip-chars-forward (nth 0 test))
+      (should (= (point) (nth 2 test)))))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert "abc\200\377z")
+    (goto-char 1)
+    (should (= (skip-chars-forward "a-c\u0100-\x3fff80") 4))
+    (should (= (skip-chars-forward "\u0100-\x3fffff") 1))))
+
 ;;; syntax-tests.el ends here
