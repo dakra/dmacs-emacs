@@ -1653,6 +1653,8 @@ found."
 
 (setq x-input-coding-function #'x-get-input-coding-system)
 
+(add-hook 'window-setup-hook #'common-win--enable-gpu)
+
 (provide 'x-win)
 (provide 'term/x-win)
 

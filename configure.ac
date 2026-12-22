@@ -572,6 +572,8 @@ AC_ARG_WITH([ns],[AS_HELP_STRING([--with-ns],
 On by default on macOS.])],[],[with_ns=maybe])
 OPTION_DEFAULT_OFF([w32], [use native MS Windows GUI in a Cygwin build])
 OPTION_DEFAULT_OFF([pgtk], [use GTK to support window systems other than X])
+OPTION_DEFAULT_IFAVAILABLE([gpu],
+  [draw with OpenGL, in a build with GTK 3 or PGTK])
 
 OPTION_DEFAULT_ON([gpm],[don't use -lgpm for mouse support on a GNU/Linux console])
 OPTION_DEFAULT_IFAVAILABLE([dbus],[compile with D-Bus support])
@@ -7138,6 +7140,46 @@ if test "${HAVE_X11}" = "yes" ; then
 else
   LIBX_OTHER=
 fi
+
+### The OpenGL display backend, for GTK 3 on X11 and for PGTK.
+HAVE_GPU=no
+# By default only on GNU/Linux, as glterm.c uses eventfd.
+if test "$with_gpu" = "ifavailable" && test "$opsys" != "gnu-linux"; then
+  with_gpu=no
+fi
+if test "$with_gpu" != "no"; then
+  GPU_MODULES=
+  if test "$window_system" = "pgtk"; then
+    GPU_MODULES="egl >= 1.5 glesv2 wayland-egl wayland-client"
+  elif test "$window_system" = "x11" && test "$USE_GTK_TOOLKIT" = "GTK3" \
+       && test "$HAVE_CAIRO" = "yes"; then
+    GPU_MODULES="egl >= 1.5 glesv2 xcb"
+  elif test "$with_gpu" != "ifavailable"; then
+    AC_MSG_ERROR([--with-gpu needs --with-pgtk, or --with-x-toolkit=gtk3 and cairo.])
+  fi
+  if test -n "$GPU_MODULES"; then
+    EMACS_CHECK_MODULES([GPU], [$GPU_MODULES])
+    case $HAVE_GPU,$with_gpu in
+      yes,*) ;;
+      *,ifavailable)
+	AC_MSG_WARN([Emacs will not draw with OpenGL, which needs these libraries: $GPU_MODULES]) ;;
+      *)
+	AC_MSG_ERROR([--with-gpu needs these libraries: $GPU_MODULES]) ;;
+    esac
+  fi
+fi
+if test "$HAVE_GPU" = "yes"; then
+  GPU_OBJ="gfxterm.o gfxsprite.o glterm.o glfns.o"
+  AC_DEFINE([HAVE_GFX_GL], [1], [Define to 1 to draw with OpenGL.])
+  CAIRO_CFLAGS="$CAIRO_CFLAGS $GPU_CFLAGS"
+  if test "$window_system" = "pgtk"; then
+    PGTK_OBJ="$PGTK_OBJ $GPU_OBJ"
+    PGTK_LIBS="$PGTK_LIBS $GPU_LIBS"
+  else
+    XOBJ="$XOBJ $GPU_OBJ"
+    LIBX_OTHER="$LIBX_OTHER $GPU_LIBS"
+  fi
+fi
 AC_SUBST([LIBX_OTHER])
 
 HAVE_OLDXMENU=no
@@ -7503,6 +7545,7 @@ AS_ECHO(["  Does Emacs use -lXaw3d?                                 ${HAVE_XAW3D
   Does Emacs use -lwebp?                                  ${HAVE_WEBP}
   Does Emacs use -lsqlite3?                               ${HAVE_SQLITE3}
   Does Emacs use cairo?                                   ${HAVE_CAIRO}
+  Does Emacs draw with OpenGL?                            ${HAVE_GPU}
   Does Emacs use -llcms2?                                 ${HAVE_LCMS2}
   Does Emacs use imagemagick?                             ${HAVE_IMAGEMAGICK}
   Does Emacs use native APIs for images?                  ${NATIVE_IMAGE_API}

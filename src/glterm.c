@@ -1,0 +1,2329 @@
+/* glterm.c --- OpenGL drawing driver for GNU Emacs.
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+This file is part of GNU Emacs.
+
+GNU Emacs is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at
+your option) any later version.
+
+GNU Emacs is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
+
+
+   This file implements `struct gfx_driver' (gfxdrv.h) with OpenGL ES 3
+   on EGL, for the GTK 3 build on X11 and for the PGTK build on
+   Wayland.
+
+   A frame is drawn into a texture that has the size of the frame in
+   device pixels and keeps its content from one cycle to the next.
+   Presenting copies that texture to an EGL window surface.  On X11 the
+   surface is that of the frame's own window.  On Wayland it belongs to
+   a subsurface below the surface that GTK draws the toplevel window
+   on, and the widget of the frame is transparent, so that scroll bars
+   and child frames, which are GTK widgets inside of it, stay visible.
+
+   Everything is drawn as quads whose edges lie on device pixels.  A
+   quad takes its pixels one to one from a texture: glyphs, fringe
+   bitmaps, stipples and sprites from the coverage atlas, color glyphs
+   from the color atlas, and an image from its own texture.  Cairo
+   rasterizes the glyphs and the images, with the fonts and patterns
+   that Emacs draws with elsewhere, so that they look the same.  All
+   colors have premultiplied alpha.  */
+
+#include <config.h>
+
+#ifdef HAVE_GFX_GL
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <cairo-ft.h>
+#ifndef HAVE_PGTK
+# include <cairo-xlib.h>
+# include <xcb/xcb.h>
+#endif
+#include <glib.h>
+
+#include "lisp.h"
+#include "dispextern.h"
+#include "frame.h"
+#include "blockinput.h"
+#include "termhooks.h"
+#include "termchar.h"
+#include "window.h"
+#include "character.h"
+#include "font.h"
+#include "ftfont.h"
+#include TERM_HEADER
+
+#ifdef HAVE_PGTK
+# include <gdk/gdkwayland.h>
+# include <wayland-egl.h>
+#endif
+
+#include "gfxdrv.h"
+#include "glterm.h"
+
+/* The EGL headers of libglvnd before 1.3.4 lack these.  */
+#ifndef EGL_PLATFORM_XCB_EXT
+# define EGL_PLATFORM_XCB_EXT 0x31DC
+# define EGL_PLATFORM_XCB_SCREEN_EXT 0x31DE
+#endif
+
+
+/* The EGL display and context, shared by all frames.  */
+
+static bool gl_ready;
+
+/* The display that they are for if gl_ready, and else the last one for
+   which they could not be created, or NULL.  */
+static Display_Info *gl_dpyinfo;
+
+static EGLDisplay gl_display = EGL_NO_DISPLAY;
+static EGLConfig gl_config;
+static EGLContext gl_context = EGL_NO_CONTEXT;
+
+/* The surface that the context is current with.  */
+static EGLSurface gl_current_surface = EGL_NO_SURFACE;
+
+/* Whether the context is current in this thread.  A context can be
+   current in one thread only, and Lisp threads draw as well, so it is
+   released whenever the driver is done; see gl_enter and gl_leave.  */
+static bool gl_current_p;
+
+/* Counts the contexts, to recognize textures of an earlier one.  */
+static unsigned gl_generation;
+
+/* The longest side of a texture.  */
+static GLint gl_max_texture_size;
+
+/* What OpenGL calls the GPU.  It is valid as long as the context.  */
+static const char *gl_renderer;
+
+/* Tells whether the GPU was reset.  NULL if the driver cannot tell.  */
+static PFNGLGETGRAPHICSRESETSTATUSEXTPROC gl_get_reset_status;
+
+/* The GLib source of a requested gl_recover, or 0.  */
+static guint gl_recover_source;
+static bool gl_lost_p;
+
+/* The texture units: the coverage atlas stays bound to the first one,
+   the color atlas or an image to the second.  Textures are created and
+   filled on the third.  */
+enum { GL_UNIT_COVERAGE, GL_UNIT_COLOR, GL_UNIT_UPLOAD };
+
+static GLuint gl_program, gl_vertex_array, gl_vertex_buffer;
+static GLint gl_target_size;
+
+/* A texture that copy_region moves pixels through.  */
+static GLuint gl_scratch_texture, gl_scratch_fbo;
+static int gl_scratch_width, gl_scratch_height;
+
+#ifdef HAVE_PGTK
+static struct wl_subcompositor *gl_subcompositor;
+#else
+/* The connection of EGL to the X server.  Its events must not arrive on
+   the one that Emacs waits for, and XCB code must not use that one: Xlib
+   crashes when it finds out about a dead connection that XCB used last.  */
+static xcb_connection_t *gl_connection;
+
+/* The next request of Emacs's connection after the last XSync.  */
+static unsigned long gl_synced_request;
+#endif
+
+struct gl_box
+{
+  int x0, y0, x1, y1;
+};
+
+/* What a frame that draws with OpenGL needs.  Lengths are in device
+   pixels, from the top left corner of the frame.  */
+struct gl_frame
+{
+  struct gl_frame *next;
+  struct frame *f;
+
+  /* The render target.  Its first row is the top one.  */
+  GLuint texture, fbo;
+  int width, height;
+
+  /* Device pixels per pixel of the frame.  */
+  int scale;
+
+  bool in_cycle;
+
+  /* Whether the window does not show what the render target has.  */
+  bool needs_present;
+
+  /* The GLib source of a requested gfx_present_held, or 0.  */
+  guint present_source;
+
+  /* Nothing is drawn outside of this.  */
+  struct gl_box clip;
+
+  EGLSurface surface;
+#ifdef HAVE_PGTK
+  struct wl_surface *parent_surface;
+  struct wl_surface *wl_surface;
+  struct wl_subsurface *subsurface;
+  struct wl_egl_window *egl_window;
+  int subsurface_x, subsurface_y;
+
+  /* The part of the widget, in pixels of the frame, that is
+     transparent because the subsurface shows it.  */
+  int shown_width, shown_height;
+
+  gulong unmap_handler, scale_handler;
+#endif
+};
+
+static struct gl_frame *gl_frames;
+
+/* The frame of the innermost open cycle.  Input that arrives while one
+   frame is updated can draw the cursor of another.  */
+static struct gl_frame *gl_cycle_frame;
+
+static struct gl_frame *
+gl_frame (struct frame *f)
+{
+  static struct gl_frame *last;
+
+  if (gl_frames == NULL)
+    return NULL;
+  if (last && last == gl_cycle_frame && last->f == f)
+    return last;
+  for (struct gl_frame *g = gl_frames; g; g = g->next)
+    if (g->f == f)
+      return last = g;
+  return NULL;
+}
+
+
+/* The context.  */
+
+/* Make the context current with SURFACE.  */
+static bool
+gl_make_current (EGLSurface surface)
+{
+  if (gl_current_p && gl_current_surface == surface)
+    return true;
+  if (!eglMakeCurrent (gl_display, surface, surface, gl_context))
+    return false;
+  gl_current_surface = surface;
+  gl_current_p = true;
+  return true;
+}
+
+/* Prepare for calls of OpenGL.  Return false if that fails.
+
+   This leaves the surface of a window alone: making it current can
+   allocate its next buffer, which then has the size that the window had
+   before this update.  */
+static bool
+gl_enter (void)
+{
+  return gl_current_p || gl_make_current (EGL_NO_SURFACE);
+}
+
+/* Let other threads use the context, unless a cycle is open.  No other
+   Lisp thread can run before the cycle ends.  */
+static void
+gl_leave (void)
+{
+  if (gl_current_p && !gl_cycle_frame)
+    {
+      eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+		      EGL_NO_CONTEXT);
+      gl_current_surface = EGL_NO_SURFACE;
+      gl_current_p = false;
+    }
+}
+
+
+static void gl_shutdown (void);
+
+/* Make all frames use the renderer of the window system again.  */
+static gboolean
+gl_recover (gpointer data)
+{
+  gl_recover_source = 0;
+  if (!gl_cycle_frame)
+    {
+      block_input ();
+      for (struct gl_frame *g = gl_frames; g; g = g->next)
+	SET_FRAME_GARBAGED (g->f);
+      gl_shutdown ();
+      unblock_input ();
+    }
+  return G_SOURCE_REMOVE;
+}
+
+/* Stop using OpenGL as soon as no frame is being drawn.  */
+static void
+gl_lost (void)
+{
+  gl_lost_p = true;
+  if (!gl_recover_source)
+    gl_recover_source = g_idle_add_full (G_PRIORITY_HIGH, gl_recover, NULL,
+					 NULL);
+}
+
+
+/* Drawing.  */
+
+/* Where a quad gets its color from.  */
+enum gl_source
+{
+  GL_SOURCE_SOLID,		/* its own color */
+  GL_SOURCE_COVERAGE,		/* its own color times the coverage atlas */
+  GL_SOURCE_COLOR,		/* the texture on GL_UNIT_COLOR */
+};
+
+struct gl_quad
+{
+  GLshort x, y, width, height;
+  GLfloat tex_x, tex_y, tex_width, tex_height;
+  GLubyte color[4];
+  GLuint source;
+};
+
+/* The quads that are not drawn yet.  They belong to gl_cycle_frame and
+   take colors from gl_color_texture.  */
+enum { GL_MAX_QUADS = 8192 };
+static struct gl_quad gl_quads[GL_MAX_QUADS];
+static int gl_quad_count;
+static GLuint gl_color_texture;
+
+static const char gl_vertex_shader[] = "#version 300 es\n\
+layout (location = 0) in vec4 rect;\n\
+layout (location = 1) in vec4 tex;\n\
+layout (location = 2) in vec4 color;\n\
+layout (location = 3) in uint source;\n\
+uniform vec2 target_size;\n\
+out highp vec2 texel;\n\
+flat out mediump vec4 quad_color;\n\
+flat out lowp uint quad_source;\n\
+void main ()\n\
+{\n\
+  vec2 corner = vec2 (gl_VertexID & 1, gl_VertexID >> 1);\n\
+  texel = tex.xy + corner * tex.zw;\n\
+  quad_color = color;\n\
+  quad_source = source;\n\
+  vec2 pos = (rect.xy + corner * rect.zw) / target_size;\n\
+  gl_Position = vec4 (pos * 2.0 - 1.0, 0.0, 1.0);\n\
+}\n";
+
+static const char gl_fragment_shader[] = "#version 300 es\n\
+in highp vec2 texel;\n\
+flat in mediump vec4 quad_color;\n\
+flat in lowp uint quad_source;\n\
+uniform mediump sampler2D coverage_atlas;\n\
+uniform mediump sampler2D color_texture;\n\
+layout (location = 0) out mediump vec4 result;\n\
+void main ()\n\
+{\n\
+  if (quad_source == 0u)\n\
+    result = quad_color;\n\
+  else if (quad_source == 1u)\n\
+    result = quad_color * texelFetch (coverage_atlas, ivec2 (texel), 0).r;\n\
+  else\n\
+    result = quad_color * texelFetch (color_texture, ivec2 (texel), 0);\n\
+}\n";
+
+/* Draw the quads that were added since the last call.  */
+static void
+gl_flush (void)
+{
+  if (gl_quad_count == 0)
+    return;
+  struct gl_frame *g = gl_cycle_frame;
+  glBindFramebuffer (GL_FRAMEBUFFER, g->fbo);
+  glViewport (0, 0, g->width, g->height);
+  glUniform2f (gl_target_size, g->width, g->height);
+  glActiveTexture (GL_TEXTURE0 + GL_UNIT_COLOR);
+  glBindTexture (GL_TEXTURE_2D, gl_color_texture);
+  glBufferData (GL_ARRAY_BUFFER, gl_quad_count * sizeof *gl_quads, gl_quads,
+		GL_STREAM_DRAW);
+  glDrawArraysInstanced (GL_TRIANGLE_STRIP, 0, 4, gl_quad_count);
+  gl_quad_count = 0;
+}
+
+/* Add the quad BOX, whose pixels come from the TEX_WIDTH x TEX_HEIGHT
+   texels at (TEX_X, TEX_Y) of SOURCE, clipped to the clip box of G.  */
+static void
+gl_add_quad (struct gl_frame *g, struct gl_box box, enum gl_source source,
+	     float tex_x, float tex_y, float tex_width, float tex_height,
+	     const GLubyte color[4])
+{
+  struct gl_box c = { max (box.x0, g->clip.x0), max (box.y0, g->clip.y0),
+		      min (box.x1, g->clip.x1), min (box.y1, g->clip.y1) };
+  if (g != gl_cycle_frame || c.x0 >= c.x1 || c.y0 >= c.y1)
+    return;
+
+  /* Most quads are not clipped.  */
+  if (source != GL_SOURCE_SOLID
+      && (c.x0 != box.x0 || c.y0 != box.y0
+	  || c.x1 != box.x1 || c.y1 != box.y1))
+    {
+      float sx = tex_width / (box.x1 - box.x0);
+      float sy = tex_height / (box.y1 - box.y0);
+      tex_x += (c.x0 - box.x0) * sx;
+      tex_y += (c.y0 - box.y0) * sy;
+      tex_width = (c.x1 - c.x0) * sx;
+      tex_height = (c.y1 - c.y0) * sy;
+    }
+
+  if (gl_quad_count == GL_MAX_QUADS)
+    gl_flush ();
+  struct gl_quad *q = &gl_quads[gl_quad_count++];
+  q->x = c.x0;
+  q->y = c.y0;
+  q->width = c.x1 - c.x0;
+  q->height = c.y1 - c.y0;
+  q->tex_x = tex_x;
+  q->tex_y = tex_y;
+  q->tex_width = tex_width;
+  q->tex_height = tex_height;
+  memcpy (q->color, color, sizeof q->color);
+  q->source = source;
+}
+
+/* Make TEXTURE the one that GL_SOURCE_COLOR means.  */
+static void
+gl_use_color_texture (GLuint texture)
+{
+  if (gl_color_texture != texture)
+    {
+      gl_flush ();
+      gl_color_texture = texture;
+    }
+}
+
+/* Store the channels of the pixel value COLOR in RGBA.  gl_init makes
+   sure that pixel values are 0xRRGGBB.  */
+static void
+gl_unpack_color (unsigned long color, GLubyte rgba[4])
+{
+  rgba[0] = color >> 16;
+  rgba[1] = color >> 8;
+  rgba[2] = color;
+  rgba[3] = 0xFF;
+}
+
+static struct gl_box
+gl_scaled_box (struct gl_frame *g, int x, int y, int width, int height)
+{
+  int s = g->scale;
+  return (struct gl_box) { x * s, y * s, (x + width) * s, (y + height) * s };
+}
+
+/* Return a new texture of WIDTH x HEIGHT texels with the storage format
+   INTERNAL_FORMAT, bound to GL_UNIT_UPLOAD.  */
+static GLuint
+gl_new_texture (GLenum internal_format, int width, int height)
+{
+  GLuint texture;
+  glGenTextures (1, &texture);
+  glActiveTexture (GL_TEXTURE0 + GL_UNIT_UPLOAD);
+  glBindTexture (GL_TEXTURE_2D, texture);
+  glTexStorage2D (GL_TEXTURE_2D, 1, internal_format, width, height);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  return texture;
+}
+
+/* Likewise for the pixels of a CAIRO_FORMAT_ARGB32 surface, which are
+   blue, green, red and alpha in memory.  */
+static GLuint
+gl_new_argb_texture (int width, int height)
+{
+  GLuint texture = gl_new_texture (GL_RGBA8, width, height);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+  return texture;
+}
+
+
+/* The glyph atlases.  */
+
+/* An atlas is filled in rows from the top.  */
+struct gl_atlas
+{
+  GLuint texture;
+  int size;
+  int x, y, row_height;
+};
+
+static struct gl_atlas gl_coverage = { .size = 2048 };
+static struct gl_atlas gl_color = { .size = 1024 };
+
+struct gl_glyph
+{
+  struct gfx_glyph g;		/* must be first */
+  bool color;
+};
+
+/* The bitmaps in the atlases, by g.cache_key.  */
+enum { GL_GLYPH_SLOTS = 16384 };
+static struct gl_glyph gl_glyphs[GL_GLYPH_SLOTS];
+static int gl_glyph_count;
+
+static int gl_overflows, gl_rasterized;
+
+/* The kinds of bitmaps, in the top bits of a cache key.  */
+enum
+{
+  GL_KEY_GLYPH = 1,		/* serial number of the font, scale, glyph */
+  GL_KEY_COLOR_GLYPH,		/* hash of the same and the color */
+  GL_KEY_SPRITE,		/* character, width, height */
+  GL_KEY_FRINGE,		/* hash of the bitmap */
+  GL_KEY_STIPPLE,		/* serial number of the bitmap, scale */
+};
+
+static unsigned long long
+gl_key (int kind, unsigned long long id)
+{
+  return (unsigned long long) kind << 60 | (id & ((1ULL << 60) - 1));
+}
+
+/* Return the entry of KEY, or the empty entry where it belongs.  */
+static struct gl_glyph *
+gl_glyph_slot (unsigned long long key)
+{
+  size_t i = key * 0x9E3779B97F4A7C15ULL >> 50;
+  verify (GL_GLYPH_SLOTS == 1 << (64 - 50));
+  while (gl_glyphs[i].g.valid && gl_glyphs[i].g.cache_key != key)
+    i = (i + 1) % GL_GLYPH_SLOTS;
+  return &gl_glyphs[i];
+}
+
+static struct gl_glyph *
+gl_lookup_glyph (unsigned long long key)
+{
+  struct gl_glyph *e = gl_glyph_slot (key);
+  return e->g.valid ? e : NULL;
+}
+
+/* Empty both atlases.  */
+static void
+gl_reset_atlases (void)
+{
+  gl_flush ();
+  memset (gl_glyphs, 0, sizeof gl_glyphs);
+  gl_glyph_count = 0;
+  gl_coverage.x = gl_coverage.y = gl_coverage.row_height = 0;
+  gl_color.x = gl_color.y = gl_color.row_height = 0;
+}
+
+/* Find a place for WIDTH x HEIGHT texels in A.  */
+static bool
+gl_atlas_place (struct gl_atlas *a, int width, int height)
+{
+  if (a->x + width > a->size)
+    {
+      a->y += a->row_height;
+      a->x = a->row_height = 0;
+    }
+  return a->x + width <= a->size && a->y + height <= a->size;
+}
+
+/* Put a bitmap of WIDTH x HEIGHT pixels, which start STRIDE bytes apart
+   at PIXELS, into the atlas for color glyphs if COLOR, else into the
+   one for coverage.  A bitmap that is too large for an atlas gets an
+   empty entry.  */
+static struct gl_glyph *
+gl_store_glyph (unsigned long long key, bool color,
+		const unsigned char *pixels, int stride,
+		int width, int height, int bearing_x, int bearing_y)
+{
+  struct gl_atlas *a = color ? &gl_color : &gl_coverage;
+
+  if (width > a->size || height > a->size)
+    width = height = 0;
+  if (gl_glyph_count >= GL_GLYPH_SLOTS / 4 * 3
+      || !gl_atlas_place (a, width, height))
+    {
+      gl_reset_atlases ();
+      gl_overflows++;
+    }
+
+  struct gl_glyph *e = gl_glyph_slot (key);
+  e->g = (struct gfx_glyph) { .cache_key = key, .valid = true,
+			      .atlas_x = a->x, .atlas_y = a->y,
+			      .width = width, .height = height,
+			      .bearing_x = bearing_x,
+			      .bearing_y = bearing_y };
+  e->color = color;
+  gl_glyph_count++;
+  gl_rasterized++;
+  if (width <= 0 || height <= 0)
+    return e;
+
+  glActiveTexture (GL_TEXTURE0 + GL_UNIT_UPLOAD);
+  glBindTexture (GL_TEXTURE_2D, a->texture);
+  glPixelStorei (GL_UNPACK_ROW_LENGTH, color ? stride / 4 : stride);
+  glTexSubImage2D (GL_TEXTURE_2D, 0, a->x, a->y, width, height,
+		   color ? GL_RGBA : GL_RED, GL_UNSIGNED_BYTE, pixels);
+  a->x += width;
+  a->row_height = max (a->row_height, height);
+  return e;
+}
+
+/* Draw E with its top left corner at (X, Y) in device pixels.  */
+static void
+gl_draw_entry (struct gl_frame *g, struct gl_glyph *e, int x, int y,
+	       unsigned long color)
+{
+  GLubyte rgba[4];
+  if (e->color)
+    {
+      gl_use_color_texture (gl_color.texture);
+      memset (rgba, 0xFF, sizeof rgba);
+    }
+  else
+    gl_unpack_color (color, rgba);
+  gl_add_quad (g, (struct gl_box) { x, y, x + e->g.width, y + e->g.height },
+	       e->color ? GL_SOURCE_COLOR : GL_SOURCE_COVERAGE,
+	       e->g.atlas_x, e->g.atlas_y, e->g.width, e->g.height, rgba);
+}
+
+struct gl_atlas_stats
+gl_get_atlas_stats (void)
+{
+  return (struct gl_atlas_stats)
+    {
+      .glyphs = gl_glyph_count,
+      .fill = ((double) (gl_coverage.y + gl_coverage.row_height)
+	       / gl_coverage.size),
+      .overflows = gl_overflows,
+      .rasterized = gl_rasterized,
+    };
+}
+
+
+/* Fonts.  */
+
+/* What is attached to the cairo font of an Emacs font.  */
+struct gl_font
+{
+  unsigned serial;
+
+  /* The font, or the same one without subpixel antialiasing.  */
+  cairo_scaled_font_t *font;
+
+  bool color;
+};
+
+static const cairo_user_data_key_t gl_font_key;
+
+static unsigned
+gl_next_serial (void)
+{
+  static unsigned serial;
+  return ++serial;
+}
+
+static void
+gl_free_font (void *data)
+{
+  struct gl_font *gf = data;
+  cairo_scaled_font_destroy (gf->font);
+  free (gf);
+}
+
+static cairo_scaled_font_t *
+gl_cairo_font (struct font *font)
+{
+  /* The fonts of other drivers have no cairo font.  */
+  if (font->driver != &ftcrfont_driver
+#ifdef HAVE_HARFBUZZ
+      && font->driver != &ftcrhbfont_driver
+#endif
+      )
+    return NULL;
+  return ((struct font_info *) font)->cr_scaled_font;
+}
+
+static struct gl_font *
+gl_font (struct font *font)
+{
+  cairo_scaled_font_t *cr_font = gl_cairo_font (font);
+  if (!cr_font)
+    return NULL;
+  struct gl_font *gf = cairo_scaled_font_get_user_data (cr_font, &gl_font_key);
+  if (gf)
+    return gf;
+
+  gf = malloc (sizeof *gf);
+  if (!gf)
+    return NULL;
+  gf->serial = gl_next_serial ();
+
+  FT_Face face = cairo_ft_scaled_font_lock_face (cr_font);
+  gf->color = face && FT_HAS_COLOR (face);
+  if (face)
+    cairo_ft_scaled_font_unlock_face (cr_font);
+
+  /* Like cairo, let the font override the options of the surface that
+     Emacs would draw it on.  */
+  cairo_font_options_t *options = cairo_font_options_create ();
+  cairo_font_options_t *font_options = cairo_font_options_create ();
+#ifndef HAVE_PGTK
+  cairo_surface_t *surface
+    = cairo_xlib_surface_create (gl_dpyinfo->display,
+				 gl_dpyinfo->root_window,
+				 gl_dpyinfo->visual, 1, 1);
+  cairo_surface_get_font_options (surface, options);
+  cairo_surface_destroy (surface);
+#endif
+  cairo_scaled_font_get_font_options (cr_font, font_options);
+  cairo_font_options_merge (options, font_options);
+  cairo_font_options_destroy (font_options);
+
+  /* An atlas has one coverage value per pixel.  */
+  if (cairo_font_options_get_antialias (options) != CAIRO_ANTIALIAS_NONE)
+    cairo_font_options_set_antialias (options, CAIRO_ANTIALIAS_GRAY);
+  cairo_matrix_t font_matrix, ctm;
+  cairo_scaled_font_get_font_matrix (cr_font, &font_matrix);
+  cairo_scaled_font_get_ctm (cr_font, &ctm);
+  gf->font
+    = cairo_scaled_font_create (cairo_scaled_font_get_font_face (cr_font),
+				&font_matrix, &ctm, options);
+  cairo_font_options_destroy (options);
+
+  /* A reference of the font to itself would keep it alive.  */
+  if (gf->font == cr_font)
+    {
+      cairo_scaled_font_destroy (gf->font);
+      gf->font = NULL;
+    }
+  if (cairo_scaled_font_set_user_data (cr_font, &gl_font_key, gf, gl_free_font)
+      != CAIRO_STATUS_SUCCESS)
+    {
+      gl_free_font (gf);
+      return NULL;
+    }
+  return gf;
+}
+
+/* Narrow the box (*X, *Y, *WIDTH, *HEIGHT) of the A8 or ARGB32 image
+   DATA to its pixels that are not transparent.  */
+static void
+gl_trim (const unsigned char *data, int stride, bool color,
+	 int *x, int *y, int *width, int *height)
+{
+  int x0 = *width, x1 = 0, y0 = *height, y1 = 0;
+  int step = color ? 4 : 1, alpha = color ? 3 : 0;
+  for (int row = 0; row < *height; row++)
+    for (int col = 0; col < *width; col++)
+      if (data[row * stride + col * step + alpha])
+	{
+	  x0 = min (x0, col);
+	  x1 = max (x1, col + 1);
+	  y0 = min (y0, row);
+	  y1 = row + 1;
+	}
+  *x = x0;
+  *y = y0;
+  *width = max (0, x1 - x0);
+  *height = max (0, y1 - y0);
+}
+
+/* Rasterize the glyph CODE of FONT for SCALE device pixels per pixel.
+   The parts of a color glyph that have no color of their own get
+   COLOR.  */
+static struct gl_glyph *
+gl_rasterize_glyph (struct font *font, struct gl_font *gf, unsigned code,
+		    int scale, unsigned long color, unsigned long long key)
+{
+  cairo_scaled_font_t *cr_font = gf->font ? gf->font : gl_cairo_font (font);
+  cairo_glyph_t glyph = { .index = code };
+  cairo_text_extents_t extents;
+  cairo_scaled_font_glyph_extents (cr_font, &glyph, 1, &extents);
+  if (!(extents.width > 0 && extents.height > 0))
+    return gl_store_glyph (key, gf->color, NULL, 0, 0, 0, 0, 0);
+
+  /* The ink can reach a little out of the extents.  */
+  int left = floor (extents.x_bearing) - 2;
+  int top = floor (extents.y_bearing) - 2;
+  int width = ceil (extents.x_bearing + extents.width) + 2 - left;
+  int height = ceil (extents.y_bearing + extents.height) + 2 - top;
+  width *= scale;
+  height *= scale;
+
+  cairo_surface_t *surface
+    = cairo_image_surface_create (gf->color ? CAIRO_FORMAT_ARGB32
+				  : CAIRO_FORMAT_A8, width, height);
+  cairo_surface_set_device_scale (surface, scale, scale);
+  cairo_t *cr = cairo_create (surface);
+  cairo_set_scaled_font (cr, cr_font);
+  GLubyte rgba[4];
+  gl_unpack_color (color, rgba);
+  cairo_set_source_rgb (cr, rgba[0] / 255.0, rgba[1] / 255.0,
+			rgba[2] / 255.0);
+  glyph.x = -left;
+  glyph.y = -top;
+  cairo_show_glyphs (cr, &glyph, 1);
+  cairo_destroy (cr);
+  cairo_surface_flush (surface);
+
+  struct gl_glyph *e = NULL;
+  const unsigned char *data = cairo_image_surface_get_data (surface);
+  if (data)
+    {
+      int stride = cairo_image_surface_get_stride (surface);
+      int x, y;
+      gl_trim (data, stride, gf->color, &x, &y, &width, &height);
+      e = gl_store_glyph (key, gf->color,
+			  data + y * stride + x * (gf->color ? 4 : 1), stride,
+			  width, height, left * scale + x, - top * scale - y);
+    }
+  cairo_surface_destroy (surface);
+  return e;
+}
+
+static struct gl_glyph *
+gl_get_glyph (struct font *font, unsigned code, int scale, unsigned long color)
+{
+  struct gl_font *gf = gl_font (font);
+  if (!gf)
+    return NULL;
+  unsigned long long id = ((unsigned long long) gf->serial << 32
+			   | (unsigned long long) scale << 28
+			   | (code & 0xFFFFFFF));
+  unsigned long long key
+    = (gf->color
+       ? gl_key (GL_KEY_COLOR_GLYPH, (id * 0x9E3779B97F4A7C15ULL
+				      + color * 0xC2B2AE3D27D4EB4FULL))
+       : gl_key (GL_KEY_GLYPH, id));
+  struct gl_glyph *e = gl_lookup_glyph (key);
+  return e ? e : gl_rasterize_glyph (font, gf, code, scale, color, key);
+}
+
+
+/* Images.  */
+
+/* What is attached to the cairo surface of an image.  */
+struct gl_image
+{
+  GLuint texture;
+  unsigned generation;
+
+  /* The size of the texture.  */
+  int tex_width, tex_height;
+
+  /* What the texture shows: the image at this size and scale, after
+     this many refreshes.  */
+  int width, height, scale, refresh;
+};
+
+static const cairo_user_data_key_t gl_image_key;
+
+static void
+gl_free_image (void *data)
+{
+  struct gl_image *gi = data;
+  if (gi->texture && gi->generation == gl_generation && gl_enter ())
+    {
+      if (gl_color_texture == gi->texture)
+	gl_use_color_texture (gl_color.texture);
+      glDeleteTextures (1, &gi->texture);
+      gl_leave ();
+    }
+  free (gi);
+}
+
+/* Return whether IMG, whose pixels are in SOURCE, is a canvas that the GPU
+   can draw from its own pixels at a size of WIDTH x HEIGHT device pixels.
+   A canvas that needs smoothing is scaled by cairo, whose filter is better
+   than that of a texture.  */
+static bool
+gl_canvas_p (struct image *img, cairo_surface_t *source, int width,
+	     int height)
+{
+  /* Only canvas images have a refresh counter.  */
+  if (!img->refresh)
+    return false;
+
+  int w = cairo_image_surface_get_width (source);
+  int h = cairo_image_surface_get_height (source);
+  cairo_matrix_t m;
+  cairo_pattern_get_matrix (img->cr_data, &m);
+  /* Not rotated or flipped.  */
+  return (m.xy == 0 && m.xx > 0 && m.yy > 0
+	  && max (w, h) <= gl_max_texture_size
+	  && (cairo_pattern_get_filter (img->cr_data) == CAIRO_FILTER_NEAREST
+	      || (w == width && h == height)));
+}
+
+/* Return the texture of IMG for a frame with SCALE device pixels per
+   pixel, or NULL.  */
+static struct gl_image *
+gl_image_texture (struct image *img, int scale)
+{
+  cairo_pattern_t *pattern = img->cr_data;
+  cairo_surface_t *source;
+  if (!pattern || img->width <= 0 || img->height <= 0
+      || cairo_pattern_get_surface (pattern, &source) != CAIRO_STATUS_SUCCESS)
+    return NULL;
+
+  struct gl_image *gi = cairo_surface_get_user_data (source, &gl_image_key);
+  if (gi && gi->generation == gl_generation
+      && gi->width == img->width && gi->height == img->height
+      && gi->scale == scale && gi->refresh == img->refresh)
+    return gi;
+
+  if (!gi)
+    {
+      gi = calloc (1, sizeof *gi);
+      if (!gi)
+	return NULL;
+      if (cairo_surface_set_user_data (source, &gl_image_key, gi,
+				       gl_free_image)
+	  != CAIRO_STATUS_SUCCESS)
+	{
+	  free (gi);
+	  return NULL;
+	}
+    }
+
+  /* An image that is too long gets a lower resolution.  */
+  int width = min ((intmax_t) img->width * scale, gl_max_texture_size);
+  int height = min ((intmax_t) img->height * scale, gl_max_texture_size);
+  cairo_surface_t *surface;
+  if (gl_canvas_p (img, source, width, height))
+    {
+      surface = cairo_surface_reference (source);
+      width = cairo_image_surface_get_width (source);
+      height = cairo_image_surface_get_height (source);
+    }
+  else
+    {
+      surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, width,
+					    height);
+      cairo_surface_set_device_scale (surface, (double) width / img->width,
+				      (double) height / img->height);
+      cairo_t *cr = cairo_create (surface);
+      cairo_set_source (cr, pattern);
+      cairo_paint (cr);
+      cairo_destroy (cr);
+    }
+  cairo_surface_flush (surface);
+  const unsigned char *data = cairo_image_surface_get_data (surface);
+  if (!data)
+    {
+      cairo_surface_destroy (surface);
+      return NULL;
+    }
+
+  if (gi->texture && gi->generation == gl_generation
+      && gi->tex_width == width && gi->tex_height == height)
+    {
+      /* Quads that show the old content may be waiting.  */
+      if (gl_color_texture == gi->texture)
+	gl_flush ();
+      glActiveTexture (GL_TEXTURE0 + GL_UNIT_UPLOAD);
+      glBindTexture (GL_TEXTURE_2D, gi->texture);
+    }
+  else
+    {
+      if (gi->texture && gi->generation == gl_generation)
+	{
+	  if (gl_color_texture == gi->texture)
+	    gl_use_color_texture (gl_color.texture);
+	  glDeleteTextures (1, &gi->texture);
+	}
+      gi->texture = gl_new_argb_texture (width, height);
+      if (cairo_image_surface_get_format (surface) == CAIRO_FORMAT_RGB24)
+	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+    }
+  glPixelStorei (GL_UNPACK_ROW_LENGTH,
+		 cairo_image_surface_get_stride (surface) / 4);
+  glTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA,
+		   GL_UNSIGNED_BYTE, data);
+  cairo_surface_destroy (surface);
+
+  gi->generation = gl_generation;
+  gi->tex_width = width;
+  gi->tex_height = height;
+  gi->width = img->width;
+  gi->height = img->height;
+  gi->scale = scale;
+  gi->refresh = img->refresh;
+  return gi;
+}
+
+
+/* EGL window surfaces.  */
+
+static void
+gl_destroy_surface (struct gl_frame *g)
+{
+  if (g->surface != EGL_NO_SURFACE)
+    {
+      if (gl_current_surface == g->surface)
+	gl_make_current (EGL_NO_SURFACE);
+      eglDestroySurface (gl_display, g->surface);
+      g->surface = EGL_NO_SURFACE;
+    }
+#ifdef HAVE_PGTK
+  if (g->egl_window)
+    wl_egl_window_destroy (g->egl_window);
+  if (g->subsurface)
+    wl_subsurface_destroy (g->subsurface);
+  if (g->wl_surface)
+    wl_surface_destroy (g->wl_surface);
+  g->egl_window = NULL;
+  g->subsurface = NULL;
+  g->wl_surface = NULL;
+  g->parent_surface = NULL;
+  g->shown_width = g->shown_height = 0;
+#else
+  xcb_flush (gl_connection);
+#endif
+}
+
+#ifdef HAVE_PGTK
+
+/* Return the toplevel GDK window of the frame of G, which the Wayland
+   surface belongs to, and store the position of the frame in it.  */
+static GdkWindow *
+gl_toplevel_window (struct gl_frame *g, int *x, int *y)
+{
+  GdkWindow *window = gtk_widget_get_window (FRAME_GTK_WIDGET (g->f));
+  *x = *y = 0;
+  while (window && gdk_window_get_window_type (window) == GDK_WINDOW_CHILD)
+    {
+      int wx, wy;
+      gdk_window_get_position (window, &wx, &wy);
+      *x += wx;
+      *y += wy;
+      window = gdk_window_get_parent (window);
+    }
+  return window;
+}
+
+/* Prepare the EGL surface of G for its render target.  Return false if
+   the frame has no window to show it in.  */
+static bool
+gl_prepare_surface (struct gl_frame *g)
+{
+  int x, y;
+  GdkWindow *window = gl_toplevel_window (g, &x, &y);
+  struct wl_surface *parent
+    = window ? gdk_wayland_window_get_wl_surface (window) : NULL;
+  if (!parent)
+    return false;
+
+  if (g->surface == EGL_NO_SURFACE || g->parent_surface != parent)
+    {
+      gl_destroy_surface (g);
+      struct wl_compositor *compositor
+	= gdk_wayland_display_get_wl_compositor (gl_dpyinfo->gdpy);
+      g->wl_surface = wl_compositor_create_surface (compositor);
+      g->subsurface = wl_subcompositor_get_subsurface (gl_subcompositor,
+						       g->wl_surface, parent);
+      wl_subsurface_place_below (g->subsurface, parent);
+      wl_subsurface_set_desync (g->subsurface);
+      wl_subsurface_set_position (g->subsurface, x, y);
+      g->subsurface_x = x;
+      g->subsurface_y = y;
+      g->egl_window = wl_egl_window_create (g->wl_surface,
+					    g->width, g->height);
+      g->surface = eglCreatePlatformWindowSurface (gl_display, gl_config,
+						   g->egl_window, NULL);
+      if (g->surface == EGL_NO_SURFACE)
+	{
+	  gl_destroy_surface (g);
+	  return false;
+	}
+      g->parent_surface = parent;
+    }
+  else
+    {
+      wl_egl_window_resize (g->egl_window, g->width, g->height, 0, 0);
+      if (g->subsurface_x != x || g->subsurface_y != y)
+	{
+	  wl_subsurface_set_position (g->subsurface, x, y);
+	  g->subsurface_x = x;
+	  g->subsurface_y = y;
+	  /* The position takes effect when GTK draws next.  */
+	  gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
+	}
+    }
+  wl_surface_set_buffer_scale (g->wl_surface, g->scale);
+  return true;
+}
+
+/* Paint the widget of F on CR if F draws with OpenGL: transparent where
+   the subsurface shows the frame, and with the frame's background
+   elsewhere.  Return whether that was done.  GTK can ask for this in
+   the middle of a cycle, when Emacs looks for input.  */
+bool
+gl_paint_widget (struct frame *f, cairo_t *cr)
+{
+  struct gl_frame *g = gl_frame (f);
+  if (!g || !g->texture)
+    return false;
+  if (g->surface == EGL_NO_SURFACE && !g->in_cycle)
+    gfx_drv->present (f);
+
+  GLubyte bg[4];
+  gl_unpack_color (FRAME_BACKGROUND_PIXEL (f), bg);
+  cairo_save (cr);
+  cairo_set_source_rgb (cr, bg[0] / 255.0, bg[1] / 255.0, bg[2] / 255.0);
+  cairo_paint (cr);
+  cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
+  cairo_rectangle (cr, 0, 0, g->shown_width, g->shown_height);
+  cairo_fill (cr);
+  cairo_restore (cr);
+  return true;
+}
+
+/* GDK destroys the Wayland surface of a window that it hides.  */
+static void
+gl_widget_unmapped (GtkWidget *widget, gpointer data)
+{
+  gl_destroy_surface (data);
+}
+
+/* A compositor need not show the subsurface where the surface above it
+   is declared opaque.  GTK does that when it lays out TOPLEVEL and when
+   the style changes.  */
+static void
+gl_clear_opaque_region (GtkWidget *toplevel)
+{
+  GdkWindow *window = gtk_widget_get_window (toplevel);
+  if (window)
+    gdk_window_set_opaque_region (window, NULL);
+}
+
+static void
+gl_prepare_toplevel (GtkWidget *toplevel)
+{
+  g_signal_connect_swapped (toplevel, "size-allocate",
+			    G_CALLBACK (gl_clear_opaque_region), toplevel);
+  g_signal_connect_swapped (toplevel, "style-updated",
+			    G_CALLBACK (gl_clear_opaque_region), toplevel);
+  gl_clear_opaque_region (toplevel);
+}
+
+#else /* !HAVE_PGTK */
+
+static bool
+gl_prepare_surface (struct gl_frame *g)
+{
+  /* The X server must get what was requested so far on the other
+     connection before the next picture.  */
+  Display *dpy = gl_dpyinfo->display;
+  if (NextRequest (dpy) != gl_synced_request)
+    {
+      XSync (dpy, False);
+      gl_synced_request = NextRequest (dpy);
+    }
+
+  if (g->surface == EGL_NO_SURFACE)
+    {
+      xcb_window_t window = FRAME_X_WINDOW (g->f);
+      g->surface = eglCreatePlatformWindowSurface (gl_display, gl_config,
+						   &window, NULL);
+    }
+  return g->surface != EGL_NO_SURFACE;
+}
+
+#endif /* !HAVE_PGTK */
+
+/* Show the render target of G.  */
+static void
+gl_present (struct gl_frame *g)
+{
+  g->needs_present = true;
+  if (!g->texture || !gl_prepare_surface (g) || !gl_make_current (g->surface))
+    return;
+  gl_flush ();
+  eglSwapInterval (gl_display, 0);
+
+  /* On X11 the window can have another size than the frame until Emacs
+     learns about it.  */
+  EGLint window_width = g->width, window_height = g->height;
+  eglQuerySurface (gl_display, g->surface, EGL_WIDTH, &window_width);
+  eglQuerySurface (gl_display, g->surface, EGL_HEIGHT, &window_height);
+  int width = min (g->width, window_width);
+  int height = min (g->height, window_height);
+
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, g->fbo);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
+  if (width < window_width || height < window_height)
+    {
+      GLubyte bg[4];
+      gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), bg);
+      glClearColor (bg[0] / 255.0f, bg[1] / 255.0f, bg[2] / 255.0f, 1);
+      glClear (GL_COLOR_BUFFER_BIT);
+    }
+  glBlitFramebuffer (0, 0, width, height,
+		     0, window_height, width, window_height - height,
+		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  g->needs_present = !eglSwapBuffers (gl_display, g->surface);
+
+#ifndef HAVE_PGTK
+  /* Nothing else reads the events and errors of this connection.  */
+  xcb_flush (gl_connection);
+  xcb_generic_event_t *event;
+  while ((event = xcb_poll_for_event (gl_connection)))
+    free (event);
+#else
+  if (g->shown_width != g->width / g->scale
+      || g->shown_height != g->height / g->scale)
+    {
+      g->shown_width = g->width / g->scale;
+      g->shown_height = g->height / g->scale;
+      gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
+
+      /* The picture that cairo drew is as large, and not needed.  */
+      pgtk_cr_destroy_frame_context (g->f);
+      if (FRAME_X_OUTPUT (g->f)->cr_active)
+	cairo_destroy (FRAME_X_OUTPUT (g->f)->cr_active);
+      FRAME_X_OUTPUT (g->f)->cr_active = NULL;
+    }
+#endif
+}
+
+
+/* Setting up and shutting down.  */
+
+static GLuint
+gl_compile_shader (GLenum type, const char *source)
+{
+  GLuint shader = glCreateShader (type);
+  glShaderSource (shader, 1, &source, NULL);
+  glCompileShader (shader);
+  return shader;
+}
+
+/* Create the objects that all frames share.  */
+static bool
+gl_create_objects (void)
+{
+  GLuint vertex = gl_compile_shader (GL_VERTEX_SHADER, gl_vertex_shader);
+  GLuint fragment = gl_compile_shader (GL_FRAGMENT_SHADER, gl_fragment_shader);
+  gl_program = glCreateProgram ();
+  glAttachShader (gl_program, vertex);
+  glAttachShader (gl_program, fragment);
+  glLinkProgram (gl_program);
+  glDeleteShader (vertex);
+  glDeleteShader (fragment);
+  GLint linked = 0;
+  glGetProgramiv (gl_program, GL_LINK_STATUS, &linked);
+  if (!linked)
+    return false;
+  glUseProgram (gl_program);
+  gl_target_size = glGetUniformLocation (gl_program, "target_size");
+  glUniform1i (glGetUniformLocation (gl_program, "coverage_atlas"),
+	       GL_UNIT_COVERAGE);
+  glUniform1i (glGetUniformLocation (gl_program, "color_texture"),
+	       GL_UNIT_COLOR);
+
+  glGenVertexArrays (1, &gl_vertex_array);
+  glBindVertexArray (gl_vertex_array);
+  glGenBuffers (1, &gl_vertex_buffer);
+  glBindBuffer (GL_ARRAY_BUFFER, gl_vertex_buffer);
+  int stride = sizeof (struct gl_quad);
+  glVertexAttribPointer (0, 4, GL_SHORT, GL_FALSE, stride,
+			 (void *) offsetof (struct gl_quad, x));
+  glVertexAttribPointer (1, 4, GL_FLOAT, GL_FALSE, stride,
+			 (void *) offsetof (struct gl_quad, tex_x));
+  glVertexAttribPointer (2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
+			 (void *) offsetof (struct gl_quad, color));
+  glVertexAttribIPointer (3, 1, GL_UNSIGNED_INT, stride,
+			  (void *) offsetof (struct gl_quad, source));
+  for (int i = 0; i < 4; i++)
+    {
+      glEnableVertexAttribArray (i);
+      glVertexAttribDivisor (i, 1);
+    }
+
+  glEnable (GL_BLEND);
+  glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+  glGetIntegerv (GL_MAX_TEXTURE_SIZE, &gl_max_texture_size);
+  /* The limit of a cairo surface.  */
+  gl_max_texture_size = min (gl_max_texture_size, 32767);
+
+  gl_coverage.texture = gl_new_texture (GL_R8, gl_coverage.size,
+					gl_coverage.size);
+  glActiveTexture (GL_TEXTURE0 + GL_UNIT_COVERAGE);
+  glBindTexture (GL_TEXTURE_2D, gl_coverage.texture);
+  gl_color.texture = gl_new_argb_texture (gl_color.size, gl_color.size);
+  gl_color_texture = gl_color.texture;
+  gl_reset_atlases ();
+  return glGetError () == GL_NO_ERROR;
+}
+
+/* Find a configuration for the windows of Emacs with 8 bits per
+   color channel.  */
+static bool
+gl_choose_config (void)
+{
+  static const EGLint attributes[] = {
+    EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+    EGL_NONE
+  };
+  EGLConfig configs[256];
+  EGLint n = 0;
+  if (!eglChooseConfig (gl_display, attributes, configs, 256, &n))
+    return false;
+
+  bool found = false;
+  for (int i = 0; i < n; i++)
+    {
+      EGLint red, alpha;
+      eglGetConfigAttrib (gl_display, configs[i], EGL_RED_SIZE, &red);
+      eglGetConfigAttrib (gl_display, configs[i], EGL_ALPHA_SIZE, &alpha);
+      if (red != 8)
+	continue;
+#ifdef HAVE_PGTK
+      /* The subsurface is opaque.  */
+      if (!found || alpha == 0)
+	{
+	  gl_config = configs[i];
+	  found = true;
+	  if (alpha == 0)
+	    break;
+	}
+#else
+      EGLint visual;
+      eglGetConfigAttrib (gl_display, configs[i], EGL_NATIVE_VISUAL_ID,
+			  &visual);
+      if (visual == XVisualIDFromVisual (gl_dpyinfo->visual))
+	{
+	  gl_config = configs[i];
+	  found = true;
+	  break;
+	}
+#endif
+    }
+  return found;
+}
+
+#ifdef HAVE_PGTK
+
+static void
+gl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
+		    const char *interface, uint32_t version)
+{
+  if (strcmp (interface, wl_subcompositor_interface.name) == 0)
+    gl_subcompositor = wl_registry_bind (registry, name,
+					 &wl_subcompositor_interface, 1);
+}
+
+static void
+gl_registry_global_remove (void *data, struct wl_registry *registry,
+			   uint32_t name)
+{
+}
+
+/* Get the interface that creates subsurfaces, with an event queue of
+   its own so that no event for GDK is dispatched.  */
+static bool
+gl_bind_subcompositor (struct wl_display *display)
+{
+  static const struct wl_registry_listener listener = {
+    gl_registry_global, gl_registry_global_remove
+  };
+  struct wl_event_queue *queue = wl_display_create_queue (display);
+  struct wl_display *wrapper = wl_proxy_create_wrapper (display);
+  wl_proxy_set_queue ((struct wl_proxy *) wrapper, queue);
+  struct wl_registry *registry = wl_display_get_registry (wrapper);
+  wl_proxy_wrapper_destroy (wrapper);
+  wl_registry_add_listener (registry, &listener, NULL);
+  wl_display_roundtrip_queue (display, queue);
+  wl_registry_destroy (registry);
+  if (gl_subcompositor)
+    wl_proxy_set_queue ((struct wl_proxy *) gl_subcompositor, NULL);
+  wl_event_queue_destroy (queue);
+  return gl_subcompositor != NULL;
+}
+
+#endif /* HAVE_PGTK */
+
+/* Whether the context draws with the CPU, which is slower than what
+   Emacs does without OpenGL.  */
+static bool
+gl_software_renderer_p (void)
+{
+  return (!gl_renderer || strstr (gl_renderer, "llvmpipe")
+	  || strstr (gl_renderer, "softpipe")
+	  || strstr (gl_renderer, "SwiftShader"));
+}
+
+/* Create the EGL context for gl_dpyinfo.  Return false if that does not
+   work.  */
+static bool
+gl_init_display (void)
+{
+#ifdef HAVE_PGTK
+  if (!GDK_IS_WAYLAND_DISPLAY (gl_dpyinfo->gdpy))
+    return false;
+  struct wl_display *wl_display
+    = gdk_wayland_display_get_wl_display (gl_dpyinfo->gdpy);
+  gl_display = eglGetPlatformDisplay (EGL_PLATFORM_WAYLAND_KHR, wl_display,
+				      NULL);
+#else
+  Visual *visual = gl_dpyinfo->visual;
+  if (visual->red_mask != 0xFF0000 || visual->green_mask != 0xFF00
+      || visual->blue_mask != 0xFF)
+    return false;
+  gl_connection = xcb_connect (DisplayString (gl_dpyinfo->display), NULL);
+  gl_synced_request = 0;
+  if (xcb_connection_has_error (gl_connection))
+    return false;
+  EGLAttrib screen[] = {
+    EGL_PLATFORM_XCB_SCREEN_EXT, XScreenNumberOfScreen (gl_dpyinfo->screen),
+    EGL_NONE
+  };
+  gl_display = eglGetPlatformDisplay (EGL_PLATFORM_XCB_EXT, gl_connection,
+				      screen);
+#endif
+  if (gl_display == EGL_NO_DISPLAY
+      || !eglInitialize (gl_display, NULL, NULL))
+    return false;
+
+  EGLint attributes[] = {
+    EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE, EGL_NONE, EGL_NONE
+  };
+  const char *extensions = eglQueryString (gl_display, EGL_EXTENSIONS);
+  if (!extensions || !strstr (extensions, "EGL_KHR_surfaceless_context")
+      || !eglBindAPI (EGL_OPENGL_ES_API) || !gl_choose_config ())
+    return false;
+  /* Without this, some drivers end the process when the GPU was reset.  */
+  gl_get_reset_status = NULL;
+  if (strstr (extensions, "EGL_EXT_create_context_robustness"))
+    {
+      attributes[2] = EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT;
+      attributes[3] = EGL_LOSE_CONTEXT_ON_RESET_EXT;
+      gl_get_reset_status = ((PFNGLGETGRAPHICSRESETSTATUSEXTPROC)
+			     eglGetProcAddress ("glGetGraphicsResetStatusEXT"));
+    }
+  gl_context = eglCreateContext (gl_display, gl_config, EGL_NO_CONTEXT,
+				 attributes);
+  if (gl_context == EGL_NO_CONTEXT
+      || !gl_make_current (EGL_NO_SURFACE))
+    return false;
+
+  gl_renderer = (const char *) glGetString (GL_RENDERER);
+  char *force = getenv ("EMACS_GPU_SOFTWARE");
+  if (gl_software_renderer_p () && !(force && *force))
+    return false;
+#ifdef HAVE_PGTK
+  if (!gl_bind_subcompositor (wl_display))
+    return false;
+#endif
+  return gl_create_objects ();
+}
+
+static void gl_free_frame (struct gl_frame *);
+
+/* Free everything that depends on the display.  */
+static void
+gl_shutdown (void)
+{
+  while (gl_frames)
+    gl_free_frame (gl_frames);
+#ifdef HAVE_PGTK
+  if (gl_subcompositor)
+    wl_subcompositor_destroy (gl_subcompositor);
+  gl_subcompositor = NULL;
+#endif
+  if (gl_display != EGL_NO_DISPLAY)
+    {
+      eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+		      EGL_NO_CONTEXT);
+      if (gl_context != EGL_NO_CONTEXT)
+	eglDestroyContext (gl_display, gl_context);
+      eglTerminate (gl_display);
+    }
+#ifndef HAVE_PGTK
+  if (gl_connection)
+    xcb_disconnect (gl_connection);
+  gl_connection = NULL;
+#endif
+  gl_display = EGL_NO_DISPLAY;
+  gl_context = EGL_NO_CONTEXT;
+  gl_current_surface = EGL_NO_SURFACE;
+  gl_current_p = false;
+  gl_scratch_texture = gl_scratch_fbo = 0;
+  gl_scratch_width = gl_scratch_height = 0;
+  if (gl_recover_source)
+    g_source_remove (gl_recover_source);
+  gl_recover_source = 0;
+  gl_lost_p = false;
+  gl_dpyinfo = NULL;
+  gl_ready = false;
+  gl_generation++;
+}
+
+/* Forget DPYINFO, whose connection is about to be closed.  */
+void
+gl_display_closed (Display_Info *dpyinfo)
+{
+  if (dpyinfo == gl_dpyinfo)
+    gl_shutdown ();
+}
+
+/* Return whether Emacs can draw with OpenGL, on the display that uses it
+   or else on the one opened last.  */
+bool
+gl_available_p (void)
+{
+  if (!gl_ready && x_display_list && gl_dpyinfo != x_display_list)
+    {
+      block_input ();
+      gl_dpyinfo = x_display_list;
+      gl_ready = gl_init_display ();
+      if (!gl_ready)
+	{
+	  gl_shutdown ();
+	  gl_dpyinfo = x_display_list;
+	}
+      gl_leave ();
+      unblock_input ();
+    }
+  return gl_ready;
+}
+
+const char *
+gl_renderer_name (void)
+{
+  return gl_available_p () ? gl_renderer : NULL;
+}
+
+#ifdef HAVE_PGTK
+/* The next cycle gives the frame a render target of the new scale, which
+   starts empty.  */
+static void
+gl_scale_changed (GtkWidget *widget, GParamSpec *property, gpointer data)
+{
+  struct gl_frame *g = data;
+  SET_FRAME_GARBAGED (g->f);
+}
+#endif
+
+/* Make the render target of G as large as its frame, in device pixels.  */
+static void
+gl_resize_target (struct gl_frame *g)
+{
+#ifdef HAVE_PGTK
+  g->scale = gtk_widget_get_scale_factor (FRAME_GTK_WIDGET (g->f));
+#endif
+  int scale = g->scale;
+  int width = min (max (1, FRAME_PIXEL_WIDTH (g->f)) * scale,
+		   gl_max_texture_size);
+  int height = min (max (1, FRAME_PIXEL_HEIGHT (g->f)) * scale,
+		    gl_max_texture_size);
+  if (g->texture && g->width == width && g->height == height)
+    return;
+
+  if (g->texture)
+    glDeleteTextures (1, &g->texture);
+  else
+    glGenFramebuffers (1, &g->fbo);
+  g->texture = gl_new_texture (GL_RGBA8, width, height);
+  g->width = width;
+  g->height = height;
+  glBindFramebuffer (GL_FRAMEBUFFER, g->fbo);
+  glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+			  g->texture, 0);
+  GLubyte bg[4];
+  gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), bg);
+  glClearColor (bg[0] / 255.0f, bg[1] / 255.0f, bg[2] / 255.0f, 1);
+  glClear (GL_COLOR_BUFFER_BIT);
+}
+
+/* Close the cycle of G, if one is open, and return to the one around
+   it.  */
+static void
+gl_close_cycle (struct gl_frame *g)
+{
+  g->in_cycle = false;
+  if (gl_cycle_frame == g)
+    {
+      gl_flush ();
+      gl_cycle_frame = gl_frames;
+      while (gl_cycle_frame && !gl_cycle_frame->in_cycle)
+	gl_cycle_frame = gl_cycle_frame->next;
+    }
+}
+
+static void
+gl_free_frame (struct gl_frame *g)
+{
+  gl_close_cycle (g);
+  if (g->present_source)
+    g_source_remove (g->present_source);
+  gl_destroy_surface (g);
+#ifdef HAVE_PGTK
+  g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->unmap_handler);
+  g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->scale_handler);
+#endif
+  if (g->texture && gl_enter ())
+    {
+      glDeleteFramebuffers (1, &g->fbo);
+      glDeleteTextures (1, &g->texture);
+    }
+  gl_leave ();
+  gfx_free_frame_state (g->f);
+
+  struct gl_frame **p = &gl_frames;
+  while (*p != g)
+    p = &(*p)->next;
+  *p = g->next;
+  xfree (g);
+}
+
+
+/* The driver.  */
+
+static bool
+gl_drv_frame_ready (struct frame *f)
+{
+  return gl_frame (f) != NULL;
+}
+
+static void
+gl_reset_clip (struct gl_frame *g)
+{
+  g->clip = (struct gl_box) { 0, 0, g->width, g->height };
+}
+
+static void
+gl_drv_begin_frame (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  gl_flush ();
+  if (!gl_enter () || (gl_get_reset_status && gl_get_reset_status ())
+#ifndef HAVE_PGTK
+      || xcb_connection_has_error (gl_connection)
+#endif
+      )
+    gl_lost ();
+  gl_resize_target (g);
+  gl_reset_clip (g);
+  g->in_cycle = true;
+  gl_cycle_frame = g;
+}
+
+static void
+gl_drv_end_frame (struct frame *f, bool present_p)
+{
+  struct gl_frame *g = gl_frame (f);
+  gl_close_cycle (g);
+  if (present_p)
+    gl_present (g);
+  else
+    g->needs_present = true;
+  gl_leave ();
+  /* gl_recover does nothing if it runs while a cycle is open.  */
+  if (gl_lost_p)
+    gl_lost ();
+}
+
+static void
+gl_drv_present (struct frame *f)
+{
+  gl_present (gl_frame (f));
+  gl_leave ();
+}
+
+static gboolean
+gl_present_held (gpointer data)
+{
+  struct gl_frame *g = data;
+  g->present_source = 0;
+  if (!g->in_cycle)
+    gfx_present_held (g->f);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+gl_drv_present_later (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  if (!g->present_source)
+    g->present_source = g_idle_add_full (G_PRIORITY_HIGH_IDLE,
+					 gl_present_held, g, NULL);
+}
+
+static bool
+gl_drv_in_cycle (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  return g && g->in_cycle;
+}
+
+static bool
+gl_drv_pending_present (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  return g && g->needs_present;
+}
+
+static void
+gl_drv_clip_to_glyph_string (struct glyph_string *s)
+{
+  struct gl_frame *g = gl_frame (s->f);
+  NativeRectangle r;
+  get_glyph_string_clip_rect (s, &r);
+  struct gl_box box = gl_scaled_box (g, r.x, r.y, r.width, r.height);
+  gl_reset_clip (g);
+  g->clip.x0 = max (g->clip.x0, box.x0);
+  g->clip.y0 = max (g->clip.y0, box.y0);
+  g->clip.x1 = min (g->clip.x1, box.x1);
+  g->clip.y1 = min (g->clip.y1, box.y1);
+}
+
+static void
+gl_drv_clip_to_columns (struct frame *f, int x, int width)
+{
+  struct gl_frame *g = gl_frame (f);
+  g->clip.x0 = max (g->clip.x0, x * g->scale);
+  g->clip.x1 = min (g->clip.x1, (x + width) * g->scale);
+}
+
+static void
+gl_drv_clear_clip (struct frame *f)
+{
+  gl_reset_clip (gl_frame (f));
+}
+
+static void
+gl_drv_fill_rect (struct frame *f, int x, int y, int width, int height,
+		  unsigned long color)
+{
+  struct gl_frame *g = gl_frame (f);
+  GLubyte rgba[4];
+  gl_unpack_color (color, rgba);
+  gl_add_quad (g, gl_scaled_box (g, x, y, width, height), GL_SOURCE_SOLID,
+	       0, 0, 0, 0, rgba);
+}
+
+/* Make the scratch texture at least WIDTH x HEIGHT texels large.  */
+static void
+gl_grow_scratch (int width, int height)
+{
+  if (width <= gl_scratch_width && height <= gl_scratch_height)
+    return;
+  gl_scratch_width = max (width, gl_scratch_width);
+  gl_scratch_height = max (height, gl_scratch_height);
+  if (gl_scratch_texture)
+    glDeleteTextures (1, &gl_scratch_texture);
+  else
+    glGenFramebuffers (1, &gl_scratch_fbo);
+  gl_scratch_texture = gl_new_texture (GL_RGBA8, gl_scratch_width,
+				       gl_scratch_height);
+  glBindFramebuffer (GL_FRAMEBUFFER, gl_scratch_fbo);
+  glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+			  gl_scratch_texture, 0);
+}
+
+static void
+gl_drv_copy_region (struct frame *f, int x, int y, int width, int height,
+		    int dst_x, int dst_y)
+{
+  struct gl_frame *g = gl_frame (f);
+  int s = g->scale;
+  /* Keep both rectangles inside of the target.  */
+  int left = max (0, - min (x, dst_x)), top = max (0, - min (y, dst_y));
+  x = (x + left) * s, dst_x = (dst_x + left) * s;
+  y = (y + top) * s, dst_y = (dst_y + top) * s;
+  width = min ((width - left) * s, g->width - max (x, dst_x));
+  height = min ((height - top) * s, g->height - max (y, dst_y));
+  if (width <= 0 || height <= 0)
+    return;
+
+  /* OpenGL ES does not copy from a texture to itself.  */
+  gl_flush ();
+  gl_grow_scratch (width, height);
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, g->fbo);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, gl_scratch_fbo);
+  glBlitFramebuffer (x, y, x + width, y + height, 0, 0, width, height,
+		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, gl_scratch_fbo);
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, g->fbo);
+  glBlitFramebuffer (0, 0, width, height,
+		     dst_x, dst_y, dst_x + width, dst_y + height,
+		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+static bool
+gl_drv_font_ready_p (struct font *font)
+{
+  return gl_cairo_font (font) != NULL;
+}
+
+/* A glyph is asked for only while a cycle is open.  */
+static struct gfx_glyph *
+gl_drv_get_glyph (struct font *font, unsigned int code, unsigned long color)
+{
+  struct gl_glyph *e = gl_get_glyph (font, code, gl_cycle_frame->scale,
+				     color);
+  return e ? &e->g : NULL;
+}
+
+static void
+gl_drv_draw_glyph (struct frame *f, struct gfx_glyph *glyph, float x,
+		   float ybase, unsigned long color)
+{
+  struct gl_frame *g = gl_frame (f);
+  gl_draw_entry (g, (struct gl_glyph *) glyph,
+		 lrintf (x) * g->scale + glyph->bearing_x,
+		 lrintf (ybase) * g->scale - glyph->bearing_y, color);
+}
+
+static bool
+gl_drv_color_font_p (struct font *font)
+{
+  struct gl_font *gf = gl_font (font);
+  return gf && gf->color;
+}
+
+static void
+gl_drv_draw_color_glyph (struct frame *f, struct font *font, unsigned int code,
+			 float x, float ybase, unsigned long color)
+{
+  struct gfx_glyph *glyph = gl_drv_get_glyph (font, code, color);
+  if (glyph)
+    gl_drv_draw_glyph (f, glyph, x, ybase, color);
+}
+
+static void
+gl_drv_warm_glyph_cache (struct frame *f)
+{
+  struct face *face = FACE_FROM_ID_OR_NULL (f, DEFAULT_FACE_ID);
+  if (!face || !face->font || !gl_cairo_font (face->font))
+    return;
+  for (int c = 33; c < 127; c++)
+    {
+      unsigned code = face->font->driver->encode_char (face->font, c);
+      if (code != FONT_INVALID_CODE)
+	gl_get_glyph (face->font, code, gl_frame (f)->scale, 0);
+    }
+}
+
+/* A sprite with a longer side is refused, so that one sprite never
+   takes more than a small part of the atlas.  */
+enum { GL_MAX_SPRITE = 512 };
+
+static bool
+gl_drv_draw_sprite (struct frame *f, int c, int x, int y, int width,
+		    int height, unsigned long color)
+{
+  struct gl_frame *g = gl_frame (f);
+  width *= g->scale;
+  height *= g->scale;
+  if (width <= 0 || height <= 0
+      || width > GL_MAX_SPRITE || height > GL_MAX_SPRITE)
+    return false;
+
+  unsigned long long key
+    = gl_key (GL_KEY_SPRITE, ((unsigned long long) c << 32
+			      | width << 16 | height));
+  struct gl_glyph *e = gl_lookup_glyph (key);
+  if (!e)
+    {
+      unsigned char *pixels = malloc (width * height);
+      if (!pixels)
+	return false;
+      gfx_sprite_render (c, width, height, pixels);
+      e = gl_store_glyph (key, false, pixels, width, width, height, 0, 0);
+      free (pixels);
+    }
+  gl_draw_entry (g, e, x * g->scale, y * g->scale, color);
+  return true;
+}
+
+static void *
+gl_drv_image_texture (struct frame *f, struct image *img, int *width,
+		      int *height)
+{
+  struct gl_image *gi = gl_image_texture (img, gl_frame (f)->scale);
+  if (gi)
+    {
+      *width = gi->width;
+      *height = gi->height;
+    }
+  return gi;
+}
+
+static void
+gl_drv_draw_texture (struct frame *f, void *texture, float x, float y,
+		     float width, float height, float u0, float v0,
+		     float u1, float v1, float alpha)
+{
+  struct gl_frame *g = gl_frame (f);
+  struct gl_image *gi = texture;
+  /* A pixel whose center is on the border of two texels shows the left or
+     upper one.  The offset is larger than the rounding errors of the
+     GPU.  */
+  float tex_x = (u0 - 5e-7f) * gi->tex_width;
+  float tex_y = (v0 - 5e-7f) * gi->tex_height;
+  GLubyte rgba[4];
+  memset (rgba, lrintf (alpha * 255), sizeof rgba);
+  gl_use_color_texture (gi->texture);
+  gl_add_quad (g, gl_scaled_box (g, lrintf (x), lrintf (y), lrintf (width),
+				 lrintf (height)),
+	       GL_SOURCE_COLOR, tex_x, tex_y, (u1 - u0) * gi->tex_width,
+	       (v1 - v0) * gi->tex_height, rgba);
+}
+
+static void
+gl_drv_draw_bitmap (struct frame *f, unsigned short *bits, int dh, int bw,
+		    int width, int height, int x, int y, unsigned long color)
+{
+  struct gl_frame *g = gl_frame (f);
+  int s = g->scale;
+  width = min (width, 16);
+
+  /* FNV-1a.  */
+  unsigned long long hash = 0xCBF29CE484222325;
+  for (int row = 0; row < height; row++)
+    hash = (hash ^ bits[dh + row]) * 0x100000001B3;
+  hash = (hash ^ (width << 8 | s)) * 0x100000001B3;
+  hash = (hash ^ height) * 0x100000001B3;
+
+  unsigned long long key = gl_key (GL_KEY_FRINGE, hash);
+  struct gl_glyph *e = gl_lookup_glyph (key);
+  if (!e)
+    {
+      int w = width * s, h = height * s;
+      unsigned char *pixels = malloc (w * h);
+      if (!pixels)
+	return;
+      /* The lowest bit is the leftmost pixel.  */
+      for (int row = 0; row < h; row++)
+	for (int col = 0; col < w; col++)
+	  pixels[row * w + col] = bits[dh + row / s] >> (col / s) & 1 ? 255 : 0;
+      e = gl_store_glyph (key, false, pixels, w, w, h, 0, 0);
+      free (pixels);
+    }
+  gl_draw_entry (g, e, x * s, y * s, color);
+}
+
+static const cairo_user_data_key_t gl_stipple_key;
+
+/* Return a tile of the stipple with the bitmap id STIPPLE for F, or
+   NULL.  A small stipple is repeated in its tile.  */
+static struct gl_glyph *
+gl_stipple_tile (struct frame *f, ptrdiff_t stipple, int scale)
+{
+  Display_Info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  if (stipple <= 0 || stipple > dpyinfo->bitmaps_last)
+    return NULL;
+#ifdef HAVE_PGTK
+  cairo_pattern_t *pattern = dpyinfo->bitmaps[stipple - 1].pattern;
+#else
+  cairo_pattern_t *pattern
+    = x_bitmap_stipple (f, dpyinfo->bitmaps[stipple - 1].pixmap);
+#endif
+  cairo_surface_t *source;
+  if (!pattern
+      || cairo_pattern_get_surface (pattern, &source) != CAIRO_STATUS_SUCCESS)
+    return NULL;
+
+  uintptr_t serial
+    = (uintptr_t) cairo_surface_get_user_data (source, &gl_stipple_key);
+  if (!serial)
+    {
+      serial = gl_next_serial ();
+      cairo_surface_set_user_data (source, &gl_stipple_key, (void *) serial,
+				   NULL);
+    }
+  unsigned long long key
+    = gl_key (GL_KEY_STIPPLE, (unsigned long long) serial << 8 | scale);
+  struct gl_glyph *e = gl_lookup_glyph (key);
+  if (e)
+    return e;
+
+  int width = dpyinfo->bitmaps[stipple - 1].width;
+  int height = dpyinfo->bitmaps[stipple - 1].height;
+#ifdef HAVE_PGTK
+  width = cairo_image_surface_get_width (source);
+  height = cairo_image_surface_get_height (source);
+#endif
+  if (width <= 0 || height <= 0)
+    return NULL;
+  width *= (64 + width - 1) / width;
+  height *= (64 + height - 1) / height;
+  cairo_surface_t *surface
+    = cairo_image_surface_create (CAIRO_FORMAT_A8, width * scale,
+				  height * scale);
+  cairo_surface_set_device_scale (surface, scale, scale);
+  cairo_t *cr = cairo_create (surface);
+  cairo_pattern_set_extend (pattern, CAIRO_EXTEND_REPEAT);
+  cairo_pattern_set_filter (pattern, CAIRO_FILTER_NEAREST);
+  cairo_mask (cr, pattern);
+  cairo_destroy (cr);
+  cairo_surface_flush (surface);
+  const unsigned char *data = cairo_image_surface_get_data (surface);
+  if (data)
+    e = gl_store_glyph (key, false, data,
+			cairo_image_surface_get_stride (surface),
+			width * scale, height * scale, 0, 0);
+  cairo_surface_destroy (surface);
+  return e;
+}
+
+static void
+gl_drv_draw_stipple (struct frame *f, ptrdiff_t stipple, int x, int y,
+		     int width, int height, unsigned long color)
+{
+  struct gl_frame *g = gl_frame (f);
+  struct gl_glyph *e = gl_stipple_tile (f, stipple, g->scale);
+  if (!e || e->g.width <= 0)
+    return;
+  struct gl_box clip = g->clip;
+  struct gl_box box = gl_scaled_box (g, x, y, width, height);
+  g->clip = (struct gl_box) { max (clip.x0, box.x0), max (clip.y0, box.y0),
+			      min (clip.x1, box.x1), min (clip.y1, box.y1) };
+  for (int ty = g->clip.y0 / e->g.height * e->g.height; ty < g->clip.y1;
+       ty += e->g.height)
+    for (int tx = g->clip.x0 / e->g.width * e->g.width; tx < g->clip.x1;
+	 tx += e->g.width)
+      gl_draw_entry (g, e, tx, ty, color);
+  g->clip = clip;
+}
+
+/* Return COLOR lighter or darker, like x_alloc_lighter_color.  */
+static unsigned long
+gl_relief_color (unsigned long color, double factor, int delta)
+{
+  enum { DARK_BOOST_LIMIT = 48000 };
+  GLubyte rgba[4];
+  gl_unpack_color (color, rgba);
+  int old[3] = { rgba[0] * 257, rgba[1] * 257, rgba[2] * 257 };
+  int new[3];
+  int bright = (2 * old[0] + 3 * old[1] + old[2]) / 6;
+  int boost = 0;
+  if (bright < DARK_BOOST_LIMIT)
+    boost = delta * (1 - (double) bright / DARK_BOOST_LIMIT) * factor / 2;
+  for (int i = 0; i < 3; i++)
+    {
+      new[i] = min (0xFFFF, factor * old[i]);
+      new[i] = (factor < 1 ? max (0, new[i] - boost)
+		: min (0xFFFF, new[i] + boost));
+    }
+  if (new[0] >> 8 == rgba[0] && new[1] >> 8 == rgba[1]
+      && new[2] >> 8 == rgba[2])
+    for (int i = 0; i < 3; i++)
+      new[i] = min (0xFFFF, old[i] + delta);
+  return (new[0] >> 8) << 16 | (new[1] >> 8) << 8 | new[2] >> 8;
+}
+
+static void
+gl_drv_relief_colors (struct glyph_string *s, unsigned long *light,
+		      unsigned long *dark)
+{
+  unsigned long base;
+  if (s->face->use_box_color_for_shadows_p)
+    base = s->face->box_color;
+  else if (s->first_glyph->type == IMAGE_GLYPH && s->img->pixmap
+	   && !IMAGE_BACKGROUND_TRANSPARENT (s->img, s->f, 0))
+    base = IMAGE_BACKGROUND (s->img, s->f, 0);
+  else if (s->hl == DRAW_CURSOR)
+    base = gfx_drv->cursor_color (s->f);
+  else
+    base = s->face->background;
+  *light = gl_relief_color (base, 1.2, 0x8000);
+  *dark = gl_relief_color (base, 0.6, 0x4000);
+}
+
+static unsigned long
+gl_drv_frame_foreground (struct frame *f)
+{
+  return FRAME_FOREGROUND_PIXEL (f);
+}
+
+static unsigned long
+gl_drv_frame_background (struct frame *f)
+{
+  return FRAME_BACKGROUND_PIXEL (f);
+}
+
+static unsigned long
+gl_drv_cursor_color (struct frame *f)
+{
+#ifdef HAVE_PGTK
+  return FRAME_X_OUTPUT (f)->cursor_color;
+#else
+  return FRAME_X_OUTPUT (f)->cursor_pixel;
+#endif
+}
+
+static struct gfx_driver gl_driver =
+{
+  .name = "opengl",
+  .frame_ready = gl_drv_frame_ready,
+  .begin_frame = gl_drv_begin_frame,
+  .end_frame = gl_drv_end_frame,
+  .present = gl_drv_present,
+  .present_later = gl_drv_present_later,
+  .in_cycle = gl_drv_in_cycle,
+  .pending_present = gl_drv_pending_present,
+  .clip_to_glyph_string = gl_drv_clip_to_glyph_string,
+  .clip_to_columns = gl_drv_clip_to_columns,
+  .clear_clip = gl_drv_clear_clip,
+  .fill_rect = gl_drv_fill_rect,
+  .copy_region = gl_drv_copy_region,
+  .font_ready_p = gl_drv_font_ready_p,
+  .get_glyph = gl_drv_get_glyph,
+  .draw_glyph = gl_drv_draw_glyph,
+  .color_font_p = gl_drv_color_font_p,
+  .draw_color_glyph = gl_drv_draw_color_glyph,
+  .warm_glyph_cache = gl_drv_warm_glyph_cache,
+  .draw_sprite = gl_drv_draw_sprite,
+  .image_texture = gl_drv_image_texture,
+  .draw_texture = gl_drv_draw_texture,
+  .draw_bitmap = gl_drv_draw_bitmap,
+  .draw_stipple = gl_drv_draw_stipple,
+  .relief_colors = gl_drv_relief_colors,
+  .frame_foreground = gl_drv_frame_foreground,
+  .frame_background = gl_drv_frame_background,
+  .cursor_color = gl_drv_cursor_color,
+};
+
+
+/* The hooks of the terminal.  */
+
+static void (*gl_orig_delete_frame_hook) (struct frame *);
+
+static void
+gl_delete_frame (struct frame *f)
+{
+  gl_disable_frame (f);
+  gl_orig_delete_frame_hook (f);
+}
+
+static void
+gl_flush_display (struct frame *f)
+{
+  gfx_flush_display (f);
+#ifndef HAVE_PGTK
+  if (gl_frame (f) && NILP (Vinhibit_redisplay))
+    XFlush (FRAME_X_DISPLAY (f));
+#endif
+}
+
+static void
+gl_frame_up_to_date (struct frame *f)
+{
+  gfx_frame_up_to_date (f);
+#if !defined HAVE_PGTK && defined HAVE_XSYNC
+  if (gl_frame (f))
+    xg_finish_frame_sync (f);
+#endif
+}
+
+/* Draw the cursor of W, and tell the input method where it is.  */
+static void
+gl_draw_window_cursor (struct window *w, struct glyph_row *row, int x, int y,
+		       enum text_cursor_kinds cursor_type, int cursor_width,
+		       bool on_p, bool active_p)
+{
+  struct frame *f = WINDOW_XFRAME (w);
+  gfx_draw_window_cursor (w, row, x, y, cursor_type, cursor_width, on_p,
+			  active_p);
+  if (!on_p || !gl_frame (f) || w != XWINDOW (f->selected_window))
+    return;
+#ifdef HAVE_PGTK
+  pgtk_im_set_cursor_location (f, (WINDOW_TO_FRAME_PIXEL_X (w, x)
+				   + WINDOW_LEFT_FRINGE_WIDTH (w)
+				   + WINDOW_LEFT_MARGIN_WIDTH (w)),
+			       WINDOW_TO_FRAME_PIXEL_Y (w, y),
+			       w->phys_cursor_width, w->phys_cursor_height);
+#elif defined HAVE_X_I18N
+  if (FRAME_XIC (f))
+    xic_set_preeditarea (w, x, y);
+#endif
+}
+
+/* Make the terminal of F draw with gfxterm.c.  The frames that do not
+   use OpenGL still get the functions of the window system from
+   there.  */
+static void
+gl_patch_terminal (struct frame *f)
+{
+  static struct redisplay_interface *rif;
+  struct terminal *t = FRAME_TERMINAL (f);
+
+  if (!rif)
+    {
+      gfx_fallback.rif = t->rif;
+      rif = xmalloc (sizeof *rif);
+      *rif = *t->rif;
+      rif->write_glyphs = gfx_write_glyphs;
+      rif->scroll_run_hook = gfx_scroll_run;
+      rif->after_update_window_line_hook = gfx_after_update_window_line;
+      rif->flush_display = gl_flush_display;
+      rif->draw_fringe_bitmap = gfx_draw_fringe_bitmap;
+      rif->define_fringe_bitmap = gfx_define_fringe_bitmap;
+      rif->destroy_fringe_bitmap = gfx_destroy_fringe_bitmap;
+      rif->compute_glyph_string_overhangs = gfx_compute_glyph_string_overhangs;
+      rif->draw_glyph_string = gfx_draw_glyph_string;
+      rif->clear_frame_area = gfx_clear_frame_area;
+      rif->clear_under_internal_border = gfx_clear_under_internal_border;
+      rif->draw_window_cursor = gl_draw_window_cursor;
+      rif->draw_vertical_window_border = gfx_draw_vertical_window_border;
+      rif->draw_window_divider = gfx_draw_window_divider;
+      rif->shift_glyphs_for_insert = gfx_shift_glyphs_for_insert;
+    }
+  if (t->rif == rif)
+    return;
+  t->rif = rif;
+
+  gfx_fallback.update_begin = t->update_begin_hook;
+  gfx_fallback.update_end = t->update_end_hook;
+  gfx_fallback.clear_frame = t->clear_frame_hook;
+  gfx_fallback.frame_up_to_date = t->frame_up_to_date_hook;
+  t->update_begin_hook = gfx_update_begin;
+  t->update_end_hook = gfx_update_end;
+  t->clear_frame_hook = gfx_clear_frame;
+  t->frame_up_to_date_hook = gl_frame_up_to_date;
+
+  gl_orig_delete_frame_hook = t->delete_frame_hook;
+  t->delete_frame_hook = gl_delete_frame;
+}
+
+
+/* The interface for the rest of Emacs.  */
+
+/* Make F draw with OpenGL.  Return false if that is not possible.  */
+bool
+gl_enable_frame (struct frame *f)
+{
+  if (gl_frame (f))
+    return true;
+  if (!gl_available_p () || FRAME_DISPLAY_INFO (f) != gl_dpyinfo)
+    return false;
+
+  block_input ();
+  struct gl_frame *g = xzalloc (sizeof *g);
+  g->f = f;
+  g->scale = 1;
+  g->surface = EGL_NO_SURFACE;
+  g->next = gl_frames;
+  gl_frames = g;
+  gfx_drv = &gl_driver;
+  gl_patch_terminal (f);
+#ifdef HAVE_PGTK
+  gl_prepare_toplevel (FRAME_GTK_OUTER_WIDGET (f));
+  GtkWidget *widget = FRAME_GTK_WIDGET (f);
+  g->unmap_handler = g_signal_connect (widget, "unmap",
+				       G_CALLBACK (gl_widget_unmapped), g);
+  g->scale = gtk_widget_get_scale_factor (widget);
+  g->scale_handler = g_signal_connect (widget, "notify::scale-factor",
+				       G_CALLBACK (gl_scale_changed), g);
+#endif
+  gl_enter ();
+  gfx_warm_glyph_cache (f);
+  gl_leave ();
+  SET_FRAME_GARBAGED (f);
+  unblock_input ();
+  return true;
+}
+
+/* Make F use the renderer of the window system.  */
+void
+gl_disable_frame (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  if (g)
+    {
+      block_input ();
+      gl_free_frame (g);
+      SET_FRAME_GARBAGED (f);
+      unblock_input ();
+    }
+}
+
+/* Return a new cairo surface with the content of F's render target, or
+   NULL.  */
+cairo_surface_t *
+gl_capture_frame (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  if (!g || !g->texture)
+    return NULL;
+  cairo_surface_t *surface
+    = cairo_image_surface_create (CAIRO_FORMAT_RGB24, g->width, g->height);
+  unsigned char *data = cairo_image_surface_get_data (surface);
+  if (!data || !gl_enter ())
+    {
+      cairo_surface_destroy (surface);
+      return NULL;
+    }
+  gl_flush ();
+  int stride = cairo_image_surface_get_stride (surface);
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, g->fbo);
+  glPixelStorei (GL_PACK_ROW_LENGTH, stride / 4);
+  glReadPixels (0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, data);
+  gl_leave ();
+  for (int y = 0; y < g->height; y++)
+    for (int x = 0; x < g->width; x++)
+      {
+	unsigned char *p = data + y * stride + x * 4;
+	*(uint32_t *) p = p[0] << 16 | p[1] << 8 | p[2];
+      }
+  cairo_surface_mark_dirty (surface);
+  cairo_surface_set_device_scale (surface, g->scale, g->scale);
+  return surface;
+}
+
+/* Fill the area (X, Y, WIDTH, HEIGHT) of F with its background, now or
+   when the next cycle opens.  */
+void
+gl_clear_area (struct frame *f, int x, int y, int width, int height)
+{
+  if (gl_drv_in_cycle (f))
+    gl_drv_fill_rect (f, x, y, width, height, FRAME_BACKGROUND_PIXEL (f));
+  else
+    gfx_queue_clear (f, x, y, width, height);
+}
+
+/* Invert the colors of the area (X, Y, WIDTH, HEIGHT) of F and show
+   it.  */
+void
+gl_invert_area (struct frame *f, int x, int y, int width, int height)
+{
+  gl_drv_begin_frame (f);
+  glBlendFuncSeparate (GL_ONE_MINUS_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
+  gl_drv_fill_rect (f, x, y, width, height, 0xFFFFFF);
+  gl_flush ();
+  glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  gl_drv_end_frame (f, true);
+}
+
+/* Show F again after its window lost its content.  */
+void
+gl_expose_frame (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  if (!g->in_cycle && !FRAME_GARBAGED_P (f))
+    gl_drv_present (f);
+}
+
+#endif /* HAVE_GFX_GL */

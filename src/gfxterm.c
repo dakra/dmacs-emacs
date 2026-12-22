@@ -21,17 +21,15 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
    (glyph strings with their backgrounds, boxes, reliefs and decorations;
    compositions; cursors; fringe bitmaps; window borders and dividers;
    scroll blits; the render-cycle policy with its deferred presents) lives
-   here, written against the small driver vtable in gfxdrv.h.  The Metal
-   driver (mtlterm.m) is the only implementation today; a future OpenGL
-   driver plugs in underneath without touching this file.
+   here, written against the small driver vtable in gfxdrv.h.
 
-   The result is meant to look like that of the NS (CoreGraphics)
-   backend; when modifying it, compare against nsterm.m's equivalent
-   paths.  */
+   The result is meant to look like that of the window system's own
+   renderer; when modifying it, compare against the equivalent paths of
+   nsterm.m, xterm.c and pgtkterm.c.  */
 
 #include <config.h>
 
-/* Built whenever a gfx driver exists: Metal (macOS) or OpenGL (X11).  */
+/* Built whenever a gfx driver exists: Metal (macOS) or OpenGL (GNU/Linux).  */
 #if defined (HAVE_MTL) || defined (HAVE_GFX_GL)
 
 #include <math.h>
@@ -53,8 +51,8 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include TERM_HEADER
 #include "gfxdrv.h"
 
-/* The active driver, registered by the platform backend (mtl_setup_frame)
-   before any policy function can run.  */
+/* The active driver, registered by the platform backend before any policy
+   function can run.  */
 struct gfx_driver *gfx_drv = NULL;
 
 /* Original platform implementations for frames the GPU backend is NOT
@@ -62,7 +60,7 @@ struct gfx_driver *gfx_drv = NULL;
    frames):
    the patched rif/hooks are terminal-wide, so without this delegation
    those frames would render nothing at all.  Captured by the platform
-   glue before patching (mtl_patch_terminal_rif).  */
+   glue before patching.  */
 struct gfx_fallback_fns gfx_fallback = { NULL, NULL, NULL, NULL, NULL };
 
 /* Diagnostic counters surfaced by gpu-draw-stats.  */
@@ -131,6 +129,15 @@ struct gfx_frame_state
 
 static struct gfx_frame_state *gfx_frames = NULL;
 
+/* Whether to draw like nsterm.m where it and xterm.c differ.  */
+#ifdef HAVE_NS
+enum { GFX_NS_STYLE = 1 };
+#else
+enum { GFX_NS_STYLE = 0 };
+#endif
+
+bool gfx_suspended;
+
 static struct gfx_frame_state *
 gfx_state (struct frame *f)
 {
@@ -168,7 +175,7 @@ gfx_free_frame_state (struct frame *f)
 static bool
 gfx_ready (struct frame *f)
 {
-  return gfx_drv && gfx_drv->frame_ready (f);
+  return gfx_drv && !gfx_suspended && gfx_drv->frame_ready (f);
 }
 
 /* Is the GPU backend enabled on F?  For the terminal's own code.  */
@@ -465,6 +472,15 @@ gfx_draw_image_relief (struct glyph_string *s)
    Underline metrics.
    ----------------------------------------------------------------------- */
 
+/* Return the thickness of the lines that decorate S.  SCALED_P says
+   whether it depends on the font.  */
+static int
+gfx_line_thickness (struct glyph_string *s, bool scaled_p)
+{
+  struct font *font = scaled_p ? font_for_underline_metrics (s) : NULL;
+  return font && font->underline_thickness > 0 ? font->underline_thickness : 1;
+}
+
 /* Compute the underline offset below the baseline and its thickness,
    like ns_draw_text_decoration.  */
 static void
@@ -497,8 +513,7 @@ gfx_underline_metrics (struct glyph_string *s, int *position, int *thickness)
   val = WINDOW_BUFFER_LOCAL_VALUE (Qx_use_underline_position_properties,
                                    s->w);
   bool use_position_properties = !(NILP (val) || EQ (val, Qunbound));
-  int th = (font && font->underline_thickness > 0)
-           ? font->underline_thickness : 1;
+  int th = gfx_line_thickness (s, GFX_NS_STYLE || underline_line_scaling_flag);
   int pos;
 
   if (at_descent_line)
@@ -506,7 +521,7 @@ gfx_underline_metrics (struct glyph_string *s, int *position, int *thickness)
   else if (use_position_properties && font && font->underline_position >= 0)
     pos = font->underline_position;
   else if (font)
-    pos = font->descent / 2;
+    pos = (font->descent + !GFX_NS_STYLE) / 2;
   else
     pos = minimum_offset;
 
@@ -515,10 +530,15 @@ gfx_underline_metrics (struct glyph_string *s, int *position, int *thickness)
 
   /* Keep the underline inside the cell.  NS computes DESCENT as
      unsigned, so a :position larger than the descent UNDERFLOWS and the
-     first clamp snaps it to the row bottom; mirror that (pos < 0 below)
-     or a big :position would cross the glyphs instead.  */
-  if (pos < 0 || descent <= pos) { pos = descent - 1; th = 1; }
-  else if (descent < pos + th)     th = 1;
+     first clamp snaps it to the row bottom; mirror that (pos < 0 below).
+     The others then draw it across the glyphs.  */
+  if ((GFX_NS_STYLE && pos < 0) || descent <= pos)
+    {
+      pos = descent - 1;
+      th = 1;
+    }
+  else if (descent < pos + th)
+    th = GFX_NS_STYLE ? 1 : descent - pos;
 
   *position = pos;
   *thickness = th;
@@ -528,6 +548,21 @@ gfx_underline_metrics (struct glyph_string *s, int *position, int *thickness)
    Composition glyph strings.
    ----------------------------------------------------------------------- */
 
+/* Draw the outline of a rectangle in COLOR, with lines LINE_WIDTH
+   pixels wide inside of it.  */
+static void
+gfx_draw_outline (struct frame *f, int x, int y, int width, int height,
+                  int line_width, unsigned long color)
+{
+  int t = min (line_width, min (width, height));
+  if (t <= 0)
+    return;
+  gfx_drv->fill_rect (f, x, y, width, t, color);
+  gfx_drv->fill_rect (f, x, y + height - t, width, t, color);
+  gfx_drv->fill_rect (f, x, y, t, height, color);
+  gfx_drv->fill_rect (f, x + width - t, y, t, height, color);
+}
+
 /* Draw GLYPH of FONT at X, Y for S.  COLOR_FONT_P is what the driver's
    color_font_p says about FONT.  */
 static void
@@ -535,10 +570,11 @@ gfx_draw_font_glyph (struct glyph_string *s, struct font *font,
                      bool color_font_p, unsigned int glyph, int x, int y,
                      unsigned long fg)
 {
-  /* Like NS, draw the glyphs of compositions twice to make up for a
-     missing bold font.  */
+  /* Drawing it twice makes up for a missing bold font.  NS does that for
+     compositions only.  */
   int times = (s->face && s->face->overstrike
-               && s->first_glyph->type == COMPOSITE_GLYPH ? 2 : 1);
+               && (!GFX_NS_STYLE || s->first_glyph->type == COMPOSITE_GLYPH)
+               ? 2 : 1);
   struct gfx_glyph *ge = (color_font_p ? NULL
                           : gfx_drv->get_glyph (font, glyph, fg));
   if (color_font_p || (ge && ge->width > 0))
@@ -546,7 +582,7 @@ gfx_draw_font_glyph (struct glyph_string *s, struct font *font,
   for (int i = 0; i < times; i++)
     if (color_font_p)
       gfx_drv->draw_color_glyph (s->f, font, glyph, (float) (x + i),
-                                 (float) y);
+                                 (float) y, fg);
     else if (ge && ge->width > 0)
       gfx_drv->draw_glyph (s->f, ge, (float) (x + i), (float) y, fg);
 }
@@ -588,7 +624,9 @@ gfx_draw_composite_glyph_string (struct glyph_string *s, unsigned long fg)
   if (!s->font || !gfx_drv->font_ready_p (s->font) || s->font_not_found_p)
     {
       /* Placeholder outline when the composition's font is missing.  */
-      if (s->cmp_from == 0)
+      if (s->cmp_from == 0 && !GFX_NS_STYLE)
+        gfx_draw_outline (s->f, x, s->y, s->width, s->height, 1, fg);
+      else if (s->cmp_from == 0)
         {
           unsigned long cc = gfx_drv->cursor_color (s->f);
           gfx_drv->fill_rect (s->f, s->x, s->y, s->width - 1, 1, cc);
@@ -732,12 +770,13 @@ gfx_draw_glyphless_glyph_string (struct glyph_string *s, unsigned long fg)
         }
       if (glyph->u.glyphless.method != GLYPHLESS_DISPLAY_THIN_SPACE)
         {
-          /* The box keeps the face's foreground under the cursor, like
-             NS.  */
-          unsigned long bc = s->face ? s->face->foreground : fg;
+          /* On NS, the box keeps the face's foreground under the cursor
+             and leaves a gap to the next one.  */
+          unsigned long bc = (GFX_NS_STYLE && s->face
+                              ? s->face->foreground : fg);
           int by = s->ybase - glyph->ascent;
-          int bw = glyph->pixel_width - 1;
-          int bh = glyph->ascent + glyph->descent - 1;
+          int bw = glyph->pixel_width - GFX_NS_STYLE;
+          int bh = glyph->ascent + glyph->descent - GFX_NS_STYLE;
           gfx_drv->fill_rect (s->f, x, by, bw, 1, bc);
           gfx_drv->fill_rect (s->f, x, by + bh - 1, bw, 1, bc);
           gfx_drv->fill_rect (s->f, x, by, 1, bh, bc);
@@ -751,14 +790,16 @@ gfx_draw_glyphless_glyph_string (struct glyph_string *s, unsigned long fg)
    Glyph string drawing (the heart of the policy).
    ----------------------------------------------------------------------- */
 
-/* Set *FG and *BG to the colors of S drawn as the cursor, like
-   macfont_draw: the background of the frame on the cursor color, or the
-   colors of the face swapped if its background is the cursor color.  */
+/* Set *FG and *BG to the colors of S drawn as the cursor: the
+   background of the frame (like macfont_draw) or of the face (like
+   xterm.c) on the cursor color, or the colors of the face swapped if its
+   background is the cursor color.  */
 static void
 gfx_cursor_colors (struct glyph_string *s, unsigned long *fg,
                    unsigned long *bg)
 {
-  *fg = gfx_drv->frame_background (s->f);
+  *fg = (!GFX_NS_STYLE && s->face
+         ? s->face->background : gfx_drv->frame_background (s->f));
   *bg = gfx_drv->cursor_color (s->f);
   if (s->face && ((s->face->background ^ *bg) & 0xFFFFFF) == 0)
     {
@@ -897,33 +938,33 @@ gfx_draw_sprite (struct glyph_string *s, struct glyph *g, int x,
   return drawn;
 }
 
-/* Draw the outline of a rectangle in COLOR, with lines LINE_WIDTH
-   pixels wide inside of it.  */
-static void
-gfx_draw_outline (struct frame *f, int x, int y, int width, int height,
-                  int line_width, unsigned long color)
-{
-  int t = min (line_width, min (width, height));
-  if (t <= 0)
-    return;
-  gfx_drv->fill_rect (f, x, y, width, t, color);
-  gfx_drv->fill_rect (f, x, y + height - t, width, t, color);
-  gfx_drv->fill_rect (f, x, y, t, height, color);
-  gfx_drv->fill_rect (f, x + width - t, y, t, height, color);
-}
-
 /* Draw the characters of S in the color FG.  OVERHANG_P means to draw
    only what can reach out of the area of S.  */
 static void
 gfx_draw_char_glyph_string (struct glyph_string *s, unsigned long fg,
                             bool overhang_p)
 {
+  struct frame *f = s->f;
   struct face *face = s->face;
   /* A left box line is part of the first glyph's cell; the glyph
      itself starts to the right of it.  */
   int left_box = (face && face->box != FACE_NO_BOX
                   && s->first_glyph->left_box_line_p)
                  ? max (face->box_vertical_line_width, 0) : 0;
+
+  /* The face's font does not have these characters.  NS draws glyph 0
+     of the frame's font instead, which is s->font then.  */
+  if (s->font_not_found_p && !GFX_NS_STYLE)
+    {
+      int x = s->x + left_box;
+      for (int i = 0; i < s->nchars; i++)
+        {
+          int width = s->first_glyph[i].pixel_width;
+          gfx_draw_outline (f, x, s->y, width, s->height, 1, fg);
+          x += width;
+        }
+      return;
+    }
 
   /* Use s->font, NOT face->font: char2b holds glyph IDs encoded for
      s->font.  For a mouse-face highlight over text in a non-default
@@ -988,9 +1029,9 @@ gfx_draw_overhang (struct glyph_string *s, struct glyph_string *other)
   other->hl = hl;
 }
 
-/* Draw the underline, overline and strike-through of S in color FG, or
-   under the cursor in the background color of the frame, unless its face
-   specifies another.  */
+/* Draw the underline, overline and strike-through of S in color FG
+   unless its face specifies another.  NS draws them in the background
+   color of the frame where the cursor is.  */
 static void
 gfx_draw_text_decoration (struct glyph_string *s, unsigned long fg)
 {
@@ -998,7 +1039,7 @@ gfx_draw_text_decoration (struct glyph_string *s, unsigned long fg)
   struct face *face = s->face;
   int x = s->x, width = s->width;
 
-  if (s->hl == DRAW_CURSOR)
+  if (GFX_NS_STYLE && s->hl == DRAW_CURSOR)
     fg = gfx_drv->frame_background (f);
 
   /* A string that only repairs an overlap gets no underline, overline
@@ -1064,26 +1105,30 @@ gfx_draw_text_decoration (struct glyph_string *s, unsigned long fg)
         }
     }
 
-  /* Overline: 1px at the top of the string (NS ignores overline_margin
+  /* Overline: a line at the top of the string (NS ignores overline_margin
      too).  */
   if (face && face->overline_p)
     {
       unsigned long oc = face->overline_color_defaulted_p
                          ? fg : face->overline_color;
-      gfx_drv->fill_rect (f, x, s->y, width, 1, oc);
+      int h = gfx_line_thickness (s, !GFX_NS_STYLE
+                                     && overline_line_scaling_flag);
+      gfx_drv->fill_rect (f, x, s->y, width, h, oc);
     }
 
-  /* Strike-through: a 1px line centered on the first glyph's body, like
-     NS.  Using s->y/s->height would mis-center it when the row is taller
-     than this string (e.g. a bigger font elsewhere on the line).  */
+  /* Strike-through: a line centered on the first glyph's body.  Using
+     s->y/s->height would mis-center it when the row is taller than this
+     string (e.g. a bigger font elsewhere on the line).  */
   if (face && face->strike_through_p)
     {
       int glyph_y = s->ybase - s->first_glyph->ascent;
       int glyph_height = s->first_glyph->ascent + s->first_glyph->descent;
-      int dy = (glyph_height - 1) / 2;
+      int h = gfx_line_thickness (s, !GFX_NS_STYLE
+                                     && strike_through_line_scaling_flag);
+      int dy = (glyph_height - h) / 2;
       unsigned long sc = face->strike_through_color_defaulted_p
                          ? fg : face->strike_through_color;
-      gfx_drv->fill_rect (f, x, glyph_y + dy, width, 1, sc);
+      gfx_drv->fill_rect (f, x, glyph_y + dy, width, h, sc);
     }
 }
 
@@ -1112,6 +1157,11 @@ gfx_draw_glyph_string_impl (struct glyph_string *s)
           || s->first_glyph->type == COMPOSITE_GLYPH
           || s->first_glyph->type == GLYPHLESS_GLYPH))
     s->background_filled_p = true;
+  /* A neighbor may have drawn its overhang into the cell of the cursor,
+     in other colors.  */
+  else if (!GFX_NS_STYLE && s->hl == DRAW_CURSOR && s->first_glyph
+           && s->first_glyph->type == CHAR_GLYPH)
+    s->background_filled_p = false;
 
   gfx_draw_glyph_string_background (s);
 
@@ -1134,33 +1184,34 @@ gfx_draw_glyph_string_impl (struct glyph_string *s)
         {
           int tw = 0, th = 0;
           void *tex = gfx_drv->image_texture (f, img, &tw, &th);
+          int x = s->x;
+          int y = s->ybase - image_ascent (img, s->face, &s->slice);
+          /* Start to the right of a left box line, like NS.  */
+          if (face && face->box != FACE_NO_BOX
+              && s->first_glyph->left_box_line_p && s->slice.x == 0)
+            x += max (face->box_vertical_line_width, 0);
+          if (s->slice.x == 0) x += s->img->hmargin;
+          if (s->slice.y == 0) y += s->img->vmargin;
+          /* The texture holds the full image; sample only this glyph
+             string's slice (insert-sliced-image).  */
           if (tex && tw > 0 && th > 0)
-            {
-              int x = s->x;
-              int y = s->ybase - image_ascent (img, s->face, &s->slice);
-              /* Start to the right of a left box line, like NS.  */
-              if (face && face->box != FACE_NO_BOX
-                  && s->first_glyph->left_box_line_p && s->slice.x == 0)
-                x += max (face->box_vertical_line_width, 0);
-              if (s->slice.x == 0) x += s->img->hmargin;
-              if (s->slice.y == 0) y += s->img->vmargin;
-              /* The texture holds the full image; sample only this glyph
-                 string's slice (insert-sliced-image).  */
-              gfx_drv->draw_texture (f, tex,
-                                     (float) x, (float) y,
-                                     (float) s->slice.width,
-                                     (float) s->slice.height,
-                                     s->slice.x / (float) tw,
-                                     s->slice.y / (float) th,
-                                     (s->slice.x + s->slice.width)
-                                       / (float) tw,
-                                     (s->slice.y + s->slice.height)
-                                       / (float) th,
-                                     1.0f);
-            }
+            gfx_drv->draw_texture (f, tex,
+                                   (float) x, (float) y,
+                                   (float) s->slice.width,
+                                   (float) s->slice.height,
+                                   s->slice.x / (float) tw,
+                                   s->slice.y / (float) th,
+                                   (s->slice.x + s->slice.width)
+                                     / (float) tw,
+                                   (s->slice.y + s->slice.height)
+                                     / (float) th,
+                                   1.0f);
+          else if (!GFX_NS_STYLE)
+            /* The image could not be loaded.  */
+            gfx_draw_outline (f, x, y, s->slice.width, s->slice.height, 1, fg);
           /* The rectangle for the cursor, like NS: the whole cell unless
              the image fills it.  */
-          int x = s->x, y = s->y;
+          x = s->x, y = s->y;
           int width = s->background_width, height = s->height;
           if (face && face->box != FACE_NO_BOX
               && s->first_glyph->left_box_line_p && s->slice.x == 0)
@@ -1841,6 +1892,13 @@ gfx_draw_window_cursor (struct window *w,
   h = max (0, y1 - fy);
 
   unsigned long cc = gfx_drv->cursor_color (f);
+  if (!GFX_NS_STYLE && (cursor_type == BAR_CURSOR || cursor_type == HBAR_CURSOR))
+    {
+      /* A bar in the color of the background would be invisible.  */
+      struct face *face = FACE_FROM_ID_OR_NULL (f, phys_cursor_glyph->face_id);
+      if (face && ((face->background ^ cc) & 0xFFFFFF) == 0)
+        cc = face->foreground;
+    }
 
   /* Focus changes and mouse highlights draw the cursor outside the
      update cycle.  */
@@ -2011,7 +2069,7 @@ gfx_draw_fringe_bitmap (struct window *w, struct glyph_row *row,
         color = gfx_drv->cursor_color (f);
 
       /* The params carry the CLIPPED display width; the bits stay
-         MSB-aligned within the bitmap's own width.  Fetch it so a
+         left-aligned within the bitmap's own width.  Fetch it so a
          fringe narrower than the bitmap shows its left-aligned part
          (the native backends draw the full bitmap and clip).  */
       int fbw = fringe_bitmap_width (p->which);

@@ -19,11 +19,11 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 
    The redisplay-facing drawing POLICY (gfxterm.c) is platform
    neutral and calls into a small driver vtable for every pixel that hits
-   the GPU.  Today the only driver is Metal (mtlterm.m, macOS); an OpenGL
-   driver for GNU/Linux and Windows can be added later by implementing
-   `struct gfx_driver' and setting `gfx_drv'.
+   the GPU.  The drivers are Metal (mtlterm.m, macOS) and OpenGL
+   (glterm.c, X11 and Wayland with GTK 3).  A driver implements
+   `struct gfx_driver' and sets `gfx_drv'.
 
-   CONTRACT (read before implementing a driver):
+   CONTRACT (read before changing a driver):
 
    - Coordinates: logical pixels, top-left origin, the same space the
      redisplay engine uses (struct glyph_string `x'/`y'/`ybase', window
@@ -55,8 +55,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
      glyph box at (x, ybase - bearing_y).  Both get the color of the
      text, because the raster can depend on it (font smoothing).  Fonts
      arrive as the engine's `struct font *'; the driver extracts its
-     native handle (CTFont on macOS, FT_Face/cairo on the future GL
-     driver).
+     native handle (a CTFont with Metal, a cairo font with OpenGL).
 
    - Textures (images, video frames): opaque `void *' handles owned by
      the driver, drawn as quads with a UV subrect (slices) and alpha.
@@ -145,10 +144,12 @@ struct gfx_driver
 				  unsigned long color);
   void (*draw_glyph) (struct frame *f, struct gfx_glyph *g,
                       float x, float ybase, unsigned long color);
-  /* Color fonts (e.g. Apple Color Emoji) bypass the coverage atlas.  */
+  /* Color fonts (e.g. Apple Color Emoji) bypass the coverage atlas.
+     COLOR is that of the text, for what has no color in the font.  */
   bool (*color_font_p) (struct font *font);
   void (*draw_color_glyph) (struct frame *f, struct font *font,
-                            unsigned int glyph_id, float x, float ybase);
+                            unsigned int glyph_id, float x, float ybase,
+                            unsigned long color);
   /* Pre-rasterize the printable ASCII of F's default face.  */
   void (*warm_glyph_cache) (struct frame *f);
   /* Draw the sprite C, a character for which gfx_sprite_p holds or
@@ -171,8 +172,9 @@ struct gfx_driver
                         float alpha);
 
   /* --- Fringe bitmaps --- */
-  /* Draw the engine's unsigned-short bitmap rows as COLOR.  Bits are
-     MSB-aligned within BW (the bitmap's OWN width); WD is the display
+  /* Draw the engine's unsigned-short bitmap rows as COLOR.  The order of
+     the bits within BW (the bitmap's OWN width) is that which the window
+     system's define_fringe_bitmap leaves in them; WD is the display
      width -- when the fringe is narrower than the bitmap, draw the
      LEFT-aligned portion (like the native backends, which clip the
      full bitmap).  */
@@ -211,8 +213,8 @@ struct gfx_driver
   float (*background_alpha) (struct frame *f, enum gfx_bg_kind kind);
 };
 
-/* The active driver (set by the platform backend before any policy call;
-   Metal sets it in mtl_setup_frame).  One driver per process.  */
+/* The active driver (set by the platform backend before any policy call).
+   One driver per process.  */
 extern struct gfx_driver *gfx_drv;
 
 /* Original platform implementations, captured before the rif/terminal
@@ -248,6 +250,9 @@ extern void gfx_flush_display (struct frame *f);
 extern void gfx_present_held (struct frame *f);
 extern bool gfx_blank_p (struct frame *f);
 extern bool gfx_frame_gpu_p (struct frame *f);
+
+/* While true, the window system's own functions draw all frames.  */
+extern bool gfx_suspended;
 extern void gfx_update_begin (struct frame *f);
 extern void gfx_update_end (struct frame *f);
 extern void gfx_frame_up_to_date (struct frame *f);

@@ -1,11 +1,11 @@
-;;; gpu.el --- Metal GPU backend configuration for GNU Emacs on macOS -*- lexical-binding: t; -*-
+;;; gpu.el --- GPU display backend configuration for GNU Emacs -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Andros Fenollosa
 ;; Version: 0.4.2
 ;; Package-Requires: ((emacs "30.1"))
-;; Keywords: hardware, display, macos, metal, gpu
+;; Keywords: hardware, display, macos, metal, opengl, gpu
 ;; URL: https://github.com/tanrax/emacs-gpu
 
 ;; This file is part of GNU Emacs.
@@ -17,15 +17,16 @@
 
 ;;; Commentary:
 
-;; This module provides user-facing configuration for the Metal GPU
-;; display backend (emacs-gpu).
+;; This module provides user-facing configuration for the GPU display
+;; backend (emacs-gpu).
 ;;
-;; The Metal backend replaces CoreGraphics rendering with Apple Metal
-;; for GPU-accelerated text and cursor animations.
+;; The backend draws frames with Metal on macOS, and with OpenGL in a
+;; GTK build on GNU/Linux.  Cursor animations, window
+;; borders and dimming, translucent backgrounds and video need Metal.
 ;;
 ;; Usage:
 ;;
-;;   ;; Enable Metal on the current frame
+;;   ;; Enable the backend on the current frame
 ;;   (gpu-enable)
 ;;
 ;;   ;; Configure cursor animation
@@ -44,8 +45,9 @@
 
 ;;; Code:
 
-;; Primitives implemented in C (src/mtlfns.m); declared here so the byte
-;; compiler knows their arity when this file is built without the backend.
+;; Primitives implemented in C (src/mtlfns.m, and the basic ones also in
+;; src/glfns.c); declared here so the byte compiler knows their arity when
+;; this file is built without the backend.
 (declare-function gpu-backend-p "mtlfns.m" ())
 (declare-function gpu-frame-enabled-p "mtlfns.m" (&optional frame))
 (declare-function gpu-device-name "mtlfns.m" ())
@@ -57,7 +59,7 @@
 (declare-function gpu-draw-stats "mtlfns.m" ())
 
 (defgroup gpu nil
-  "Metal GPU display backend for GNU Emacs on macOS."
+  "GPU display backend for GNU Emacs."
   :group 'display
   :prefix "gpu-"
   :link '(url-link "https://github.com/tanrax/emacs-gpu"))
@@ -162,10 +164,9 @@ typing when its symbol has a non-nil `gpu-typing-command' property."
   :group 'gpu)
 
 (defcustom gpu-animations-enabled t
-  "If non-nil, enable the Metal GPU animation layer.
-When nil, the cursor is drawn directly into the static texture like the
-NS backend and no cursor overlay is drawn.  Enable this to turn on the
-animated cursor effects and particles."
+  "If non-nil, enable the GPU animation layer.
+When nil, the cursor is drawn with the text, as the stock renderer
+does, and has no animated effects or particles."
   :type 'boolean
   :set (lambda (sym val)
          (set-default sym val)
@@ -174,7 +175,7 @@ animated cursor effects and particles."
   :group 'gpu)
 
 (defcustom gpu-enable-on-startup nil
-  "If non-nil, enable Metal GPU rendering on new graphical frames."
+  "If non-nil, enable GPU rendering on new graphical frames."
   :type 'boolean
   :group 'gpu)
 
@@ -203,12 +204,8 @@ to fire the motion effects.  See `gpu-cursor-effects-while-typing'."
 
 ;;;###autoload
 (defun gpu-enable (&optional frame)
-  "Enable Metal GPU rendering on FRAME (default: selected frame).
-Adds a CAMetalLayer on top of the EmacsView and replaces the
-CoreGraphics rendering pipeline with Metal shaders.
-
-After this call, all redisplay for FRAME goes through the Metal GPU.
-The NS backend still handles events, menus, and scrollbars."
+  "Draw FRAME (default: selected frame) with the GPU from now on.
+The window system still handles events, menus, and scroll bars."
   (interactive)
   (unless (fboundp 'gpu-backend-p)
     (error "gpu-enable: GPU backend not compiled in"))
@@ -240,36 +237,46 @@ The NS backend still handles events, menus, and scrollbars."
       ;; Distinguish typing from cursor movement for the effects.
       (add-hook 'pre-command-hook #'gpu--cursor-pre-command))
     (when (called-interactively-p 'interactive)
-      (message "GPU enabled on frame: %s (device: %s, animations: %s)"
-               f (gpu-device-name) (if gpu-animations-enabled "on" "off")))))
+      (if (gpu-frame-enabled-p f)
+          (message "GPU enabled on frame: %s (device: %s%s)"
+                   f (gpu-device-name)
+                   (cond ((not (fboundp 'gpu-animations)) "")
+                         (gpu-animations-enabled ", animations: on")
+                         (t ", animations: off")))
+        (message "The GPU backend does not draw this kind of frame")))))
 
 ;;;###autoload
 (defun gpu-toggle-animations ()
-  "Toggle the Metal GPU animation layer on or off."
+  "Toggle the GPU animation layer on or off."
   (interactive)
   (setopt gpu-animations-enabled (not gpu-animations-enabled))
-  (message "Metal animations %s" (if gpu-animations-enabled "enabled" "disabled")))
+  (message "GPU animations %s" (if gpu-animations-enabled "enabled" "disabled")))
 
 ;;;###autoload
 (defun gpu-status ()
-  "Display current Metal GPU backend status in the minibuffer."
+  "Display current GPU backend status in the minibuffer."
   (interactive)
   (if (not (fboundp 'gpu-backend-p))
       (message "GPU backend not compiled in")
     (if (not (gpu-backend-p))
         (message "GPU backend not available on this system")
-      (let ((status (gpu-animation-status))
+      (let ((status (and (fboundp 'gpu-animation-status)
+                         (gpu-animation-status)))
             (stats (gpu-draw-stats)))
-        (message "Metal GPU: %s | Animations: %s | Cursor: %s | \
-Atlas: %d%% full, %d overflows, %d scale resets"
+        (message "GPU: %s | %sAtlas: %d%% full, %d overflows%s"
                  (gpu-device-name)
-                 (if (cdr (assq 'animations status)) "on" "off")
-                 (nth (cdr (assq 'cursor-mode status))
-                      '(block spring torpedo sonicboom ripple pixiedust hollow beam
-                         smear))
+                 (if status
+                     (format "Animations: %s | Cursor: %s | "
+                             (if (cdr (assq 'animations status)) "on" "off")
+                             (nth (cdr (assq 'cursor-mode status))
+                                  '(block spring torpedo sonicboom ripple
+                                    pixiedust hollow beam smear)))
+                   "")
                  (round (* 100 (alist-get 'atlas-fill stats)))
                  (alist-get 'atlas-overflows stats)
-                 (alist-get 'atlas-rescales stats))))))
+                 (if-let* ((n (alist-get 'atlas-rescales stats)))
+                     (format ", %d scale resets" n)
+                   ""))))))
 
 ;;;###autoload
 (defun gpu-set-cursor (mode)
@@ -1114,7 +1121,7 @@ The video autoplays and loops, with play/pause and a clickable timeline.
   ;; Video playback needs the AVFoundation player of the Metal backend on
   ;; the frame.  Startup turns Metal on after it visits the files on the
   ;; command line and restores a saved desktop, unless EMACS_GPU_DISABLE
-  ;; is set (`ns--maybe-enable-gpu').
+  ;; is set (`common-win--enable-gpu').
   (if (and (fboundp 'gpu-video-open) (fboundp 'gpu-backend-p) (gpu-backend-p)
            (display-graphic-p)
            (or (gpu-frame-enabled-p)
@@ -1194,7 +1201,7 @@ that visits such files without reading their contents."
         (rassq-delete-all 'gpu-video-mode auto-mode-alist))
   (setq file-name-handler-alist
         (rassq-delete-all 'gpu-video--file-handler file-name-handler-alist))
-  (when gpu-video-file-extensions
+  (when (and gpu-video-file-extensions (fboundp 'gpu-video-open))
     (push (cons (concat "\\.\\(?:"
                         (mapconcat #'regexp-quote gpu-video-file-extensions "\\|")
                         "\\)\\'")
@@ -1219,7 +1226,8 @@ that visits such files without reading their contents."
 ;; Startup integration
 
 (defun gpu--maybe-enable-on-startup (&optional frame)
-  "Enable Metal on FRAME (or the selected frame) per `gpu-enable-on-startup'."
+  "Enable the backend on FRAME (or the selected frame) if configured.
+See `gpu-enable-on-startup'."
   (when (and gpu-enable-on-startup
              (fboundp 'gpu-backend-p)
              (gpu-backend-p))
@@ -1245,11 +1253,11 @@ that visits such files without reading their contents."
 
 ;;;###autoload
 (define-minor-mode gpu-mode
-  "Minor mode for Metal GPU backend configuration.
-Provides keybindings and ensures the Metal backend is configured.
+  "Minor mode for GPU backend configuration.
+Provides keybindings and ensures the backend is configured.
 
 \\{gpu-mode-map}"
-  :lighter " Metal"
+  :lighter " GPU"
   :keymap gpu-mode-map
   :global t
   (if gpu-mode
