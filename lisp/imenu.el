@@ -648,6 +648,8 @@ The return value may also consist of nested index alists like:
  (INDEX-NAME . INDEX-ALIST)
 depending on PATTERNS."
   (let ((index-alist (list 'dummy))
+        ;; The items in INDEX-ALIST, as (MENU-TITLE . ITEM).
+        (items (make-hash-table :test #'equal))
         (case-fold-search (if (or (local-variable-p 'imenu-case-fold-search)
 				  (not (local-variable-p 'font-lock-defaults)))
 			      imenu-case-fold-search
@@ -725,10 +727,11 @@ depending on PATTERNS."
 		      ;; starting with its title (or nil).
 		      (menu (assoc menu-title index-alist)))
 		  ;; Insert the item unless it is already present.
-		  (unless (or (member item (cdr menu))
+		  (unless (or (gethash (cons menu-title item) items)
                               (and imenu-generic-skip-comments-and-strings
                                    (save-excursion
                                      (goto-char start) (nth 8 (syntax-ppss)))))
+		    (puthash (cons menu-title item) t items)
 		    (setcdr menu
 			    (cons item (cdr menu)))))
 		;; Go to the start of the match, to make sure we
