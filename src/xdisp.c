@@ -22969,14 +22969,9 @@ try_window_id (struct window *w)
   if (!NILP (BVAR (XBUFFER (w->contents), extra_line_spacing)))
     GIVE_UP (23);
 
-  /* Give up if display-line-numbers is in relative mode, or when the
-     current line's number needs to be displayed in a distinct face.  */
-  if (EQ (Vdisplay_line_numbers, Qrelative)
-      || EQ (Vdisplay_line_numbers, Qvisual)
-      || (!NILP (Vdisplay_line_numbers)
-	  && NILP (Finternal_lisp_face_equal_p (Qline_number,
-						Qline_number_current_line,
-						w->frame, Qt))))
+  /* Give up if line numbers are displayed, since a change can alter the
+     numbers of all the lines below it.  */
+  if (!NILP (Vdisplay_line_numbers))
     GIVE_UP (24);
 
   /* composition-break-at-point is incompatible with the optimizations
