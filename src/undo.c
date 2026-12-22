@@ -198,6 +198,9 @@ record_delete (ptrdiff_t beg, Lisp_Object string, bool record_markers)
 void
 record_change (ptrdiff_t beg, ptrdiff_t length)
 {
+  if (EQ (BVAR (current_buffer, undo_list), Qt))
+    return;
+
   record_delete (beg, make_buffer_string (beg, beg + length, true), false);
   record_insert (beg, length);
 }
