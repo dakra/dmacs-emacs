@@ -1331,4 +1331,42 @@ What the operations then do to the text is not specified."
     (should-not (eq (get-text-property 3 'composition str)
                     (get-text-property 6 'composition str)))))
 
+(ert-deftest editfns-tests--string-diff ()
+  (should-not (internal--string-diff "" ""))
+  (should-not (internal--string-diff "abc" (propertize "abc" 'face 'bold)))
+  (should (equal (internal--string-diff "" "ab") '((0 0 0 2))))
+  (should (equal (internal--string-diff "ab" "") '((0 2 0 0))))
+  (should (equal (internal--string-diff "a-é-c" "a-ü-cd")
+                 '((2 3 2 3) (5 5 5 6))))
+  ;; A raw byte is not the Latin-1 character with the same code.
+  (should (equal (internal--string-diff "\351" "é") '((0 1 0 1))))
+  ;; A change is at the end of a run of equal characters.
+  (should (equal (internal--string-diff "aaab" "ab") '((1 3 1 1))))
+  (should (equal (internal--string-diff "xaay" "xaaaay") '((3 3 3 5))))
+  ;; Changes that touch are merged.
+  (should (equal (internal--string-diff "aaa,aaa." "aaa.") '((3 7 3 3))))
+  (should-error (internal--string-diff "a" [?a]) :type 'wrong-type-argument))
+
+(ert-deftest editfns-tests--string-diff-long ()
+  "Find the least differences also if there are many."
+  (let ((a (mapconcat #'number-to-string (number-sequence 1 1000)))
+        (b (mapconcat #'number-to-string (number-sequence 2000 8000 7))))
+    (should (equal (internal--string-diff a (concat b a)) `((0 0 0 ,(length b)))))
+    (should (equal (internal--string-diff (concat a b) a)
+                   `((,(length a) ,(length (concat a b))
+                      ,(length a) ,(length a)))))))
+
+(ert-deftest editfns-tests--string-diff-random ()
+  "Applying the differences between two strings to the first gives the second."
+  (dotimes (_ 500)
+    (cl-flet ((text (n) (apply #'string (mapcar (lambda (_) (+ ?a (random 3)))
+                                                (make-list (random n) 0)))))
+      (let ((a (text 30)) (b (text 30)) (pos 0) (result ""))
+        (pcase-dolist (`(,a-beg ,a-end ,b-beg ,b-end)
+                       (internal--string-diff a b))
+          (setq result (concat result (substring a pos a-beg)
+                               (substring b b-beg b-end))
+                pos a-end))
+        (should (equal (concat result (substring a pos)) b))))))
+
 ;;; editfns-tests.el ends here
