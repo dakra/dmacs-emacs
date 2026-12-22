@@ -1432,5 +1432,18 @@ other properties change in the invisible text."
               (advice-remove search 'simple-tests-count))))))
     (should (equal counts '((1 1 1) (1 1 1))))))
 
+(ert-deftest simple-tests-next-line-track-eol-ellipsis ()
+  "`next-line' with `track-eol' to a line that ends in an ellipsis."
+  (with-temp-buffer
+    (setq buffer-invisibility-spec '((fold . t)))
+    (insert "one\n" "two" "xx\nyyyyyyyy" "zzz\n")
+    (put-text-property 8 19 'invisible 'fold)
+    (goto-char 4)
+    (let ((track-eol t)
+          (last-command 'ignore))
+      (with-suppressed-warnings ((interactive-only next-line))
+        (next-line 1))
+      (should (= (point) 22)))))
+
 (provide 'simple-test)
 ;;; simple-tests.el ends here
