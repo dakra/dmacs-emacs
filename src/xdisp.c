@@ -17746,6 +17746,18 @@ redisplay_internal (void)
 	     As we have to redraw the line above, we cannot use this
 	     optimization.  */
 
+	  /* This displays the line from TLBUFPOS and keeps the row above.
+	     If the line is bidi-reordered, a truncated row need not show
+	     its start, and the row above can end inside the line, at a
+	     position that the change makes outdated.  */
+	  if ((CHARPOS (tlbufpos) > BEGV
+	       && FETCH_BYTE (BYTEPOS (tlbufpos) - 1) != '\n')
+	      || (this_line_vpos > 0
+		  && (CHARPOS (MATRIX_ROW (w->current_matrix,
+					   this_line_vpos - 1)->end.pos)
+		      > CHARPOS (tlbufpos))))
+	    goto cancel;
+
 	  struct it it;
 	  int line_height_before = this_line_pixel_height;
 
@@ -22430,6 +22442,20 @@ find_last_row_displaying_text (struct glyph_matrix *matrix, struct it *it,
 }
 
 
+/* Return true if ROW displays text whose bidi level is not that of the
+   paragraph.  */
+
+static bool
+row_reordered_p (struct glyph_row *row)
+{
+  struct glyph *glyph = row->glyphs[TEXT_AREA];
+  struct glyph *end = glyph + row->used[TEXT_AREA];
+
+  while (glyph < end && glyph->resolved_level == row->reversed_p)
+    ++glyph;
+  return glyph < end;
+}
+
 /* Return the last row in the current matrix of W that is not affected
    by changes at the start of current_buffer that occurred since W's
    current matrix was built.  Value is null if no such row exists.
@@ -22446,6 +22472,8 @@ find_last_unchanged_at_beg_row (struct window *w)
   ptrdiff_t first_changed_pos = BEG + BEG_UNCHANGED;
   struct glyph_row *row;
   struct glyph_row *row_found = NULL;
+  struct glyph_row *line_row = NULL;
+  bool reordered_p = false;
   int yb = window_text_bottom_y (w);
 
   /* Find the last row displaying unchanged text.  */
@@ -22465,16 +22493,43 @@ find_last_unchanged_at_beg_row (struct window *w)
 	     continued.  */
 	  && !(MATRIX_ROW_END_CHARPOS (row) == first_changed_pos
 	       && (row->continued_p
-		   || row->exact_window_width_line_p))
-	  /* If ROW->end is beyond ZV, then ROW->end is outdated and
-	     needs to be recomputed, so don't consider this row as
-	     unchanged.  This happens when the last line was
-	     bidi-reordered and was killed immediately before this
-	     redisplay cycle.  In that case, ROW->end stores the
-	     buffer position of the first visual-order character of
-	     the killed text, which is now beyond ZV.  */
-	  && CHARPOS (row->end.pos) <= ZV)
-	row_found = row;
+		   || row->exact_window_width_line_p)))
+	{
+	  if (row->continued_p || row->ends_in_newline_from_string_p)
+	    {
+	      /* Bidi-reordered text depends on all of its line, so
+		 display such a line from its beginning.  Also avoid
+		 starting to display in the middle of a character, a
+		 TAB for instance, or of a string.  */
+	      if (row_reordered_p (row)
+		  /* Does the next row start with reordered text?  */
+		  || (CHARPOS (row->end.pos) != MATRIX_ROW_END_CHARPOS (row)
+		      && MATRIX_ROW_BOTTOM_Y (row) < yb
+		      && row_reordered_p (row + 1)))
+		reordered_p = true;
+	      if (reordered_p)
+		row_found = line_row;
+	      else if (!MATRIX_ROW_ENDS_IN_MIDDLE_OF_CHAR_P (row)
+		       && !row->ends_in_newline_from_string_p
+		       /* The next row can start after hidden text that
+			  has changed.  */
+		       && CHARPOS (row->end.pos) <= first_changed_pos)
+		row_found = row;
+	    }
+	  else
+	    {
+	      reordered_p = false;
+	      /* If the next line starts with reordered text, ROW->end
+		 is the position of its first character in visual order,
+		 which is outdated if that line has changed.  */
+	      if (CHARPOS (row->end.pos) <= first_changed_pos
+		  && BYTEPOS (row->end.pos) > BEG_BYTE
+		  && FETCH_BYTE (BYTEPOS (row->end.pos) - 1) == '\n')
+		row_found = line_row = row;
+	    }
+	}
+      else
+	break;
 
       /* Stop if last visible row.  */
       if (MATRIX_ROW_BOTTOM_Y (row) >= yb)
@@ -22556,17 +22611,38 @@ find_first_unchanged_at_end_row (struct window *w,
 	  if (!row->enabled_p || !MATRIX_ROW_DISPLAYS_TEXT_P (row))
 	    break;
 
-	  if (MATRIX_ROW_START_CHARPOS (row) >= last_unchanged_pos_old)
-	    {
-	      /* Rows that start in overlay strings loaded for a position
-		 before the unchanged text must be displayed again, and so
-		 must the rows below them that start at the same buffer
-		 position.  */
-	      if (row->start.overlay_string_index >= 0
-		  && row->start.overlay_strings_charpos < last_unchanged_pos_old)
-		return NULL;
-	      row_found = row;
-	    }
+	  /* A row at the start of a bidi-reordered line can display the
+	     last characters of that line.  Such a line is unchanged if
+	     the row above ends in unchanged text.  */
+	  if (MATRIX_ROW_START_CHARPOS (row) < last_unchanged_pos_old
+	      || (!MATRIX_ROW_CONTINUATION_LINE_P (row)
+		  && (MATRIX_ROW_END_CHARPOS (row - 1)
+		      < last_unchanged_pos_old)))
+	    break;
+
+	  /* A truncated row ends where the display of the next line
+	     starts, which can be anywhere in that line if the line is
+	     bidi-reordered.  */
+	  ptrdiff_t bytepos;
+	  if ((row - 1)->truncated_on_right_p
+	      && row->start.overlay_string_index < 0
+	      && CHARPOS (row->start.string_pos) < 0
+	      && (find_newline_no_quit (MATRIX_ROW_START_CHARPOS (row) + *delta,
+					(MATRIX_ROW_START_BYTEPOS (row)
+					 + *delta_bytes),
+					-1, &bytepos)
+		  < last_unchanged_pos))
+	    break;
+
+	  /* Rows that start in overlay strings loaded for a position
+	     before the unchanged text must be displayed again, and so
+	     must the rows below them that start at the same buffer
+	     position.  */
+	  if (row->start.overlay_string_index >= 0
+	      && row->start.overlay_strings_charpos < last_unchanged_pos_old)
+	    return NULL;
+
+	  row_found = row;
 	}
     }
 
@@ -22992,7 +23068,9 @@ try_window_id (struct window *w)
       /* ZV is not visible in the window, or there are no
 	 changes at ZV, actually.  */
       && (current_matrix->zv > MATRIX_ROW_END_CHARPOS (row)
-	  || first_changed_charpos == last_changed_charpos))
+	  || first_changed_charpos == last_changed_charpos)
+      /* The change cannot reorder text in the last row.  */
+      && !(row->continued_p && row_reordered_p (row)))
     {
       struct glyph_row *r0;
 
@@ -23067,18 +23145,6 @@ try_window_id (struct window *w)
   last_unchanged_at_beg_row = find_last_unchanged_at_beg_row (w);
   if (last_unchanged_at_beg_row)
     {
-      /* Avoid starting to display in the middle of a character, a TAB
-	 for instance.  This is easier than to set up the iterator
-	 exactly, and it's not a frequent case, so the additional
-	 effort wouldn't really pay off.  */
-      while ((MATRIX_ROW_ENDS_IN_MIDDLE_OF_CHAR_P (last_unchanged_at_beg_row)
-	      || last_unchanged_at_beg_row->ends_in_newline_from_string_p)
-	     && last_unchanged_at_beg_row > w->current_matrix->rows)
-	--last_unchanged_at_beg_row;
-
-      if (MATRIX_ROW_ENDS_IN_MIDDLE_OF_CHAR_P (last_unchanged_at_beg_row))
-	GIVE_UP (17);
-
       if (! init_to_row_end (&it, w, last_unchanged_at_beg_row))
 	GIVE_UP (18);
       /* Give up if the row starts with a display property that draws
@@ -25605,7 +25671,7 @@ find_row_edges (struct it *it, struct glyph_row *row,
       else if (row->truncated_on_right_p)
 	/* display_line already called reseat_at_next_visible_line_start,
 	   which puts the iterator at the beginning of the next line, in
-	   the logical order. */
+	   the visual order.  */
 	row->maxpos = it->current.pos;
       else if (max_pos == min_pos && it->method != GET_FROM_BUFFER)
 	/* A line that is entirely from a string/image/stretch...  */
