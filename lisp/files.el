@@ -1687,8 +1687,8 @@ containing it, until no links are left at any level.
 	    (setq dirfile (directory-file-name dir))
 	    ;; If these are equal, we have the (or a) root directory.
 	    (or (string= dir dirfile)
-		(and (file-name-case-insensitive-p dir)
-		     (string-equal-ignore-case dir dirfile))
+		(and (string-equal-ignore-case dir dirfile)
+		     (file-name-case-insensitive-p dir))
 		;; If this is the same dir we last got the truename for,
 		;; save time--don't recalculate.
 		(if (assoc dir (car prev-dirs))
@@ -7002,8 +7002,10 @@ DIR must be an existing directory, otherwise the function returns nil."
     (if handler
         (funcall handler 'file-in-directory-p file dir)
       (when (file-directory-p dir) ; DIR must exist.
-	(setq file (file-truename file)
-	      dir  (file-truename dir))
+	;; FILE is usually below DIR, so look up their common parents once.
+	(let ((prev-dirs (list nil)))
+	  (setq file (file-truename file nil prev-dirs)
+	        dir  (file-truename dir nil prev-dirs)))
 	(let ((ls1 (split-string file "/" t))
 	      (ls2 (split-string dir  "/" t))
 	      (root
@@ -7020,7 +7022,8 @@ DIR must be an existing directory, otherwise the function returns nil."
 	    (setq ls1 (cdr ls1)
 		  ls2 (cdr ls2)))
 	  (unless mismatch
-	    (file-equal-p root dir)))))))
+	    (or (string-equal root (file-name-as-directory dir))
+	        (file-equal-p root dir))))))))
 
 (defvar file-has-changed-p--hash-table (make-hash-table :test #'equal)
   "Internal variable used by `file-has-changed-p'.")
