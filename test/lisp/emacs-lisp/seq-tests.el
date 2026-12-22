@@ -595,5 +595,66 @@ Evaluate BODY for each created sequence.
   (dolist (test '(nil equal eq))
     (should (equal (seq-uniq (list nil 1 nil 1) test) '(nil 1)))))
 
+(ert-deftest test-seq-sets-long-sequences ()
+  "The set functions give the same result for short and for long sequences."
+  (let* ((elements (list 1 1.0 "a" (string-to-multibyte "a") "b" 'a nil
+                         '(1 "a") [1 "a"] (1+ most-positive-fixnum) -0.0 0.0))
+         (pick (lambda (n)
+                 (mapcar (lambda (_)
+                           (let ((elt (seq-random-elt elements)))
+                             (if (or (stringp elt) (consp elt))
+                                 (copy-tree elt)
+                               elt)))
+                         (make-list n nil))))
+         (long1 (funcall pick 150))
+         (long2 (remove "a" (remove 1 (funcall pick 200)))))
+    (dolist (test '(nil equal eql eq))
+      ;; An equivalent function that cannot be the test of a hash table.
+      (let ((slow (lambda (a b) (funcall (or test #'equal) a b))))
+        (dolist (type '(list vector))
+          (let ((seq1 (seq-into long1 type))
+                (seq2 (seq-into long2 type)))
+            (cl-flet ((same (a b)
+                        (should (length= a (length b)))
+                        (should (cl-every #'eq a b))))
+              (same (seq-uniq seq1 test) (seq-uniq seq1 slow))
+              (same (seq-union seq1 seq2 test) (seq-union seq1 seq2 slow))
+              (same (seq-intersection seq1 seq2 test)
+                    (seq-intersection seq1 seq2 slow))
+              (same (seq-difference seq1 seq2 test)
+                    (seq-difference seq1 seq2 slow)))))))))
+
+;; A type of sequence that is made of conses.
+(cl-defmethod seq-do (function (sequence (head seq-tests--thunk)))
+  (mapc function (funcall (cdr sequence))))
+
+(cl-defmethod seq-contains-p ((sequence (head seq-tests--infinite)) elt
+                              &optional _testfn)
+  (or (= (cdr sequence) elt)
+      (seq-contains-p (cons 'seq-tests--infinite (1+ (cdr sequence))) elt)))
+
+(ert-deftest test-seq-sets-infinite-sequence ()
+  (let ((sequence '(seq-tests--infinite . 0)))
+    (should (equal (seq-difference '(1 2 3) sequence) nil))
+    (should (equal (seq-intersection '(1 2 3) sequence) '(1 2 3)))))
+
+(ert-deftest test-seq-sets-sequence-made-of-conses ()
+  (dolist (n '(5 200))
+    (let ((sequence (cons 'seq-tests--thunk
+                          (lambda () (number-sequence 2 n)))))
+      (should (equal (seq-difference '(1 2 3 0) sequence) '(1 0)))
+      (should (equal (seq-intersection '(1 2 3 0) sequence) '(2 3)))
+      (should (equal (seq-union '(1 2 3) sequence)
+                     (number-sequence 1 n))))))
+
+(ert-deftest test-seq-group-by-many-keys ()
+  (should (equal (seq-group-by (lambda (n) (format "%d" (% n 3)))
+                               [0 1 2 3 4 5 6])
+                 '(("1" 1 4) ("2" 2 5) ("0" 0 3 6))))
+  (let ((groups (seq-group-by #'identity (number-sequence 1 500))))
+    (should (length= groups 500))
+    (should (seq-every-p (lambda (group) (equal (cdr group) (list (car group))))
+                         groups))))
+
 (provide 'seq-tests)
 ;;; seq-tests.el ends here

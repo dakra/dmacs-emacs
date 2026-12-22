@@ -492,40 +492,80 @@ The result is a list of (zero-based) indices."
      sequence)
     (nreverse result)))
 
+(defun seq--hash-test (testfn)
+  "Return the hash table test that compares like TESTFN, or nil.
+If TESTFN is nil, that is `equal'."
+  (car (memq (or testfn 'equal) '(equal eql eq))))
+
+(defun seq--elements (sequence)
+  "Return a list of the elements of SEQUENCE.
+Unlike `seq-into', this works for all types of sequences that can be
+made of conses, also if they only define `seq-do'."
+  (let ((result nil))
+    (seq-doseq (elt sequence)
+      (push elt result))
+    (nreverse result)))
+
+(defun seq--member-function (sequence testfn)
+  "Return a function that tells whether its argument is in SEQUENCE.
+It compares with TESTFN, or with `equal' if TESTFN is nil."
+  ;; Other types of sequences, such as streams, can be infinite.
+  (let ((test (and (or (arrayp sequence) (proper-list-p sequence))
+                   (seq--hash-test testfn))))
+    (when test
+      (setq sequence (seq--elements sequence)))
+    (cond
+     ((not test)
+      (lambda (elt) (seq-contains-p sequence elt testfn)))
+     ((length> sequence 100)
+      (let ((hash (make-hash-table :test test :size (length sequence))))
+        (dolist (elt sequence)
+          (puthash elt t hash))
+        (lambda (elt) (gethash elt hash))))
+     ;; For a short sequence, a hash table is not worth its cost.
+     (t
+      (let ((member (pcase-exhaustive test
+                      ('equal #'member) ('eql #'memql) ('eq #'memq))))
+        (lambda (elt) (funcall member elt sequence)))))))
+
 ;;;###autoload
 (cl-defgeneric seq-uniq (sequence &optional testfn)
   "Return a list of the elements of SEQUENCE with duplicates removed.
 TESTFN is used to compare elements, and defaults to `equal'.
 This does not modify SEQUENCE."
-  (let ((result '()))
-    (seq-doseq (elt sequence)
-      (unless (seq-contains-p result elt testfn)
-        (setq result (cons elt result))))
-    (nreverse result)))
+  (if (sequencep sequence)
+      (seq-uniq (append sequence nil) testfn)
+    (let ((result '()))
+      (seq-doseq (elt sequence)
+        (unless (seq-contains-p result elt testfn)
+          (setq result (cons elt result))))
+      (nreverse result))))
 
 (cl-defmethod seq-uniq ((sequence list) &optional testfn)
-  (let ((result nil))
-    (if (not testfn)
-        ;; Fast path.  If the list is long, use a hash table to speed
-        ;; things up even more.
-        (let ((l (length sequence)))
-          (if (> l 100)
-              (let ((hash (make-hash-table :test #'equal :size l)))
-                (while sequence
-                  (unless (gethash (car sequence) hash)
-                    (setf (gethash (car sequence) hash) t)
-                    (push (car sequence) result))
-                  (setq sequence (cdr sequence))))
-            ;; Short list.
-            (while sequence
-              (unless (member (car sequence) result)
-                (push (car sequence) result))
-              (pop sequence))))
-      ;; Slower path.
+  (let ((result nil)
+        (test (seq--hash-test testfn)))
+    (cond
+     ;; Fast path.  If the list is long, use a hash table to speed
+     ;; things up even more.
+     ((and test (length> sequence 100))
+      (let ((hash (make-hash-table :test test :size (length sequence))))
+        (while sequence
+          (unless (gethash (car sequence) hash)
+            (setf (gethash (car sequence) hash) t)
+            (push (car sequence) result))
+          (setq sequence (cdr sequence)))))
+     ;; Short list.
+     ((eq test 'equal)
+      (while sequence
+        (unless (member (car sequence) result)
+          (push (car sequence) result))
+        (pop sequence)))
+     ;; Slower path.
+     (t
       (while sequence
         (unless (seq-contains-p result (car sequence) testfn)
           (push (car sequence) result))
-        (pop sequence)))
+        (pop sequence))))
     (nreverse result)))
 
 (cl-defgeneric seq-mapcat (function sequence &optional type)
@@ -553,13 +593,17 @@ This does not modify SEQUENCE."
 \"Equality\" of elements is defined by the function TESTFN, which
 defaults to `equal'.
 This does not modify SEQUENCE1 or SEQUENCE2."
-  (let* ((accum (lambda (acc elt)
-                  (if (seq-contains-p acc elt testfn)
-                      acc
-                    (cons elt acc))))
-         (result (seq-reduce accum sequence2
-                          (seq-reduce accum sequence1 '()))))
-    (nreverse result)))
+  (if (and (sequencep sequence1) (sequencep sequence2))
+      (seq-uniq (nconc (seq--elements sequence1)
+                       (seq--elements sequence2))
+                testfn)
+    (let* ((accum (lambda (acc elt)
+                    (if (seq-contains-p acc elt testfn)
+                        acc
+                      (cons elt acc))))
+           (result (seq-reduce accum sequence2
+                               (seq-reduce accum sequence1 '()))))
+      (nreverse result))))
 
 ;;;###autoload
 (cl-defgeneric seq-intersection (sequence1 sequence2 &optional testfn)
@@ -567,40 +611,43 @@ This does not modify SEQUENCE1 or SEQUENCE2."
 \"Equality\" of elements is defined by the function TESTFN, which
 defaults to `equal'.
 This does not modify SEQUENCE1 or SEQUENCE2."
-  (seq-reduce (lambda (acc elt)
-                (if (seq-contains-p sequence2 elt testfn)
-                    (cons elt acc)
-                  acc))
-              (seq-reverse sequence1)
-              '()))
+  (let ((member-p (seq--member-function sequence2 testfn)))
+    (seq-reduce (lambda (acc elt)
+                  (if (funcall member-p elt)
+                      (cons elt acc)
+                    acc))
+                (seq-reverse sequence1)
+                '())))
 
 (cl-defgeneric seq-difference (sequence1 sequence2 &optional testfn)
   "Return copy of SEQUENCE1 with elements that appear in SEQUENCE2 removed.
 \"Equality\" of elements is defined by the function TESTFN, which
 defaults to `equal'.
 This does not modify SEQUENCE1 or SEQUENCE2."
-  (seq-reduce (lambda (acc elt)
-                (if (seq-contains-p sequence2 elt testfn)
-                    acc
-                  (cons elt acc)))
-              (seq-reverse sequence1)
-              '()))
+  (let ((member-p (seq--member-function sequence2 testfn)))
+    (seq-reduce (lambda (acc elt)
+                  (if (funcall member-p elt)
+                      acc
+                    (cons elt acc)))
+                (seq-reverse sequence1)
+                '())))
 
 ;;;###autoload
 (cl-defgeneric seq-group-by (function sequence)
   "Apply FUNCTION to each element of SEQUENCE.
 Separate the elements of SEQUENCE into an alist using the results as
 keys.  Keys are compared using `equal'.  This does not modify SEQUENCE."
-  (seq-reduce
-   (lambda (acc elt)
-     (let* ((key (funcall function elt))
-            (cell (assoc key acc)))
-       (if cell
-           (setcdr cell (push elt (cdr cell)))
-         (push (list key elt) acc))
-       acc))
-   (seq-reverse sequence)
-   nil))
+  (let ((cells (make-hash-table :test #'equal)))
+    (seq-reduce
+     (lambda (acc elt)
+       (let* ((key (funcall function elt))
+              (cell (gethash key cells)))
+         (if cell
+             (push elt (cdr cell))
+           (push (puthash key (list key elt) cells) acc))
+         acc))
+     (seq-reverse sequence)
+     nil)))
 
 (cl-defgeneric seq-min (sequence)
   "Return the smallest element of SEQUENCE.
