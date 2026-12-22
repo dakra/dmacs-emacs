@@ -19925,6 +19925,10 @@ compute_window_start_on_continuation_line (struct window *w)
 		}
 	      else
 		move_it_by_lines (&it, 1);
+
+	      /* A window that starts at ZV shows no text.  */
+	      if (IT_CHARPOS (it) >= ZV)
+		break;
 	    }
 
 	  /* It makes very little sense to make the new window start
