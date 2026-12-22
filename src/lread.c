@@ -167,37 +167,6 @@ file_get_char (file_stream stream)
 # endif
 #endif
 
-/* The objects or placeholders read with the #n=object form.
-
-   A hash table maps a number to either a placeholder (while the
-   object is still being parsed, in case it's referenced within its
-   own definition) or to the completed object.  With small integers
-   for keys, it's effectively little more than a vector, but it'll
-   manage any needed resizing for us.
-
-   The variable must be reset to an empty hash table before all
-   top-level calls to read0.  In between calls, it may be an empty
-   hash table left unused from the previous call (to reduce
-   allocations), or nil.  */
-static Lisp_Object read_objects_map;
-
-/* The recursive objects read with the #n=object form.
-
-   Objects that might have circular references are stored here, so
-   that recursive substitution knows not to keep processing them
-   multiple times.
-
-   Only objects that are completely processed, including substituting
-   references to themselves (but not necessarily replacing
-   placeholders for other objects still being read), are stored.
-
-   A hash table is used for efficient lookups of keys.  We don't care
-   what the value slots hold.  The variable must be set to an empty
-   hash table before all top-level calls to read0.  In between calls,
-   it may be an empty hash table left unused from the previous call
-   (to reduce allocations), or nil.  */
-static Lisp_Object read_objects_completed;
-
 /* File and lookahead for get-file-char and get-emacs-mule-file-char
    to read from.  Used by Fload.  */
 static struct infile
@@ -212,14 +181,6 @@ static struct infile
      not portable to ungetc more than one byte at a time.  */
   unsigned char buf[MAX_MULTIBYTE_LENGTH - 1];
 } *infile;
-
-/* For use within read-from-string (this reader is non-reentrant!!)  */
-static ptrdiff_t read_from_string_index;
-static ptrdiff_t read_from_string_index_byte;
-static ptrdiff_t read_from_string_limit;
-
-/* Position in object from which characters are being read by `readchar'.  */
-static EMACS_INT readchar_offset;
 
 struct saved_string {
   char *string;		        /* string in allocated buffer */
@@ -255,8 +216,7 @@ static Lisp_Object oblookup_considering_shorthand (Lisp_Object, const char *,
 static int unread_char = -1;
 
 /* Representation of a source stream.
-   FIXME: This is not nearly enough; there is a lot of static state that
-   is not included.  */
+   FIXME: This is not enough; the state of file sources is static.  */
 typedef struct source {
   /* Read a character, -1 if at end of stream.  */
   int (*get) (struct source *src);
@@ -270,6 +230,15 @@ typedef struct source {
 
   /* For file sources, whether the encoding is the old emacs-mule.  */
   bool emacs_mule_encoding;
+
+  /* For string sources, the position of the next character and the
+     position to stop at.  */
+  ptrdiff_t string_index;
+  ptrdiff_t string_index_byte;
+  ptrdiff_t string_limit;
+
+  /* Position in OBJECT from which characters are being read.  */
+  EMACS_INT offset;
 } source_t;
 
 static int source_buffer_get (source_t *src);
@@ -287,6 +256,10 @@ static void
 init_source (source_t *src, Lisp_Object readcharfun)
 {
   src->object = readcharfun;
+  src->string_index = 0;
+  src->string_index_byte = 0;
+  src->string_limit = STRINGP (readcharfun) ? SCHARS (readcharfun) : 0;
+  src->offset = BUFFERP (readcharfun) ? XBUFFER (readcharfun)->pt : 0;
   if (BUFFERP (readcharfun))
     {
       src->get = source_buffer_get;
@@ -411,20 +384,20 @@ source_marker_unget (source_t *src, int c)
 static int
 source_string_get (source_t *src)
 {
-  if (read_from_string_index >= read_from_string_limit)
+  if (src->string_index >= src->string_limit)
     return -1;
   Lisp_Object s = src->object;
   int c;
   if (src->multibyte)
     c = fetch_string_char_advance_no_check
-      (s, &read_from_string_index, &read_from_string_index_byte);
+      (s, &src->string_index, &src->string_index_byte);
   else
     {
-      c = SREF (s, read_from_string_index_byte);
+      c = SREF (s, src->string_index_byte);
       if (!ASCII_CHAR_P (c))
 	c = BYTE8_TO_CHAR (c);
-      read_from_string_index++;
-      read_from_string_index_byte++;
+      src->string_index++;
+      src->string_index_byte++;
     }
   return c;
 }
@@ -432,9 +405,9 @@ source_string_get (source_t *src)
 static void
 source_string_unget (source_t *src, int c)
 {
-  read_from_string_index--;
-  read_from_string_index_byte = string_char_to_byte (src->object,
-						     read_from_string_index);
+  src->string_index--;
+  src->string_index_byte = string_char_to_byte (src->object,
+						src->string_index);
 }
 
 static int readbyte_from_file (void);
@@ -499,7 +472,7 @@ source_function_unget (source_t *src, int c)
 static inline int
 readchar (source_t *src)
 {
-  readchar_offset++;
+  src->offset++;
   return src->get (src);
 }
 
@@ -507,7 +480,7 @@ readchar (source_t *src)
 static inline void
 unreadchar (source_t *src, int c)
 {
-  readchar_offset--;
+  src->offset--;
   /* Don't back up the pointer if we're unreading the end-of-input mark,
      since readchar didn't advance it when we read it.  */
   if (c == -1)
@@ -736,8 +709,7 @@ struct subst
   Lisp_Object seen;
 };
 
-static Lisp_Object read_internal_start (Lisp_Object, Lisp_Object,
-                                        Lisp_Object, bool);
+static Lisp_Object read_internal_start (Lisp_Object, bool);
 static Lisp_Object read0 (source_t *source, bool locate_syms);
 
 static Lisp_Object substitute_object_recurse (struct subst *, Lisp_Object);
@@ -2286,14 +2258,6 @@ readevalloop (Lisp_Object readcharfun,
 	goto read_next;
       unreadchar (&source, c);
 
-      if (! HASH_TABLE_P (read_objects_map)
-	  || XHASH_TABLE (read_objects_map)->count)
-	read_objects_map
-	  = make_hash_table (&hashtest_eq, DEFAULT_HASH_SIZE, Weak_None);
-      if (! HASH_TABLE_P (read_objects_completed)
-	  || XHASH_TABLE (read_objects_completed)->count)
-	read_objects_completed
-	  = make_hash_table (&hashtest_eq, DEFAULT_HASH_SIZE, Weak_None);
       if (!NILP (Vpurify_flag) && c == '(')
 	val = read0 (&source, false);
       else
@@ -2315,15 +2279,8 @@ readevalloop (Lisp_Object readcharfun,
 	  else if (! NILP (Vload_read_function))
 	    val = calln (Vload_read_function, readcharfun);
 	  else
-	    val = read_internal_start (readcharfun, Qnil, Qnil, false);
+	    val = read_internal_start (readcharfun, false);
 	}
-      /* Empty hashes can be reused; otherwise, reset on next call.  */
-      if (HASH_TABLE_P (read_objects_map)
-	  && XHASH_TABLE (read_objects_map)->count > 0)
-	read_objects_map = Qnil;
-      if (HASH_TABLE_P (read_objects_completed)
-	  && XHASH_TABLE (read_objects_completed)->count > 0)
-	read_objects_completed = Qnil;
 
       if (!NILP (start) && continue_reading_p)
 	start = Fpoint_marker ();
@@ -2478,7 +2435,7 @@ STREAM or the value of `standard-input' may be:
        feature is removed !?  */
     return calln (Qread_minibuffer, build_string ("Lisp expression: "));
 
-  return read_internal_start (stream, Qnil, Qnil, false);
+  return read_internal_start (stream, false);
 }
 
 DEFUN ("read-positioning-symbols", Fread_positioning_symbols,
@@ -2505,7 +2462,7 @@ STREAM or the value of `standard-input' may be:
     /* FIXME: ?! When is this used !?  */
     return calln (Qread_minibuffer, build_string ("Lisp expression: "));
 
-  return read_internal_start (stream, Qnil, Qnil, true);
+  return read_internal_start (stream, true);
 }
 
 DEFUN ("read-from-string", Fread_from_string, Sread_from_string, 1, 3, 0,
@@ -2518,58 +2475,31 @@ a substring of STRING from which to read;  they default to 0 and
 the end of STRING.  */)
   (Lisp_Object string, Lisp_Object start, Lisp_Object end)
 {
-  Lisp_Object ret;
   CHECK_STRING (string);
-  /* `read_internal_start' sets `read_from_string_index'.  */
-  ret = read_internal_start (string, start, end, false);
-  return Fcons (ret, make_fixnum (read_from_string_index));
+  ptrdiff_t startval, endval;
+  validate_subarray (string, start, end, SCHARS (string),
+		     &startval, &endval);
+
+  source_t source;
+  init_source (&source, string);
+  source.string_index = startval;
+  source.string_index_byte = string_char_to_byte (string, startval);
+  source.string_limit = endval;
+  Lisp_Object ret = read0 (&source, false);
+  return Fcons (ret, make_fixnum (source.string_index));
 }
 
-/* Function to set up the global context we need in toplevel read
-   calls.  START and END only used when STREAM is a string.
+/* Read an object from STREAM.
    LOCATE_SYMS true means read symbol occurrences as symbols with
    position.  */
 static Lisp_Object
-read_internal_start (Lisp_Object stream, Lisp_Object start, Lisp_Object end,
-                     bool locate_syms)
+read_internal_start (Lisp_Object stream, bool locate_syms)
 {
-  Lisp_Object retval;
-
-  readchar_offset = BUFFERP (stream) ? XBUFFER (stream)->pt : 0;
-  /* We can get called from readevalloop which may have set these
-     already.  */
-  if (! HASH_TABLE_P (read_objects_map)
-      || XHASH_TABLE (read_objects_map)->count)
-    read_objects_map
-      = make_hash_table (&hashtest_eq, DEFAULT_HASH_SIZE, Weak_None);
-  if (! HASH_TABLE_P (read_objects_completed)
-      || XHASH_TABLE (read_objects_completed)->count)
-    read_objects_completed
-      = make_hash_table (&hashtest_eq, DEFAULT_HASH_SIZE, Weak_None);
-
-  if (STRINGP (stream))
-    {
-      ptrdiff_t startval, endval;
-      validate_subarray (stream, start, end, SCHARS (stream),
-			 &startval, &endval);
-
-      read_from_string_index = startval;
-      read_from_string_index_byte = string_char_to_byte (stream, startval);
-      read_from_string_limit = endval;
-    }
-
   source_t source;
   init_source (&source, stream);
-  retval = read0 (&source, locate_syms);
-  if (HASH_TABLE_P (read_objects_map)
-      && XHASH_TABLE (read_objects_map)->count > 0)
-    read_objects_map = Qnil;
-  if (HASH_TABLE_P (read_objects_completed)
-      && XHASH_TABLE (read_objects_completed)->count > 0)
-    read_objects_completed = Qnil;
-  return retval;
+  return read0 (&source, locate_syms);
 }
-
+
 /* Return the scalar value that has the Unicode character name NAME.
    Raise 'invalid-read-syntax' if there is no such character.  */
 static int
@@ -3742,6 +3672,29 @@ read0 (source_t *source, bool locate_syms)
   bool uninterned_symbol;
   bool skip_shorthand;
 
+  /* The objects or placeholders read with the #n=object form, or nil.
+
+     A hash table maps a number to either a placeholder (while the
+     object is still being parsed, in case it's referenced within its
+     own definition) or to the completed object.  With small integers
+     for keys, it's effectively little more than a vector, but it'll
+     manage any needed resizing for us.  */
+  Lisp_Object objects_map = Qnil;
+
+  /* The recursive objects read with the #n=object form.
+
+     Objects that might have circular references are stored here, so
+     that recursive substitution knows not to keep processing them
+     multiple times.
+
+     Only objects that are completely processed, including substituting
+     references to themselves (but not necessarily replacing
+     placeholders for other objects still being read), are stored.
+
+     A hash table is used for efficient lookups of keys.  We don't care
+     what the value slots hold.  It is made along with OBJECTS_MAP.  */
+  Lisp_Object objects_completed = Qnil;
+
   /* Read an object into `obj'.  */
  read_obj: ;
   Lisp_Object obj;
@@ -4033,8 +3986,19 @@ read0 (source_t *source, bool locate_syms)
 			/* #N=OBJ -- assign number N to OBJ */
 			Lisp_Object placeholder = Fcons (Qnil, Qnil);
 
+			if (NILP (objects_map))
+			  {
+			    objects_map
+			      = make_hash_table (&hashtest_eq,
+						 DEFAULT_HASH_SIZE,
+						 Weak_None);
+			    objects_completed
+			      = make_hash_table (&hashtest_eq,
+						 DEFAULT_HASH_SIZE,
+						 Weak_None);
+			  }
 			struct Lisp_Hash_Table *h
-			  = XHASH_TABLE (read_objects_map);
+			  = XHASH_TABLE (objects_map);
 			Lisp_Object number = make_fixnum (n);
 			hash_hash_t hash;
 			ptrdiff_t i = hash_find_get_hash (h, number, &hash);
@@ -4053,8 +4017,10 @@ read0 (source_t *source, bool locate_syms)
 		    else if (c == '#')
 		      {
 			/* #N# -- reference to numbered object */
+			if (NILP (objects_map))
+			  invalid_syntax_with_buffer (&rb, source);
 			struct Lisp_Hash_Table *h
-			  = XHASH_TABLE (read_objects_map);
+			  = XHASH_TABLE (objects_map);
 			ptrdiff_t i = hash_find (h, make_fixnum (n));
 			if (i < 0)
 			  invalid_syntax_with_buffer (&rb, source);
@@ -4155,7 +4121,7 @@ read0 (source_t *source, bool locate_syms)
       {
 	rb.cur = rb.start;
 	bool quoted = false;
-	EMACS_INT start_position = readchar_offset - 1;
+	EMACS_INT start_position = source->offset - 1;
 	ptrdiff_t nchars = 0;
 
 	do
@@ -4334,7 +4300,7 @@ read0 (source_t *source, bool locate_syms)
 		Fsetcdr (placeholder, XCDR (obj));
 
 		struct Lisp_Hash_Table *h2
-		  = XHASH_TABLE (read_objects_completed);
+		  = XHASH_TABLE (objects_completed);
 		hash_hash_t hash;
 		ptrdiff_t i = hash_find_get_hash (h2, placeholder, &hash);
 		eassert (i < 0);
@@ -4349,7 +4315,7 @@ read0 (source_t *source, bool locate_syms)
 		    && !(STRINGP (obj) && !string_intervals (obj)))
 		  {
 		    struct Lisp_Hash_Table *h2
-		      = XHASH_TABLE (read_objects_completed);
+		      = XHASH_TABLE (objects_completed);
 		    hash_hash_t hash;
 		    ptrdiff_t i = hash_find_get_hash (h2, obj, &hash);
 		    eassert (i < 0);
@@ -4358,10 +4324,10 @@ read0 (source_t *source, bool locate_syms)
 
 		/* Now put it everywhere the placeholder was...  */
 		Flread__substitute_object_in_subtree (obj, placeholder,
-						      read_objects_completed);
+						      objects_completed);
 
 		/* ...and #n# will use the real value from now on.  */
-		struct Lisp_Hash_Table *h = XHASH_TABLE (read_objects_map);
+		struct Lisp_Hash_Table *h = XHASH_TABLE (objects_map);
 		hash_hash_t hash;
 		ptrdiff_t i = hash_find_get_hash (h, e->u.numbered.number,
 						  &hash);
@@ -5870,11 +5836,6 @@ will use instead of `load-path' to look for the file to load.  */);
   DEFSYM (Qeval_buffer_list, "eval-buffer-list");
   DEFSYM (Qdir_ok, "dir-ok");
   DEFSYM (Qdo_after_load_evaluation, "do-after-load-evaluation");
-
-  staticpro (&read_objects_map);
-  read_objects_map = Qnil;
-  staticpro (&read_objects_completed);
-  read_objects_completed = Qnil;
 
   Vloads_in_progress = Qnil;
   staticpro (&Vloads_in_progress);
