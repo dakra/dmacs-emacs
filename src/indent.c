@@ -2602,6 +2602,16 @@ buffer, whether or not it is currently displayed in some window.  */)
 	      && ovl_start >= BEGV
 	      && it_overshoot_count > 0)
 	    move_it_by_lines (&it, -it_overshoot_count);
+	  /* If we are still in the same line, there is a string and
+	     invisible text at its beginning.  */
+	  if (nlines < 0
+	      && (IT_CHARPOS (it) == it_start || it.vpos == vpos_init)
+	      && move_it_to_line_before (&it))
+	    {
+	      it.vpos = vpos_init - 1;
+	      if (nlines < -1)
+		move_it_by_lines (&it, max (PTRDIFF_MIN, nlines + 1));
+	    }
 	}
       else if (overshoot_handled)
 	{
