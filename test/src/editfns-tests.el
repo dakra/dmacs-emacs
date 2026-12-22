@@ -709,6 +709,50 @@ sufficiently large to avoid truncation."
         (replace-region-contents 1 1 (vector buf m2 m1))
         (should (string-equal (buffer-string) "1234"))))))
 
+(ert-deftest editfns-tests--replace-region-marker-as-source-end ()
+  "Test `replace-region-contents' when only the end of SOURCE is a marker."
+  (with-temp-buffer
+    (insert "0123456789")
+    (let ((source (vector (current-buffer) 3 (copy-marker 6))))
+      (dolist (max-secs '(nil 0))
+        (with-temp-buffer
+          (insert "abcd")
+          (should (replace-region-contents 2 4 source max-secs))
+          (should (equal (buffer-string) "a234d")))))))
+
+(ert-deftest editfns-tests--replace-region-from-same-buffer ()
+  "Test `replace-region-contents' with a SOURCE in the current buffer."
+  (dolist (test '((1 1 1 4 "0120123456789")
+                  (5 5 1 11 "01230123456789456789")
+                  (1 1 8 11 "7890123456789")
+                  (3 7 5 11 "014567896789")
+                  (1 11 3 5 "23")))
+    (pcase-let ((`(,beg ,end ,sbeg ,send ,result) test))
+      (dolist (gap '(1 4 6 11))
+        (with-temp-buffer
+          (insert "0123456789")
+          (goto-char gap)
+          (insert "x")
+          (delete-char -1)
+          (should (replace-region-contents
+                   beg end (vector (current-buffer) sbeg send) 0))
+          (should (equal (buffer-string) result))))))
+  (with-temp-buffer
+    (insert "0123456789")
+    (should-error (replace-region-contents 8 10 (vector (current-buffer) 1 4)))
+    (should (equal (buffer-string) "0123456789"))
+    ;; An indirect buffer has the same text.
+    (let ((indirect (make-indirect-buffer (current-buffer)
+                                          (generate-new-buffer-name "ind"))))
+      (unwind-protect
+          (progn
+            (should (replace-region-contents 1 1 (vector indirect 7 10) 0))
+            (should (equal (buffer-string) "6780123456789"))
+            (delete-region 1 4)
+            (should (replace-region-contents 1 4 (vector indirect 8 10)))
+            (should (equal (buffer-string) "783456789")))
+        (kill-buffer indirect)))))
+
 (ert-deftest editfns-tests--replace-region-vector-source-timeout ()
   "Test `replace-region-contents' with a vector SOURCE after a timeout."
   (with-temp-buffer
