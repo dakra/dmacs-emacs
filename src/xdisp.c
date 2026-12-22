@@ -21751,6 +21751,17 @@ try_window (Lisp_Object window, struct text_pos pos, int flags)
   start_display (&it, w, pos);
   it.glyph_row->reversed_p = false;
 
+  /* The tab line and the header line are displayed later, but
+     MATRIX_FIRST_TEXT_ROW and others must skip their rows before
+     that.  */
+  for (struct glyph_row *row = w->desired_matrix->rows;
+       row < it.glyph_row; row++)
+    {
+      row->mode_line_p = true;
+      row->tab_line_p = (row == w->desired_matrix->rows
+			 && window_wants_tab_line (w));
+    }
+
   /* Display all lines of W.  */
   int partial_height = 0;
   bool ends_at_zv_p = false;
