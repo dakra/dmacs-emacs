@@ -13943,6 +13943,27 @@ mode_line_update_needed (struct window *w)
 	  && (w->column_number_displayed != current_column ()));
 }
 
+/* True if the mode line of the selected window W displays the line
+   number, and the text from START to point or to its last displayed
+   position has a newline.  START is the start of the screen line of
+   point.  If the text has changed, the last displayed position can be
+   after that line; then only text before LINE_END counts.  */
+
+static bool
+hidden_newline_before_point_p (struct window *w, struct text_pos start,
+			       ptrdiff_t line_end)
+{
+  if (w->base_line_pos <= 0)
+    return false;
+
+  ptrdiff_t limit = window_outdated (w) ? max (PT, line_end) : ZV;
+  ptrdiff_t end = clip_to_bounds (PT, w->last_point, limit);
+  ptrdiff_t count;
+  find_newline (CHARPOS (start), BYTEPOS (start), end, CHAR_TO_BYTE (end),
+		1, &count, NULL, false);
+  return count > 0;
+}
+
 /* True if window start of W is frozen and may not be changed during
    redisplay.  */
 
@@ -17725,6 +17746,9 @@ redisplay_internal (void)
 	 must be unchanged.  */
       && text_outside_line_unchanged_p (w, CHARPOS (tlbufpos),
 					CHARPOS (tlendpos))
+      /* The line number in the mode line must be unchanged.  */
+      && !hidden_newline_before_point_p (w, tlbufpos,
+					  Z - CHARPOS (tlendpos) - 1)
       /* If this is a window on a tty root frame displaying a child frame,
 	 the current matrix of W may contain glyphs of that child frame.
 	 Don't try shortcuts that might use the current matrix in this case.  */
