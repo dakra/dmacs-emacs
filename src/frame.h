@@ -736,6 +736,9 @@ struct frame
   /* NSAppearance theme used on this frame.  */
   enum ns_appearance_type ns_appearance;
   bool_bf ns_transparent_titlebar;
+
+  /* True if the title bar is hidden and the text extends below it.  */
+  bool_bf undecorated_round;
 #endif
 
 #ifdef HAVE_TEXT_CONVERSION
@@ -1257,6 +1260,7 @@ FRAME_PARENT_FRAME (struct frame *f)
 #ifdef NS_IMPL_COCOA
 #define FRAME_NS_APPEARANCE(f) ((f)->ns_appearance)
 #define FRAME_NS_TRANSPARENT_TITLEBAR(f) ((f)->ns_transparent_titlebar)
+#define FRAME_UNDECORATED_ROUND(f) ((f)->undecorated_round)
 #endif
 #else /* not HAVE_WINDOW_SYSTEM */
 #define FRAME_OVERRIDE_REDIRECT(f) ((void) (f), 0)
