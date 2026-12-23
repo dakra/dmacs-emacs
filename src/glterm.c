@@ -153,6 +153,12 @@ static int gl_scratch_width, gl_scratch_height;
 static struct wl_display *gl_wl_display;
 static struct wl_subcompositor *gl_subcompositor;
 
+/* The wp_presentation object, or NULL if the compositor has none.  */
+static struct wl_proxy *gl_presentation;
+
+/* The clock of the times that it reports.  */
+static uint32_t gl_presentation_clock;
+
 /* A region that contains every surface.  */
 static struct wl_region *gl_everything;
 
@@ -185,6 +191,19 @@ struct gl_box
 {
   int x0, y0, x1, y1;
 };
+
+#ifdef HAVE_PGTK
+/* A present for the latency log that was not reported yet.  */
+struct gl_sample
+{
+  struct gl_sample *next;
+  struct gl_frame *g;
+  struct gfx_latency_sample data;
+
+  /* The wp_presentation_feedback object that will report it.  */
+  struct wl_proxy *feedback;
+};
+#endif
 
 /* Where a frame is in the picture that its toplevel frame shows.  */
 struct gl_place
@@ -247,6 +266,10 @@ struct gl_frame
   xcb_window_t window;
   xcb_present_event_t present_event;
 
+  /* The last present, if it is still to be put into the latency log.  */
+  bool sampled;
+  struct gfx_latency_sample sample;
+
   gulong style_handler;
 #endif
 
@@ -302,6 +325,7 @@ struct gl_frame
 
 #ifdef HAVE_PGTK
   struct wl_callback *callback;
+  struct gl_sample *samples;
 
   /* The part of the widget, in pixels of the frame, that is
      transparent because the subsurface shows it.  */
@@ -1309,6 +1333,106 @@ gl_comp_due (struct gl_frame *g, double now)
 
 #ifdef HAVE_PGTK
 
+/* The parts of the stable protocol presentation-time that are needed,
+   which libwayland does not contain.  */
+static const struct wl_interface gl_presentation_feedback_interface;
+static const struct wl_interface *gl_presentation_types[] = {
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+  &wl_surface_interface, &gl_presentation_feedback_interface,
+  &wl_output_interface
+};
+static const struct wl_message gl_presentation_requests[] = {
+  { "destroy", "", gl_presentation_types },
+  { "feedback", "on", gl_presentation_types + 7 }
+};
+static const struct wl_message gl_presentation_events[] = {
+  { "clock_id", "u", gl_presentation_types }
+};
+static const struct wl_message gl_presentation_feedback_events[] = {
+  { "sync_output", "o", gl_presentation_types + 9 },
+  { "presented", "uuuuuuu", gl_presentation_types },
+  { "discarded", "", gl_presentation_types }
+};
+static const struct wl_interface gl_presentation_interface = {
+  "wp_presentation", 1,
+  countof (gl_presentation_requests), gl_presentation_requests,
+  countof (gl_presentation_events), gl_presentation_events
+};
+static const struct wl_interface gl_presentation_feedback_interface = {
+  "wp_presentation_feedback", 1,
+  0, NULL,
+  countof (gl_presentation_feedback_events), gl_presentation_feedback_events
+};
+enum { GL_PRESENTATION_DESTROY, GL_PRESENTATION_FEEDBACK };
+
+/* Log S, which reached the screen at the time T, or at an unknown time if T
+   is 0, and free it.  The lock is held.  */
+static void
+gl_finish_sample (struct gl_sample *s, double t)
+{
+  struct gl_sample **p = &s->g->samples;
+  while (*p != s)
+    p = &(*p)->next;
+  *p = s->next;
+  s->data.presented = t;
+  gfx_latency_record (&s->data);
+  wl_proxy_destroy (s->feedback);
+  free (s);
+}
+
+static void
+gl_feedback_output (void *data, struct wl_proxy *feedback,
+		    struct wl_output *output)
+{
+}
+
+static void
+gl_feedback_presented (void *data, struct wl_proxy *feedback, uint32_t secs_hi,
+		       uint32_t secs_lo, uint32_t nsecs, uint32_t refresh,
+		       uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+  double secs = ((uint64_t) secs_hi << 32 | secs_lo) + nsecs / 1e9;
+  gl_finish_sample (data, gl_presentation_clock == CLOCK_MONOTONIC ? secs : 0);
+}
+
+static void
+gl_feedback_discarded (void *data, struct wl_proxy *feedback)
+{
+  gl_finish_sample (data, 0);
+}
+
+/* Return a new sample for DATA that will be logged when the next commit of
+   the surface of G is on the screen, or NULL if the compositor does not
+   tell that.  */
+static struct gl_sample *
+gl_new_sample (struct gl_frame *g, const struct gfx_latency_sample *data)
+{
+  static const struct
+  {
+    void (*output) (void *, struct wl_proxy *, struct wl_output *);
+    void (*presented) (void *, struct wl_proxy *, uint32_t, uint32_t,
+		       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*discarded) (void *, struct wl_proxy *);
+  } listener
+    = { gl_feedback_output, gl_feedback_presented, gl_feedback_discarded };
+  struct gl_sample *s = gl_presentation ? malloc (sizeof *s) : NULL;
+  if (!s)
+    return NULL;
+  s->g = g;
+  s->data = *data;
+  s->feedback
+    = wl_proxy_marshal_flags (gl_presentation, GL_PRESENTATION_FEEDBACK,
+			      &gl_presentation_feedback_interface, 1, 0,
+			      g->wl_surface, NULL);
+  if (!s->feedback)
+    {
+      free (s);
+      return NULL;
+    }
+  wl_proxy_add_listener (s->feedback, (void (**) (void)) &listener, s);
+  return s;
+}
+
 /* The Wayland compositor takes the next picture of the frame DATA.  */
 static void
 gl_frame_done (void *data, struct wl_callback *callback, uint32_t time)
@@ -1357,6 +1481,7 @@ gl_comp_handle_events (void)
     {
       xcb_window_t exposed = XCB_NONE, presented = XCB_NONE;
       xcb_window_t destroyed = XCB_NONE;
+      double time = 0;
       int type = event->response_type & 0x7F;
       if (type == XCB_EXPOSE)
 	exposed = ((xcb_expose_event_t *) event)->window;
@@ -1369,7 +1494,11 @@ gl_comp_handle_events (void)
 	  xcb_present_complete_notify_event_t *complete = (void *) event;
 	  if (complete->event_type == XCB_PRESENT_COMPLETE_NOTIFY
 	      && complete->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP)
-	    presented = complete->window;
+	    {
+	      presented = complete->window;
+	      if (complete->mode != XCB_PRESENT_COMPLETE_MODE_SKIP)
+		time = complete->ust / 1e6;
+	    }
 	}
       free (event);
 
@@ -1381,7 +1510,15 @@ gl_comp_handle_events (void)
 	else if (g->window == destroyed)
 	  g->destroyed = true;
 	else if (g->window == presented)
-	  g->pending = gl_unreported = false;
+	  {
+	    g->pending = gl_unreported = false;
+	    if (g->sampled)
+	      {
+		g->sample.presented = time;
+		gfx_latency_record (&g->sample);
+	      }
+	    g->sampled = false;
+	  }
     }
 }
 
@@ -1401,7 +1538,7 @@ gl_comp_sleep (double secs)
      this thread is needed, or it would wake up for all input.  */
   bool read_p = false;
   for (struct gl_frame *g = gl_frames; g; g = g->next)
-    read_p |= g->pending && gl_comp_changed_p (g);
+    read_p |= g->samples || (g->pending && gl_comp_changed_p (g));
   if (read_p && wl_display_get_error (gl_wl_display) == 0)
     {
       if (wl_display_prepare_read_queue (gl_wl_display, gl_queue) != 0)
@@ -1686,8 +1823,6 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
       gfx_comp_presented (&l->comp, now);
       l->awaited = false;
     }
-  if (gfx_latency_on_p ())
-    gfx_latency_record (&sample);
 
   gl_comp_frame = g;
   gl_comp_copying = true;
@@ -1723,6 +1858,7 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 
 #ifdef HAVE_PGTK
   struct wl_callback *callback = NULL;
+  struct gl_sample *logged = NULL;
 #endif
   if (shown)
     {
@@ -1736,6 +1872,8 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 	wl_surface_set_opaque_region (g->wl_surface,
 				      opaque ? gl_everything : NULL);
       g->opaque = opaque;
+      if (gfx_latency_on_p ())
+	logged = gl_new_sample (g, &sample);
       eglSwapInterval (gl_display, 0);
 #else
       eglSwapInterval (gl_display, 1);
@@ -1760,6 +1898,20 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
   gfx_comp_lock ();
   g->presented = gl_now ();
   g->pending = shown;
+#ifdef HAVE_PGTK
+  if (logged)
+    {
+      logged->next = g->samples;
+      g->samples = logged;
+    }
+  else
+    gfx_latency_record (&sample);
+#else
+  if (g->sampled)
+    gfx_latency_record (&g->sample);
+  g->sampled = gfx_latency_on_p ();
+  g->sample = sample;
+#endif
   if (!shown)
     {
       g->comp.dirty = true;
@@ -1898,6 +2050,8 @@ gl_destroy_surface (struct gl_frame *g)
   if (g->callback)
     wl_callback_destroy (g->callback);
   g->callback = NULL;
+  while (g->samples)
+    gl_finish_sample (g->samples, 0);
   g->shown_width = g->shown_height = 0;
 #endif
   gfx_comp_unlock ();
@@ -2442,12 +2596,28 @@ gl_choose_config (void)
 #ifdef HAVE_PGTK
 
 static void
+gl_presentation_clock_id (void *data, struct wl_proxy *presentation,
+			  uint32_t clock)
+{
+  gl_presentation_clock = clock;
+}
+
+static void
 gl_registry_global (void *data, struct wl_registry *registry, uint32_t name,
 		    const char *interface, uint32_t version)
 {
   if (strcmp (interface, wl_subcompositor_interface.name) == 0)
     gl_subcompositor = wl_registry_bind (registry, name,
 					 &wl_subcompositor_interface, 1);
+  else if (strcmp (interface, gl_presentation_interface.name) == 0)
+    {
+      static void (*const listener[]) (void *, struct wl_proxy *, uint32_t)
+	= { gl_presentation_clock_id };
+      gl_presentation = wl_registry_bind (registry, name,
+					  &gl_presentation_interface, 1);
+      wl_proxy_add_listener (gl_presentation, (void (**) (void)) listener,
+			     NULL);
+    }
 }
 
 static void
@@ -2456,10 +2626,11 @@ gl_registry_global_remove (void *data, struct wl_registry *registry,
 {
 }
 
-/* Get the interface that creates subsurfaces, with an event queue of
-   its own so that no event for GDK is dispatched.  */
+/* Get the interfaces that create subsurfaces and report presents, with
+   an event queue of its own so that no event for GDK is dispatched.  Return
+   false if there are no subsurfaces.  */
 static bool
-gl_bind_subcompositor (struct wl_display *display)
+gl_bind_interfaces (struct wl_display *display)
 {
   static const struct wl_registry_listener listener = {
     gl_registry_global, gl_registry_global_remove
@@ -2474,6 +2645,12 @@ gl_bind_subcompositor (struct wl_display *display)
   wl_registry_destroy (registry);
   if (gl_subcompositor)
     wl_proxy_set_queue ((struct wl_proxy *) gl_subcompositor, NULL);
+  if (gl_presentation)
+    {
+      /* Get the clock.  */
+      wl_display_roundtrip_queue (display, queue);
+      wl_proxy_set_queue (gl_presentation, gl_queue);
+    }
   wl_event_queue_destroy (queue);
   return gl_subcompositor != NULL;
 }
@@ -2553,7 +2730,7 @@ gl_init_display (void)
   if (gl_software_renderer_p () && !(force && *force))
     return false;
 #ifdef HAVE_PGTK
-  if (!gl_bind_subcompositor (gl_wl_display))
+  if (!gl_bind_interfaces (gl_wl_display))
     return false;
   gl_everything = wl_compositor_create_region
     (gdk_wayland_display_get_wl_compositor (gl_dpyinfo->gdpy));
@@ -2577,6 +2754,10 @@ gl_shutdown (void)
   if (gl_subcompositor)
     wl_subcompositor_destroy (gl_subcompositor);
   gl_subcompositor = NULL;
+  if (gl_presentation)
+    wl_proxy_marshal_flags (gl_presentation, GL_PRESENTATION_DESTROY, NULL, 1,
+			    WL_MARSHAL_FLAG_DESTROY);
+  gl_presentation = NULL;
   if (gl_everything)
     wl_region_destroy (gl_everything);
   gl_everything = NULL;
@@ -3746,6 +3927,31 @@ gl_expose_frame (struct frame *f)
 #endif
   if (!shown && !g->in_cycle && !FRAME_GARBAGED_P (f))
     gl_drv_present (f);
+}
+
+/* Note E for the latency log if it is a key press or a scroll event in a
+   frame that draws with OpenGL.  */
+void
+gl_note_input (struct input_event *e)
+{
+  switch (e->kind)
+    {
+    case ASCII_KEYSTROKE_EVENT:
+    case MULTIBYTE_CHAR_KEYSTROKE_EVENT:
+    case NON_ASCII_KEYSTROKE_EVENT:
+    case WHEEL_EVENT:
+    case HORIZ_WHEEL_EVENT:
+      break;
+    default:
+      return;
+    }
+  if (!FRAMEP (e->frame_or_window) || !gl_frame (XFRAME (e->frame_or_window)))
+    return;
+  /* The window system has the time in milliseconds, as a rule of the same
+     clock.  */
+  double now = gl_now ();
+  uint32_t age = (uint32_t) (uint64_t) (now * 1000) - (uint32_t) e->timestamp;
+  gfx_latency_note_input (age < 1000 ? now - age / 1000.0 : now);
 }
 
 #endif /* HAVE_GFX_GL */

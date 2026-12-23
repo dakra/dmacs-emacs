@@ -21,8 +21,7 @@
 ;; backend (emacs-gpu).
 ;;
 ;; The backend draws frames with Metal on macOS, and with OpenGL in a
-;; GTK build on GNU/Linux.  Video needs Metal, and so do
-;; the times of input and of the screen in the latency log.
+;; GTK build on GNU/Linux.  Video needs Metal.
 ;;
 ;; Usage:
 ;;

@@ -449,6 +449,9 @@ In order, oldest first:
   child frames that overlap, unlike with the stock renderer.
 - **OpenGL: support translucent backgrounds**: the frame parameter
   `alpha-background` works like with the stock renderer.
+- **OpenGL: add input and screen times to the latency log**:
+  `M-x gpu-latency-report` shows how long key presses and redisplay take
+  to reach the screen.
 
 ## Building on macOS
 
@@ -561,8 +564,8 @@ an effect with Metal, and so do the frame parameters that start with
 
 `M-x gpu-latency-report` starts recording how long presents take to
 reach the screen; call it again to see the numbers since the last
-report and a count of the presents by cause.  With OpenGL there is only
-the count.
+report and a count of the presents by cause.  The times of the graphics
+processor are only known with Metal.
 
 ### Options
 
