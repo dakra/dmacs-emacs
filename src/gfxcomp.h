@@ -217,9 +217,9 @@ struct gfx_comp
 };
 
 /* The lock for what the compositor thread and other threads share.  Do
-   not take it in a callback from the window system or the GPU driver:
-   they can call with a lock of their own held that the compositor thread
-   waits for while it holds this one.  */
+   not take it in a callback that can run with a lock of the window system
+   or the GPU driver held: the compositor thread may wait for that lock
+   while it holds this one.  */
 extern pthread_mutex_t gfx_comp_mutex;
 extern void gfx_comp_lock (void);
 extern void gfx_comp_unlock (void);

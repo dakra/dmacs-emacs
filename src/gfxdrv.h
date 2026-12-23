@@ -214,8 +214,8 @@ struct gfx_driver
      Returns false when it cannot, as during a render cycle.  */
   bool (*take_snapshot) (struct frame *f);
   /* Start or stop calling gfx_latency_note_input for key presses and
-     scroll events.  The driver starts by itself if gfx_latency_on_p when
-     it sets gfx_drv.  */
+     scroll events (optional).  The driver starts by itself if
+     gfx_latency_on_p when it sets gfx_drv.  */
   void (*watch_input) (bool on);
 
   /* --- Translucency (optional) --- */
