@@ -2352,7 +2352,10 @@ mode when reading the command name."
     ret))
 
 (defun read-extended-command-1 (prompt initial-input)
-  (let ((buffer (current-buffer)))
+  (let ((buffer (current-buffer))
+        ;; Only one in ten symbols is a command, so that searching this
+        ;; list is faster than searching `obarray' for each input.
+        (commands nil))
     (minibuffer-with-setup-hook
         (lambda ()
           (add-hook 'post-self-insert-hook
@@ -2425,7 +2428,14 @@ mode when reading the command name."
                                       ;; valid, include the command.
                                       (error t)))))))
                     pred)))
-             (complete-with-action action obarray string pred))))
+             (when (and (memq action '(nil t)) (not commands))
+               (mapatoms (lambda (sym)
+                           (when (commandp sym)
+                             (push sym commands))))
+               (setq commands (nreverse commands)))
+             (complete-with-action action
+                                   (if (memq action '(nil t)) commands obarray)
+                                   string pred))))
        (lambda (sym)
          (and (commandp sym)
               (cond ((null read-extended-command-predicate))
