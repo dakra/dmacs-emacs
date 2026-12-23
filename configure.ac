@@ -7150,7 +7150,7 @@ if test "$with_gpu" = "yes"; then
        || test "$HAVE_CAIRO" != "yes"; then
     AC_MSG_ERROR([--with-gpu needs --with-pgtk, or --with-x-toolkit=gtk3 and cairo.])
   else
-    GPU_MODULES="$GPU_MODULES xcb"
+    GPU_MODULES="$GPU_MODULES xcb xcb-present"
   fi
   EMACS_CHECK_MODULES([GPU], [$GPU_MODULES], [],
     [AC_MSG_ERROR([--with-gpu needs these libraries: $GPU_MODULES])])
