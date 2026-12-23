@@ -277,5 +277,57 @@ The point is set to the beginning of the buffer."
      "<?xml?><html>\n<p>\n<i>\n</i></p>"
      "<?xml?><html>\n<p>\n<i>\n</i></p></html>")))
 
+(ert-deftest sgml-tests--pretty-print ()
+  (dolist (mode '(sgml-mode html-mode xml-mode))
+    (with-temp-buffer
+      (insert "<a> <b x='1'><c>text</c></b>\n\n  <b>  <c/>  more</b></a>")
+      (funcall mode)
+      (sgml-pretty-print (point-min) (point-max))
+      (should (equal (buffer-string) "\
+<a>
+  <b x='1'>
+    <c>text
+    </c>
+  </b>
+
+  <b>
+    <c/>  more
+  </b>
+</a>")))))
+
+(ert-deftest sgml-tests--pretty-print-fill ()
+  (with-temp-buffer
+    (insert "<a><b>one two three four five six</b><b>seven</b></a>")
+    (sgml-mode)
+    (setq fill-column 20)
+    (auto-fill-mode 1)
+    (sgml-pretty-print (point-min) (point-max))
+    (should (equal (buffer-string) "\
+<a>
+  <b>one two three
+    four five six
+  </b>
+  <b>seven
+  </b>
+</a>"))))
+
+(ert-deftest sgml-tests--pretty-print-error ()
+  "Text before unbalanced markup is still indented."
+  (with-temp-buffer
+    (insert "<a><b>text</b><c></a")
+    (sgml-mode)
+    (should-error (sgml-pretty-print (point-min) (point-max))
+                  :type 'scan-error)
+    (should (string-prefix-p "<a>\n  <b>text\n  </b>\n" (buffer-string)))))
+
+(ert-deftest sgml-tests--pretty-print-script ()
+  "A comment at the end of a script does not hide what follows."
+  (with-temp-buffer
+    (insert "<p><script>f(); // x</script><script>if (a < b) g();</script>"
+            "<b>y</b></p>")
+    (mhtml-mode)
+    (sgml-pretty-print (point-min) (point-max))
+    (should (string-suffix-p "\n  <b>y\n  </b>\n</p>" (buffer-string)))))
+
 (provide 'sgml-mode-tests)
 ;;; sgml-mode-tests.el ends here
