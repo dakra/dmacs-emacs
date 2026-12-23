@@ -1359,12 +1359,39 @@ You might want to turn on `auto-fill-mode' to get better results."
     ;; Don't use narrowing because it screws up auto-indent.
     (setq end (copy-marker end t))
     (with-syntax-table sgml-tag-syntax-table
-      (while (re-search-forward "<" end t)
-	(goto-char (match-beginning 0))
-	(unless (or ;;(looking-at "</")
-		    (progn (skip-chars-backward " \t") (bolp)))
-	  (reindent-then-newline-and-indent))
-	(sgml-forward-sexp 1)))
+      ;; The start of a new line that is not indented yet.  It holds all
+      ;; the text that follows until it is split again, and to indent so
+      ;; long a line can take long.
+      (let ((new-line nil))
+        (unwind-protect
+            (while (re-search-forward "<" end t)
+              (goto-char (match-beginning 0))
+              (let ((split (not (or ;;(looking-at "</")
+                                 (progn (skip-chars-backward " \t") (bolp))))))
+                (when (and new-line
+                           (not (and split (= new-line (pos-bol)))))
+                  (save-excursion
+                    (goto-char new-line)
+                    (indent-according-to-mode))
+                  (setq new-line nil))
+                (when split
+                  (if auto-fill-function
+                      (reindent-then-newline-and-indent)
+                    ;; Do the same, but leave the new line for later.
+                    (let ((eol (point-marker))
+                          (electric-indent-mode nil))
+                      (newline)
+                      (save-excursion
+                        (goto-char eol)
+                        (set-marker-insertion-type eol t)
+                        (indent-according-to-mode)
+                        (goto-char eol)
+                        (delete-horizontal-space t))
+                      (setq new-line (point-marker))))))
+              (sgml-forward-sexp 1))
+          (when new-line
+            (goto-char new-line)
+            (indent-according-to-mode)))))
     ;; (indent-region beg end)
     ))
 
