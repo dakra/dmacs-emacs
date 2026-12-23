@@ -218,6 +218,15 @@ display with another scale factor was drawn.
    Inline video
    --------------------------------------------------------------------------- */
 
+DEFUN ("gpu-video-available-p", Fmtl_video_available_p,
+       Smtl_video_available_p, 0, 0, 0,
+       doc: /* Return t if videos can be played.
+AVFoundation plays them, which is a part of macOS.  */)
+  (void)
+{
+  return Qt;
+}
+
 DEFUN ("gpu-video-open", Fmtl_video_open, Smtl_video_open, 5, 7, 0,
        doc: /* Play video FILE over FRAME at X, Y sized WIDTH x HEIGHT pixels.
 X and Y are frame-relative logical pixels (top-left origin).  The video
@@ -263,6 +272,21 @@ FRAME defaults to the selected frame.  Returns t if a video was open.  */)
   ok = mtl_video_close (XFRAME (frame));
   unblock_input ();
   return ok ? Qt : Qnil;
+}
+
+DEFUN ("gpu-video-error", Fmtl_video_error, Smtl_video_error, 0, 1, 0,
+       doc: /* Return why the video on FRAME cannot be played, a string.
+Return nil if there is no video or nothing is known to be wrong with it.
+FRAME defaults to the selected frame.  */)
+  (Lisp_Object frame)
+{
+  if (NILP (frame)) frame = Fselected_frame ();
+  if (!FRAME_LIVE_P (XFRAME (frame))) return Qnil;
+  block_input ();
+  NSString *error = mtl_video_error (XFRAME (frame));
+  Lisp_Object reason = error ? [error lispString] : Qnil;
+  unblock_input ();
+  return reason;
 }
 
 DEFUN ("gpu-video-pause", Fmtl_video_pause, Smtl_video_pause, 1, 2, 0,
@@ -470,8 +494,10 @@ syms_of_mtlfns (void)
   defsubr (&Smtl_capture_frame);
   defsubr (&Smtl_draw_stats);
   /* Inline video */
+  defsubr (&Smtl_video_available_p);
   defsubr (&Smtl_video_open);
   defsubr (&Smtl_video_close);
+  defsubr (&Smtl_video_error);
   defsubr (&Smtl_video_pause);
   defsubr (&Smtl_video_move);
   defsubr (&Smtl_video_duration);

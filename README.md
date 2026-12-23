@@ -431,7 +431,7 @@ In order, oldest first:
 - **Add an OpenGL driver for the GPU display backend**:
   with the configure option `--with-gpu`, a GTK 3 or PGTK build draws its
   frames with OpenGL ES 3.  It draws text, images and the other elements
-  of a frame; the video of the Metal driver is missing.
+  of a frame.
 - **OpenGL: present the frames in a thread**: a thread of its own copies
   what Emacs has drawn to the window, at most once per refresh of the
   display.  Emacs does not wait for the window system, and a key costs
@@ -455,6 +455,11 @@ In order, oldest first:
 - **OpenGL: show new text without waiting for an effect on Wayland**:
   while a cursor effect runs, a key press reaches the screen one refresh of
   the display earlier.
+- **OpenGL: play videos with libmpv**: videos in buffers, in
+  `gpu-video-mode` and with `gpu-video-insert`, also play on GNU/Linux,
+  there in more formats, such as Matroska and WebM.  The library of the
+  player mpv is optional: Emacs looks for it when the first video is
+  opened.  On macOS the player says why it cannot play a file.
 
 ## Building on macOS
 
@@ -484,6 +489,9 @@ the only OpenGL driver is a software one; set `EMACS_GPU_SOFTWARE=1` to
 draw with that.  Tooltips always use the stock renderer.  After a reset
 of the GPU the frames use the stock renderer; `M-x gpu-enable` makes the
 selected one use the backend again.
+
+Playing videos needs `libmpv.so.2`, at run time only.  Some systems have
+it in the package of mpv, others in one of its own, such as `libmpv2`.
 
 ## Building with Homebrew emacs-plus
 
@@ -546,9 +554,8 @@ The backend is enabled at startup.  Set the environment variable
 translucent backgrounds are only available with the GPU backend.
 
 `M-x gpu-status` shows the current state.  The options are described
-below and in `M-x customize-group RET gpu`.  Those for video only have
-an effect with Metal, and so do the frame parameters that start with
-`ns-`.  For example:
+below and in `M-x customize-group RET gpu`.  The frame parameters that
+start with `ns-` only have an effect with Metal.  For example:
 
 ```elisp
 (with-eval-after-load 'gpu
@@ -622,11 +629,12 @@ Text:
 | --- | --- | --- |
 | `gpu-builtin-box-drawing` | `t` | Whether the backend draws box-drawing characters, block elements, braille patterns and powerline separators itself.  If nil, they come from the font. |
 
-Video files open in `gpu-video-mode`, which plays them in the buffer:
+Video files open in `gpu-video-mode`, which plays them in the buffer.  On
+GNU/Linux that needs libmpv.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `gpu-video-file-extensions` | `("mp4" "mov" "m4v" "3gp")` | Extensions of the files to open in that mode.  Call `gpu-video-register-auto-mode` after a change. |
+| `gpu-video-file-extensions` | `("mp4" "mov" "m4v" "3gp")`, on GNU/Linux also `"mkv"`, `"webm"` and others | Extensions of the files to open in that mode.  Call `gpu-video-register-auto-mode` after a change. |
 | `gpu-video-seek-step` | `5` | Seconds that the left and right arrow keys jump. |
 | `gpu-video-seek-long-step` | `60` | Seconds that the up and down arrow keys jump. |
 
