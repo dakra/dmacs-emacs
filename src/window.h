@@ -457,6 +457,9 @@ struct window
     /* True if it needs to be redisplayed.  */
     bool_bf redisplay : 1;
 
+    /* True if the only reason for REDISPLAY is a change of the buffer.  */
+    bool_bf redisplay_buffer_only : 1;
+
     /* True if auto hscrolling is currently suspended in this
        window.  */
     bool_bf suspend_auto_hscroll : 1;
