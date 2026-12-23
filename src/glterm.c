@@ -306,6 +306,12 @@ struct gl_frame
   double presented;
   bool pending;
 
+#ifdef HAVE_PGTK
+  /* Whether the last present showed only the next step of an effect.  New
+     drawing replaces such a present while it is pending.  */
+  bool animated;
+#endif
+
   /* Whether the compositor thread could have presented the frame but for
      an open cycle or drawing that is held back, and has not done so
      since.  */
@@ -1288,6 +1294,17 @@ gl_comp_changed_p (struct gl_frame *g)
   return false;
 }
 
+/* Return whether G or a child frame that it shows has new drawing that is
+   yet to be presented.  */
+static bool
+gl_comp_drawn_p (struct gl_frame *g)
+{
+  for (; g; g = g->place.above)
+    if (g->comp.dirty)
+      return true;
+  return false;
+}
+
 /* Return whether G or a child frame that it shows has an open cycle or is
    held, so that G cannot be presented now.  */
 static bool
@@ -1310,7 +1327,12 @@ gl_comp_due (struct gl_frame *g, double now)
   if (g->destroyed || g->hidden)
     return INFINITY;
 #endif
-  if (g->pending)
+  bool pending = g->pending;
+#ifdef HAVE_PGTK
+  if (g->animated && gl_comp_drawn_p (g))
+    pending = false;
+#endif
+  if (pending)
     {
       double timeout = GL_REPORT_TIMEOUT;
 #ifndef HAVE_PGTK
@@ -1801,6 +1823,9 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
   double now = gl_now ();
   struct gfx_latency_sample sample = { .queued = now };
   bool translucent = false;
+#ifdef HAVE_PGTK
+  g->animated = !gl_comp_drawn_p (g);
+#endif
   gl_overlay_count = 0;
   for (struct gl_frame *l = g; l; l = l->place.above)
     {
@@ -2431,7 +2456,12 @@ gl_publish (struct gl_frame *g)
   g->comp.next.height = FRAME_PIXEL_HEIGHT (g->f);
   gl_unpack_color (gfx_background_color (g->f), g->background);
   /* If this is false, the thread is waiting until it can present.  */
-  if (!gl_comp_changed_p (g->root) || !g->root->pending || g->awaited)
+  bool wake = (!gl_comp_changed_p (g->root) || !g->root->pending
+	       || g->awaited);
+#ifdef HAVE_PGTK
+  wake |= g->root->animated;
+#endif
+  if (wake)
     gl_comp_wake ();
   g->comp.requested |= !g->needs_present;
   gfx_comp_publish (&g->comp, g->f);

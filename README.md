@@ -452,6 +452,9 @@ In order, oldest first:
 - **OpenGL: add input and screen times to the latency log**:
   `M-x gpu-latency-report` shows how long key presses and redisplay take
   to reach the screen.
+- **OpenGL: show new text without waiting for an effect on Wayland**:
+  while a cursor effect runs, a key press reaches the screen one refresh of
+  the display earlier.
 
 ## Building on macOS
 
