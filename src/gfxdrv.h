@@ -217,6 +217,8 @@ struct gfx_driver
      scroll events (optional).  The driver starts by itself if
      gfx_latency_on_p when it sets gfx_drv.  */
   void (*watch_input) (bool on);
+  /* What it takes to show the videos of gfxvideo.c (optional).  */
+  const struct gfx_video_driver *video;
 
   /* --- Translucency (optional) --- */
   /* Opacity in [0, 1] for background fills of KIND on F.  */

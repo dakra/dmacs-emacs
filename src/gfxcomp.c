@@ -558,7 +558,8 @@ gfx_comp_hold (struct gfx_comp *c)
 bool
 gfx_comp_changed_p (struct gfx_comp *c)
 {
-  return c->dirty || c->effects || c->fading || c->flashing;
+  return (c->dirty || c->effects || c->fading || c->flashing
+	  || c->video_changed);
 }
 
 double
@@ -572,7 +573,8 @@ gfx_comp_step (struct gfx_comp *c, double now)
 {
   unsigned why = ((c->requested ? GFX_DUE_REQUEST : 0)
 		  | (c->effects ? GFX_DUE_EFFECT : 0)
-		  | (c->fading || c->flashing ? GFX_DUE_FADE : 0));
+		  | (c->fading || c->flashing ? GFX_DUE_FADE : 0)
+		  | (c->video_changed ? GFX_DUE_VIDEO : 0));
   c->requested = false;
 
   if (gfx_settings.animations)
@@ -601,7 +603,7 @@ void
 gfx_comp_presented (struct gfx_comp *c, double now)
 {
   c->scene.latency_input = c->scene.latency_draw = 0;
-  c->dirty = false;
+  c->dirty = c->video_changed = false;
   c->wake = now + c->scene.interval;
 }
 

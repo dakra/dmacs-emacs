@@ -4896,8 +4896,8 @@ MODULES_OBJ=
 MODULES_SUFFIX="${DYNAMIC_LIB_SUFFIX}"
 MODULES_SECONDARY_SUFFIX="${DYNAMIC_LIB_SECONDARY_SUFFIX}"
 
-# pgtkterm.c uses dlsym
-if test $window_system = pgtk; then
+# pgtkterm.c uses dlsym, and gfxvideo.c uses dlopen
+if test $window_system = pgtk || test "$with_gpu" = yes; then
   case $opsys in
     gnu|gnu-linux)
     LIBMODULES="-ldl"
@@ -7142,7 +7142,7 @@ fi
 
 ### The OpenGL display backend, for GTK 3 on X11 and for PGTK.
 if test "$with_gpu" = "yes"; then
-  GPU_OBJ="gfxterm.o gfxsprite.o gfxcomp.o gfxfns.o glterm.o glfns.o"
+  GPU_OBJ="gfxterm.o gfxsprite.o gfxcomp.o gfxfns.o gfxvideo.o glterm.o glfns.o"
   GPU_MODULES="egl >= 1.5 glesv2"
   if test "$window_system" = "pgtk"; then
     GPU_MODULES="$GPU_MODULES wayland-egl wayland-client"
