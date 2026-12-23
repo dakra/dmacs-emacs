@@ -315,6 +315,10 @@ static BOOL ns_menu_bar_is_hidden = NO;
 
 /* event loop */
 static BOOL send_appdefined = YES;
+#if defined (NS_IMPL_COCOA) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+/* The value of `toolkit-theme' that was last sent to Lisp.  */
+static Lisp_Object last_toolkit_theme;
+#endif
 #define NO_APPDEFINED_DATA (-8)
 static int last_appdefined_event_data = NO_APPDEFINED_DATA;
 static NSTimer *timed_entry = 0;
@@ -6555,6 +6559,21 @@ ns_term_shutdown (int sig)
 	 object: nil];
 #endif
 
+#if defined (NS_IMPL_COCOA) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+#if MAC_OS_X_VERSION_MIN_REQUIRED < 101400
+  if ([self respondsToSelector:@selector (effectiveAppearance)])
+#endif
+    {
+      [self addObserver:self
+             forKeyPath:@"effectiveAppearance"
+                options:0
+                context:&last_toolkit_theme];
+      [self storeToolkitTheme];
+      /* Let the init file see the theme.  */
+      Vtoolkit_theme = last_toolkit_theme;
+    }
+#endif
+
 #ifdef NS_IMPL_COCOA
   /* Some functions/methods in CoreFoundation/Foundation increase the
      maximum number of open files for the process in their first call.
@@ -6618,6 +6637,47 @@ ns_term_shutdown (int sig)
   kbd_buffer_store_event (&ie);
 #endif
 }
+
+#if defined (NS_IMPL_COCOA) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+/* Tell Lisp whether the system's appearance is light or dark, unless it
+   knows already.  */
+
+- (void)storeToolkitTheme
+{
+  NSAppearanceName name
+    = [[self effectiveAppearance] bestMatchFromAppearancesWithNames:
+              @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+  Lisp_Object theme
+    = [name isEqualToString:NSAppearanceNameDarkAqua] ? Qdark : Qlight;
+  struct input_event ie;
+
+  if (EQ (theme, last_toolkit_theme))
+    return;
+  last_toolkit_theme = theme;
+
+  EVENT_INIT (ie);
+  ie.kind = TOOLKIT_THEME_CHANGED_EVENT;
+  ie.arg = theme;
+  kbd_buffer_store_event (&ie);
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary *)change
+                       context:(void *)context
+{
+  if (context == &last_toolkit_theme)
+    {
+      [self storeToolkitTheme];
+      ns_send_appdefined (-1);
+    }
+  else
+    [super observeValueForKeyPath:keyPath
+                         ofObject:object
+                           change:change
+                          context:context];
+}
+#endif
 
 /* Termination sequences:
     C-x C-c:

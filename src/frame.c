@@ -8033,7 +8033,7 @@ Either the symbol `light' or the symbol `dark', reflecting the system's
 current theme preference.  This variable is updated automatically when
 the system theme changes.
 
-This variable is only set on PGTK, Android, and MS-Windows builds.  */);
+This variable is only set on PGTK, Android, macOS and MS-Windows builds.  */);
   Vtoolkit_theme = Qnil;
   DEFSYM (Qlight, "light");
   DEFSYM (Qdark, "dark");
