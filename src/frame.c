@@ -850,8 +850,14 @@ adjust_frame_size (struct frame *f, int new_text_width, int new_text_height,
   bool inhibit_horizontal, inhibit_vertical;
   bool size_and_position = EQ (parameter, Qsize_and_position);
   Lisp_Object frame;
+  specpdl_ref count = SPECPDL_INDEX ();
 
   XSETFRAME (frame, f);
+
+  /* A quit in the Lisp code called below would leave the windows with
+     sizes that don't match the frame's.  It would also jump out of GTK
+     when this is called from a signal handler.  */
+  specbind (Qinhibit_quit, Qt);
 
   min_inner_width
     = frame_windows_min_size (frame, Qt, (inhibit == 5) ? Qsafe : Qnil, Qt);
@@ -874,7 +880,10 @@ adjust_frame_size (struct frame *f, int new_text_width, int new_text_height,
 	      (frame, Fcons (Fcons (Qfullscreen, Qnil), Qnil));
 	  else if (EQ (alter_fullscreen_frames, Qinhibit))
 	    /* Do nothing and return.  */
-	    return;
+	    {
+	      unbind_to (count, Qnil);
+	      return;
+	    }
 	}
     }
 
@@ -991,6 +1000,7 @@ adjust_frame_size (struct frame *f, int new_text_width, int new_text_height,
 	  (f, 0, new_native_width, new_native_height);
       f->resized_p = true;
 
+      unbind_to (count, Qnil);
       return;
     }
 
@@ -1019,7 +1029,10 @@ adjust_frame_size (struct frame *f, int new_text_width, int new_text_height,
       && new_text_cols == old_text_cols
       && new_text_lines == old_text_lines)
     /* No change.  */
-    return;
+    {
+      unbind_to (count, Qnil);
+      return;
+    }
 
   block_input ();
 
@@ -1135,6 +1148,8 @@ adjust_frame_size (struct frame *f, int new_text_width, int new_text_height,
 	keep_ratio (XFRAME (frame1), f, old_native_width, old_native_height,
 		    new_native_width, new_native_height);
   }
+
+  unbind_to (count, Qnil);
 }
 
 /* Allocate basically initialized frame.  */
