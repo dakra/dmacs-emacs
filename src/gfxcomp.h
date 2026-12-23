@@ -286,7 +286,8 @@ enum gfx_quad_kind
   GFX_QUAD_COLOR,		/* one color, blended with its opacity */
   GFX_QUAD_SNAPSHOT,		/* the snapshot of gfx_start_fade, likewise;
 				   covers the frame */
-  GFX_QUAD_TARGET,		/* the render target there, opaque */
+  GFX_QUAD_TARGET,		/* the render target there, which replaces
+				   what is below */
 };
 
 struct gfx_quad

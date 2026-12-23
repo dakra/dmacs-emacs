@@ -201,6 +201,20 @@ gfx_bg (struct frame *f, unsigned long color, enum gfx_bg_kind kind)
   return (color & 0xFFFFFF) | (byte << 24);
 }
 
+unsigned long
+gfx_background_color (struct frame *f)
+{
+  return gfx_bg (f, gfx_drv->frame_background (f), GFX_BG_DEFAULT);
+}
+
+/* COLOR for a border between windows of F.  */
+static unsigned long
+gfx_border_color (struct frame *f, unsigned long color)
+{
+  return (f->borders_respect_alpha_background
+	  ? gfx_bg (f, color, GFX_BG_GLYPHS) : color);
+}
+
 /* Like gfx_bg, for a glyph string's face background BG: the default
    face's background counts as GFX_BG_DEFAULT, anything else as
    GFX_BG_GLYPHS.  */
@@ -224,8 +238,7 @@ gfx_begin_frame (struct frame *f)
   gfx_drv->begin_frame (f);
   if (st->n_pending_clears > 0)
     {
-      unsigned long bg = gfx_bg (f, gfx_drv->frame_background (f),
-                                 GFX_BG_DEFAULT);
+      unsigned long bg = gfx_background_color (f);
       for (int i = 0; i < st->n_pending_clears; i++)
         gfx_drv->fill_rect (f, st->pending_clears[i].x,
                             st->pending_clears[i].y,
@@ -1446,8 +1459,7 @@ gfx_clear_frame (struct frame *f)
   if (immediate) gfx_begin_frame (f);
 
   gfx_drv->fill_rect (f, 0, 0, FRAME_PIXEL_WIDTH (f), FRAME_PIXEL_HEIGHT (f),
-                      gfx_bg (f, gfx_drv->frame_background (f),
-                              GFX_BG_DEFAULT));
+                      gfx_background_color (f));
 
   if (immediate)
     gfx_drv->end_frame (f, false);
@@ -1462,9 +1474,7 @@ gfx_clear_frame_area (struct frame *f, int x, int y, int width, int height)
         gfx_fallback.rif->clear_frame_area (f, x, y, width, height);
       return;
     }
-  gfx_drv->fill_rect (f, x, y, width, height,
-                      gfx_bg (f, gfx_drv->frame_background (f),
-                              GFX_BG_DEFAULT));
+  gfx_drv->fill_rect (f, x, y, width, height, gfx_background_color (f));
 }
 
 /* Draw the internal border of F.  A render cycle must be open.  */
@@ -1585,8 +1595,7 @@ gfx_update_begin (struct frame *f)
           if (y0 < 0) y0 = 0;
           gfx_drv->fill_rect (f, 0, y0, FRAME_PIXEL_WIDTH (f),
                               FRAME_PIXEL_HEIGHT (f) - y0,
-                              gfx_bg (f, gfx_drv->frame_background (f),
-                                      GFX_BG_DEFAULT));
+                              gfx_background_color (f));
         }
       st->last_mini_height = mh;
     }
@@ -1963,7 +1972,7 @@ gfx_draw_vertical_window_border (struct window *w, int x, int y0, int y1)
   struct face *face = FACE_FROM_ID_OR_NULL (f, VERTICAL_BORDER_FACE_ID);
   unsigned long color = face ? face->foreground
                              : gfx_drv->frame_foreground (f);
-  gfx_drv->fill_rect (f, x, y0, 1, y1 - y0 + 1, color);
+  gfx_drv->fill_rect (f, x, y0, 1, y1 - y0 + 1, gfx_border_color (f, color));
   if (immediate)
     gfx_drv->end_frame (f, false);
 }
@@ -1991,9 +2000,11 @@ gfx_draw_window_divider (struct window *w, int x0, int x1, int y0, int y1)
   struct face *face_last
     = FACE_FROM_ID_OR_NULL (f, WINDOW_DIVIDER_LAST_PIXEL_FACE_ID);
   unsigned long fg = gfx_drv->frame_foreground (f);
-  unsigned long color       = face ? face->foreground : fg;
-  unsigned long color_first = face_first ? face_first->foreground : fg;
-  unsigned long color_last  = face_last ? face_last->foreground : fg;
+  unsigned long color = gfx_border_color (f, face ? face->foreground : fg);
+  unsigned long color_first
+    = gfx_border_color (f, face_first ? face_first->foreground : fg);
+  unsigned long color_last
+    = gfx_border_color (f, face_last ? face_last->foreground : fg);
 
   if ((y1 - y0 > x1 - x0) && (x1 - x0 >= 3))
     {
