@@ -65,6 +65,12 @@
 ;; nsterm.m.
 (defvar ns-input-file)
 
+;; The names in Homebrew's emacs-plus.
+(define-obsolete-variable-alias 'ns-system-appearance
+  'toolkit-theme "31.1")
+(define-obsolete-variable-alias 'ns-system-appearance-change-functions
+  'toolkit-theme-set-functions "31.1")
+
 (defun ns-handle-nxopen (_switch &optional temp)
   (setq unread-command-events (append unread-command-events
                                       (if temp '(ns-open-temp-file)
