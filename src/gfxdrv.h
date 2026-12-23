@@ -259,6 +259,9 @@ extern void gfx_clear_under_internal_border (struct frame *f);
 extern void gfx_flush_display (struct frame *f);
 extern void gfx_present_held (struct frame *f);
 extern bool gfx_blank_p (struct frame *f);
+
+/* The background color of F, with its opacity (see GFX_COLOR_OPACITY).  */
+extern unsigned long gfx_background_color (struct frame *f);
 extern bool gfx_frame_gpu_p (struct frame *f);
 
 /* While true, the window system's own functions draw all frames.  */

@@ -431,8 +431,7 @@ In order, oldest first:
 - **Add an OpenGL driver for the GPU display backend**:
   with the configure option `--with-gpu`, a GTK 3 or PGTK build draws its
   frames with OpenGL ES 3.  It draws text, images and the other elements
-  of a frame; the translucent backgrounds and the video of the Metal
-  driver are missing.
+  of a frame; the video of the Metal driver is missing.
 - **OpenGL: present the frames in a thread**: a thread of its own copies
   what Emacs has drawn to the window, at most once per refresh of the
   display.  Emacs does not wait for the window system, and a key costs
@@ -448,6 +447,8 @@ In order, oldest first:
   backend uses it as well, and fades in with `gpu-child-frame-fade-in`.
   On Wayland, `raise-frame` and `lower-frame` also have an effect on
   child frames that overlap, unlike with the stock renderer.
+- **OpenGL: support translucent backgrounds**: the frame parameter
+  `alpha-background` works like with the stock renderer.
 
 ## Building on macOS
 
@@ -539,9 +540,9 @@ The backend is enabled at startup.  Set the environment variable
 translucent backgrounds are only available with the GPU backend.
 
 `M-x gpu-status` shows the current state.  The options are described
-below and in `M-x customize-group RET gpu`.  Those for
-translucent backgrounds and video only have an effect with Metal.  For
-example:
+below and in `M-x customize-group RET gpu`.  Those for video only have
+an effect with Metal, and so do the frame parameters that start with
+`ns-`.  For example:
 
 ```elisp
 (with-eval-after-load 'gpu

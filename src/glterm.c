@@ -141,6 +141,10 @@ enum { GL_UNIT_COVERAGE, GL_UNIT_COLOR, GL_UNIT_UPLOAD };
 static GLuint gl_program, gl_vertex_array, gl_vertex_buffer;
 static GLint gl_target_size;
 
+/* Whether a quad can replace what is below it with a translucent
+   color.  */
+static bool gl_translucent_p;
+
 /* A texture that copy_region moves pixels through.  */
 static GLuint gl_scratch_texture, gl_scratch_fbo;
 static int gl_scratch_width, gl_scratch_height;
@@ -148,6 +152,9 @@ static int gl_scratch_width, gl_scratch_height;
 #ifdef HAVE_PGTK
 static struct wl_display *gl_wl_display;
 static struct wl_subcompositor *gl_subcompositor;
+
+/* A region that contains every surface.  */
+static struct wl_region *gl_everything;
 
 /* The events of the surfaces, which the compositor thread handles.  */
 static struct wl_event_queue *gl_queue;
@@ -225,6 +232,9 @@ struct gl_frame
   struct wl_subsurface *subsurface;
   struct wl_egl_window *egl_window;
   int subsurface_x, subsurface_y;
+
+  /* Whether the compositor was told that wl_surface is opaque.  */
+  bool opaque;
 
   /* Whether the frame was drawn after its widget was shown.  */
   bool fresh;
@@ -432,29 +442,73 @@ void main ()\n\
   gl_Position = vec4 (pos * 2.0 - 1.0, 0.0, 1.0);\n\
 }\n";
 
+/* The colors that a fragment shader computes: RESULT, multiplied with its
+   opacity, and COVER, the part of what is there that RESULT replaces.
+   Without the extension COVER has no effect, and that part is the opacity
+   of RESULT.  */
+#define GL_FRAGMENT_OUTPUTS "\
+#ifdef GL_EXT_blend_func_extended\n\
+layout (location = 0, index = 0) out mediump vec4 result;\n\
+layout (location = 0, index = 1) out mediump vec4 cover;\n\
+#else\n\
+layout (location = 0) out mediump vec4 result;\n\
+mediump vec4 cover;\n\
+#endif\n"
+
 static const char gl_fragment_shader[] = "#version 300 es\n\
+#extension GL_EXT_blend_func_extended : enable\n\
 in highp vec2 texel;\n\
 flat in mediump vec4 quad_color;\n\
 flat in lowp uint quad_source;\n\
 uniform mediump sampler2D coverage_atlas;\n\
 uniform mediump sampler2D color_texture;\n\
-layout (location = 0) out mediump vec4 result;\n\
+" GL_FRAGMENT_OUTPUTS "\
 void main ()\n\
 {\n\
   if (quad_source == 0u)\n\
-    result = quad_color;\n\
+    {\n\
+      result = quad_color;\n\
+      cover = vec4 (1.0);\n\
+    }\n\
   else if (quad_source == 1u)\n\
-    result = quad_color * texelFetch (coverage_atlas, ivec2 (texel), 0).r;\n\
+    {\n\
+      cover = texelFetch (coverage_atlas, ivec2 (texel), 0).rrrr;\n\
+      result = quad_color * cover;\n\
+    }\n\
   else\n\
-    result = quad_color * texelFetch (color_texture, ivec2 (texel), 0);\n\
+    {\n\
+      result = quad_color * texelFetch (color_texture, ivec2 (texel), 0);\n\
+      cover = result.aaaa;\n\
+    }\n\
 }\n";
 
-/* Draw the quads that were added since the last call.  */
-static void
-gl_flush (void)
+/* Return the opacity of the background of F, between 0 and 1.  */
+static float
+gl_background_alpha (struct frame *f)
 {
-  if (gl_quad_count == 0)
-    return;
+#ifndef HAVE_PGTK
+  if (!FRAME_DISPLAY_INFO (f)->alpha_bits)
+    return 1;
+#endif
+  return gl_translucent_p ? fmin (fmax (f->alpha_background, 0), 1) : 1;
+}
+
+/* Draw over what is there from now on.  If TRANSLUCENT, some of that or of
+   what is drawn is not opaque.  */
+static void
+gl_blend_over (bool translucent)
+{
+  /* The second color makes integrated GPUs several times slower.  */
+  glBlendFunc (GL_ONE, (translucent && gl_translucent_p
+			? GL_ONE_MINUS_SRC1_ALPHA_EXT
+			: GL_ONE_MINUS_SRC_ALPHA));
+}
+
+/* Draw the quads that were added since the last call, with the current
+   blend function.  */
+static void
+gl_draw_quads (void)
+{
   struct gl_frame *g = gl_cycle_frame;
   glBindFramebuffer (GL_FRAMEBUFFER, g->fbo);
   glViewport (0, 0, g->width, g->height);
@@ -465,6 +519,17 @@ gl_flush (void)
 		GL_STREAM_DRAW);
   glDrawArraysInstanced (GL_TRIANGLE_STRIP, 0, 4, gl_quad_count);
   gl_quad_count = 0;
+}
+
+/* Draw the quads that were added since the last call over what is
+   there.  */
+static void
+gl_flush (void)
+{
+  if (gl_quad_count == 0)
+    return;
+  gl_blend_over (gl_background_alpha (gl_cycle_frame->f) < 1);
+  gl_draw_quads ();
 }
 
 /* Add the quad BOX, whose pixels come from the TEX_WIDTH x TEX_HEIGHT
@@ -518,15 +583,19 @@ gl_use_color_texture (GLuint texture)
     }
 }
 
-/* Store the channels of the pixel value COLOR in RGBA.  gl_init makes
-   sure that pixel values are 0xRRGGBB.  */
+/* Store the channels of the pixel value COLOR in RGBA, multiplied with its
+   opacity, for which see GFX_COLOR_OPACITY.  gl_init_display makes sure
+   that the rest of a pixel value is 0xRRGGBB.  */
 static void
 gl_unpack_color (unsigned long color, GLubyte rgba[4])
 {
-  rgba[0] = color >> 16;
-  rgba[1] = color >> 8;
-  rgba[2] = color;
-  rgba[3] = 0xFF;
+  int alpha = color >> 24 & 0xFF;
+  if (alpha == 0)
+    alpha = 0xFF;
+  rgba[0] = ((color >> 16 & 0xFF) * alpha + 127) / 255;
+  rgba[1] = ((color >> 8 & 0xFF) * alpha + 127) / 255;
+  rgba[2] = ((color & 0xFF) * alpha + 127) / 255;
+  rgba[3] = alpha;
 }
 
 static struct gl_box
@@ -1445,13 +1514,14 @@ void main ()\n\
 /* The top left corner of the textures and of the frame is at ORIGIN in the
    window.  */
 static const char gl_overlay_fragment_shader[] = "#version 300 es\n\
+#extension GL_EXT_blend_func_extended : enable\n\
 flat in mediump vec4 quad_color;\n\
 flat in lowp uint quad_kind;\n\
 uniform highp vec2 window_size;\n\
 uniform highp ivec2 origin;\n\
 uniform mediump sampler2D snapshot;\n\
 uniform mediump sampler2D target;\n\
-layout (location = 0) out mediump vec4 result;\n\
+" GL_FRAGMENT_OUTPUTS "\
 void main ()\n\
 {\n\
   highp ivec2 texel\n\
@@ -1462,6 +1532,7 @@ void main ()\n\
     result = quad_color.a * texelFetch (snapshot, texel, 0);\n\
   else\n\
     result = quad_color.a * texelFetch (target, texel, 0);\n\
+  cover = quad_kind == 3u ? result.aaaa : quad_color.aaaa;\n\
 }\n";
 
 /* Only the compositor thread uses this program.  */
@@ -1552,7 +1623,7 @@ gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
   if (width < window_width || height < window_height)
     {
       glClearColor (background[0] / 255.0f, background[1] / 255.0f,
-		    background[2] / 255.0f, 1);
+		    background[2] / 255.0f, background[3] / 255.0f);
       glClear (GL_COLOR_BUFFER_BIT);
     }
   /* Attaching the texture is what makes the drawing of the other context
@@ -1592,6 +1663,7 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 
   double now = gl_now ();
   struct gfx_latency_sample sample = { .queued = now };
+  bool translucent = false;
   gl_overlay_count = 0;
   for (struct gl_frame *l = g; l; l = l->place.above)
     {
@@ -1608,6 +1680,7 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 	}
       gfx_comp_draw (&l->comp, now, gl_add_overlay, l);
       l->overlay_end = gl_overlay_count;
+      translucent |= l->comp.fading || l->background[3] != 0xFF;
       sample.input = gl_earlier (sample.input, l->comp.scene.latency_input);
       sample.draw = gl_earlier (sample.draw, l->comp.scene.latency_draw);
       gfx_comp_presented (&l->comp, now);
@@ -1631,6 +1704,7 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
       for (struct gl_frame *l = g; l; l = l->place.above)
 	if (l->drawn)
 	  glWaitSync (l->drawn, 0, GL_TIMEOUT_IGNORED);
+      gl_blend_over (translucent);
       gl_comp_copy (g, fbo, background);
     }
   for (struct gl_frame *l = g; l; l = l->place.above)
@@ -1657,6 +1731,11 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
       callback = wl_surface_frame (g->wl_surface);
       wl_callback_add_listener (callback, &listener, g);
       wl_surface_set_buffer_scale (g->wl_surface, scale);
+      bool opaque = background[3] == 0xFF;
+      if (opaque != g->opaque)
+	wl_surface_set_opaque_region (g->wl_surface,
+				      opaque ? gl_everything : NULL);
+      g->opaque = opaque;
       eglSwapInterval (gl_display, 0);
 #else
       eglSwapInterval (gl_display, 1);
@@ -1832,6 +1911,7 @@ gl_destroy_surface (struct gl_frame *g)
     wl_subsurface_destroy (g->subsurface);
   if (g->wl_surface)
     wl_surface_destroy (g->wl_surface);
+  g->opaque = false;
   g->egl_window = NULL;
   g->subsurface = NULL;
   g->wl_surface = NULL;
@@ -2095,7 +2175,9 @@ gl_paint_widget (struct frame *f, cairo_t *cr)
   GLubyte bg[4];
   gl_unpack_color (FRAME_BACKGROUND_PIXEL (f), bg);
   cairo_save (cr);
-  cairo_set_source_rgb (cr, bg[0] / 255.0, bg[1] / 255.0, bg[2] / 255.0);
+  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+  cairo_set_source_rgba (cr, bg[0] / 255.0, bg[1] / 255.0, bg[2] / 255.0,
+			 gl_background_alpha (f));
   cairo_paint (cr);
   cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
   cairo_rectangle (cr, 0, 0, shown_width, shown_height);
@@ -2193,7 +2275,7 @@ gl_publish (struct gl_frame *g)
 {
   g->comp.next.width = FRAME_PIXEL_WIDTH (g->f);
   g->comp.next.height = FRAME_PIXEL_HEIGHT (g->f);
-  gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), g->background);
+  gl_unpack_color (gfx_background_color (g->f), g->background);
   /* If this is false, the thread is waiting until it can present.  */
   if (!gl_comp_changed_p (g->root) || !g->root->pending || g->awaited)
     gl_comp_wake ();
@@ -2290,8 +2372,10 @@ gl_create_objects (void)
       glVertexAttribDivisor (i, 1);
     }
 
+  const char *extensions = (const char *) glGetString (GL_EXTENSIONS);
+  gl_translucent_p = (extensions
+		      && strstr (extensions, "GL_EXT_blend_func_extended"));
   glEnable (GL_BLEND);
-  glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
   glGetIntegerv (GL_MAX_TEXTURE_SIZE, &gl_max_texture_size);
   /* The limit of a cairo surface.  */
@@ -2310,7 +2394,7 @@ gl_create_objects (void)
 }
 
 /* Find a configuration for the windows of Emacs with 8 bits per
-   color channel.  */
+   channel.  */
 static bool
 gl_choose_config (void)
 {
@@ -2334,13 +2418,11 @@ gl_choose_config (void)
       if (red != 8)
 	continue;
 #ifdef HAVE_PGTK
-      /* The subsurface is opaque.  */
-      if (!found || alpha == 0)
+      if (alpha == 8)
 	{
 	  gl_config = configs[i];
 	  found = true;
-	  if (alpha == 0)
-	    break;
+	  break;
 	}
 #else
       EGLint visual;
@@ -2473,6 +2555,9 @@ gl_init_display (void)
 #ifdef HAVE_PGTK
   if (!gl_bind_subcompositor (gl_wl_display))
     return false;
+  gl_everything = wl_compositor_create_region
+    (gdk_wayland_display_get_wl_compositor (gl_dpyinfo->gdpy));
+  wl_region_add (gl_everything, 0, 0, INT32_MAX, INT32_MAX);
 #else
   gl_unreported = !gl_present_opcode || gl_software_renderer_p ();
 #endif
@@ -2492,6 +2577,9 @@ gl_shutdown (void)
   if (gl_subcompositor)
     wl_subcompositor_destroy (gl_subcompositor);
   gl_subcompositor = NULL;
+  if (gl_everything)
+    wl_region_destroy (gl_everything);
+  gl_everything = NULL;
   if (gl_queue)
     wl_event_queue_destroy (gl_queue);
   gl_queue = NULL;
@@ -2627,8 +2715,9 @@ gl_resize_target (struct gl_frame *g)
   glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
 			  g->texture, 0);
   GLubyte bg[4];
-  gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), bg);
-  glClearColor (bg[0] / 255.0f, bg[1] / 255.0f, bg[2] / 255.0f, 1);
+  gl_unpack_color (gfx_background_color (g->f), bg);
+  glClearColor (bg[0] / 255.0f, bg[1] / 255.0f, bg[2] / 255.0f,
+		bg[3] / 255.0f);
   glClear (GL_COLOR_BUFFER_BIT);
 }
 
@@ -3204,6 +3293,8 @@ gl_drv_draw_stipple (struct frame *f, ptrdiff_t stipple, int x, int y,
   struct gl_glyph *e = gl_stipple_tile (f, stipple, g->scale);
   if (!e || e->g.width <= 0)
     return;
+  /* As opaque as the background.  */
+  color = (color & 0xFFFFFF) | (gfx_background_color (f) & 0xFF000000);
   struct gl_box clip = g->clip;
   struct gl_box box = gl_scaled_box (g, x, y, width, height);
   g->clip = (struct gl_box) { max (clip.x0, box.x0), max (clip.y0, box.y0),
@@ -3282,6 +3373,12 @@ gl_drv_cursor_color (struct frame *f)
 #endif
 }
 
+static float
+gl_drv_background_alpha (struct frame *f, enum gfx_bg_kind kind)
+{
+  return gl_background_alpha (f);
+}
+
 static struct gfx_comp *
 gl_drv_comp (struct frame *f)
 {
@@ -3350,6 +3447,7 @@ static struct gfx_driver gl_driver =
   .frame_foreground = gl_drv_frame_foreground,
   .frame_background = gl_drv_frame_background,
   .cursor_color = gl_drv_cursor_color,
+  .background_alpha = gl_drv_background_alpha,
   .comp = gl_drv_comp,
   .now = gl_now,
   .focus_frame = gl_drv_focus_frame,
@@ -3581,7 +3679,10 @@ gl_capture_frame (struct frame *f)
   if (!g || !g->texture)
     return NULL;
   cairo_surface_t *surface
-    = cairo_image_surface_create (CAIRO_FORMAT_RGB24, g->width, g->height);
+    = cairo_image_surface_create ((gl_background_alpha (f) < 1
+				   ? CAIRO_FORMAT_ARGB32
+				   : CAIRO_FORMAT_RGB24),
+				  g->width, g->height);
   unsigned char *data = cairo_image_surface_get_data (surface);
   if (!data || !gl_enter ())
     {
@@ -3598,7 +3699,7 @@ gl_capture_frame (struct frame *f)
     for (int x = 0; x < g->width; x++)
       {
 	unsigned char *p = data + y * stride + x * 4;
-	*(uint32_t *) p = p[0] << 16 | p[1] << 8 | p[2];
+	*(uint32_t *) p = (uint32_t) p[3] << 24 | p[0] << 16 | p[1] << 8 | p[2];
       }
   cairo_surface_mark_dirty (surface);
   cairo_surface_set_device_scale (surface, g->scale, g->scale);
@@ -3611,7 +3712,7 @@ void
 gl_clear_area (struct frame *f, int x, int y, int width, int height)
 {
   if (gl_drv_in_cycle (f))
-    gl_drv_fill_rect (f, x, y, width, height, FRAME_BACKGROUND_PIXEL (f));
+    gl_drv_fill_rect (f, x, y, width, height, gfx_background_color (f));
   else
     gfx_queue_clear (f, x, y, width, height);
 }
@@ -3622,10 +3723,14 @@ void
 gl_invert_area (struct frame *f, int x, int y, int width, int height)
 {
   gl_drv_begin_frame (f);
-  glBlendFuncSeparate (GL_ONE_MINUS_DST_COLOR, GL_ZERO, GL_ZERO, GL_ONE);
-  gl_drv_fill_rect (f, x, y, width, height, 0xFFFFFF);
   gl_flush ();
-  glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  /* The colors are multiplied with their opacity.  */
+  glBlendEquationSeparate (GL_FUNC_SUBTRACT, GL_FUNC_ADD);
+  glBlendFuncSeparate (GL_DST_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+  gl_drv_fill_rect (f, x, y, width, height, 0xFFFFFF);
+  if (gl_quad_count > 0)
+    gl_draw_quads ();
+  glBlendEquation (GL_FUNC_ADD);
   gl_drv_end_frame (f, true);
 }
 
