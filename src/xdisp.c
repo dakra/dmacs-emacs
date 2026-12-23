@@ -17434,10 +17434,23 @@ reconsider_clip_changes (struct window *w)
 
   if (b->clip_changed
       && w->window_end_valid
-      && w->current_matrix->buffer == b
-      && w->current_matrix->zv == BUF_ZV (b)
-      && w->current_matrix->begv == BUF_BEGV (b))
-    b->clip_changed = false;
+      && w->current_matrix->buffer == b)
+    {
+      if (w->current_matrix->zv == BUF_ZV (b)
+	  && w->current_matrix->begv == BUF_BEGV (b))
+	b->clip_changed = false;
+      /* A temporary narrowing leaves the flag set.  Unless the text was
+	 swapped, ZV differs because the text changed.  */
+      else if (w->current_matrix->whole_buffer_p
+	       && BUF_BEGV (b) == BUF_BEG (b)
+	       && BUF_ZV (b) == BUF_Z (b)
+	       && !b->prevent_redisplay_optimizations_p)
+	{
+	  b->clip_changed = false;
+	  /* It can have been computed within the narrowing.  */
+	  w->base_line_number = 0;
+	}
+    }
 
   /* If display wasn't paused, and W is not a tool bar window, see if
      point has been moved into or out of a composition.  In that case,
@@ -18495,6 +18508,8 @@ mark_window_display_accurate_1 (struct window *w, bool accurate_p)
       w->current_matrix->buffer = b;
       w->current_matrix->begv = BUF_BEGV (b);
       w->current_matrix->zv = BUF_ZV (b);
+      w->current_matrix->whole_buffer_p
+	= BUF_BEGV (b) == BUF_BEG (b) && BUF_ZV (b) == BUF_Z (b);
       w->current_matrix->header_line_p = window_wants_header_line (w);
       w->current_matrix->tab_line_p = window_wants_tab_line (w);
 
