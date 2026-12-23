@@ -42,7 +42,6 @@ Font rasterization: CoreText via macfont_get_nsctfont() (macfont.m).
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
-#include <os/lock.h>
 #include <pthread.h>
 #include <sys/mman.h>
 
@@ -171,26 +170,6 @@ fragment float4 blit_fragment(BlitOut in [[stage_in]],
   return tex.sample(smp, in.texCoord);
 }
 
-// A shape of one color: particles, the cursor trail and the cursor body
-struct ParticleVertex {
-  float2 position [[attribute(0)]];
-  float4 color    [[attribute(1)]]; // rgb + alpha (pre-multiplied age)
-};
-struct ParticleOut {
-  float4 position [[position]];
-  float4 color;
-};
-vertex ParticleOut particle_vertex(ParticleVertex in [[stage_in]],
-                                    constant Uniforms &u [[buffer(1)]]) {
-  ParticleOut out;
-  out.position = float4(to_ndc(in.position, u.screenSize), 0.0, 1.0);
-  out.color    = in.color;
-  return out;
-}
-fragment float4 particle_fragment(ParticleOut in [[stage_in]]) {
-  return in.color;
-}
-
 // Inline image — sample RGBA texture and output directly with alpha
 struct ImageVertex {
   float2 position [[attribute(0)]];
@@ -310,59 +289,22 @@ static struct mtl_atlas_stats g_atlas_stats;
 #define MTL_WHITE_U (2.0f / MTL_ATLAS_WIDTH)
 #define MTL_WHITE_V (2.0f / MTL_ATLAS_HEIGHT)
 
-/* Global animation configuration (Lisp-configurable) */
-MtlCursorMode   g_mtl_cursor_mode    = MTL_CURSOR_BLOCK;
-NSUInteger      g_mtl_trail_len       = 20;
-/* Smear mode: seconds the trailing edge takes to (nearly) catch up
-   after a move of 100 pixels or more.  */
-float           g_mtl_smear_duration  = 0.12f;
-/* Opacity of the overlay on the windows other than the selected one,
-   0 for none, and its color as 0xRRGGBB, or -1 for the frame's
-   background color.  */
-float           g_mtl_window_dim      = 0;
-long            g_mtl_window_dim_color = -1;
-/* Seconds a window flashes when it becomes the selected one, 0 for no
-   flash, and the opacity that the flash starts with.  */
-float           g_mtl_window_flash    = 0;
-float           g_mtl_window_flash_opacity = 0;
-
-/* Seconds a child frame takes to fade in when it is shown, 0 for no
-   fade.  */
-double          g_mtl_child_fade      = 0;
-
-/* Master switch for the GPU animation layer (cursor effects and
-   particles).  When off, the cursor is drawn directly into the static
-   texture (like NS) and no cursor overlay is drawn.  Toggle from Lisp
-   with (gpu-animations t). */
-BOOL            g_mtl_animations_enabled = YES;
-
-/* Per-command gate set from Lisp (pre-command-hook): when YES, the cursor
-   effects that imply motion (sonicboom/ripple/pixiedust bursts and the
-   torpedo trail) are suppressed for this redisplay, so typing does not
-   trigger them.  Cursor MOVEMENT commands leave it NO.  */
-BOOL            g_mtl_cursor_suppress_effects = NO;
-
 /* Additional global pipeline state */
 static id<MTLRenderPipelineState> g_blit_pipeline     = nil;
-static id<MTLRenderPipelineState> g_particle_pipeline = nil;
 
 /* -----------------------------------------------------------------------
    Compositor thread.
 
    The main thread draws into each frame's static texture and publishes
    a scene.  The compositor thread blits the texture of the scene to a
-   drawable, draws the overlays on top (video, cross-fade, window border,
-   cursor effects) and presents.  It advances the cursor effects itself,
-   so they run while the main thread is busy, and it alone waits for
-   drawables.
-   ----------------------------------------------------------------------- */
+   drawable, draws the video and the overlays of gfxcomp.c on top and
+   presents.  It advances the cursor effects itself, so they run while
+   the main thread is busy, and it alone waits for drawables.
 
-/* Guards what both threads use: the settings named at mtl_comp_lock, the
-   animator, video player and shared instance variables of each
-   MtlFrameData, and mtl_comp_frames.  Do not take it in a callback from
-   Core Animation or Metal: they call with locks of their own held, which
-   the compositor thread waits for while it holds this one.  */
-static pthread_mutex_t mtl_comp_mutex = PTHREAD_MUTEX_INITIALIZER;
+   The compositor lock guards the video player and the shared instance
+   variables of each MtlFrameData, and mtl_comp_frames.  Callbacks from
+   Core Animation and Metal must not take it, see gfx_comp_mutex.
+   ----------------------------------------------------------------------- */
 
 /* Signaled when a frame may have become due for a present.  */
 static pthread_cond_t mtl_comp_cond = PTHREAD_COND_INITIALIZER;
@@ -379,23 +321,7 @@ static NSMutableArray<MtlFrameData *> *mtl_comp_frames;
    seconds stops holding back the next one.  */
 #define MTL_PRESENT_STALE 0.1
 
-/* Drawing committed without a present stops holding back presents after
-   this many seconds.  */
-#define MTL_HOLD_STALE 0.25
-
 static void mtl_comp_register (MtlFrameData *fd);
-
-void
-mtl_comp_lock (void)
-{
-  pthread_mutex_lock (&mtl_comp_mutex);
-}
-
-void
-mtl_comp_unlock (void)
-{
-  pthread_mutex_unlock (&mtl_comp_mutex);
-}
 
 /* Inline image pipeline (RGBA, full texture output) */
 static id<MTLRenderPipelineState> g_image_pipeline    = nil;
@@ -673,32 +599,6 @@ mtl_global_setup (void)
 
     g_blit_pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!g_blit_pipeline) NSLog(@"emacs-mtl: blit pipeline error: %@", err);
-  }
-
-  /* Particle pipeline */
-  {
-    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.vertexFunction  = [g_library newFunctionWithName:@"particle_vertex"];
-    pd.fragmentFunction = [g_library newFunctionWithName:@"particle_fragment"];
-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    pd.colorAttachments[0].blendingEnabled = YES;
-    pd.colorAttachments[0].sourceRGBBlendFactor      = MTLBlendFactorSourceAlpha;
-    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].sourceAlphaBlendFactor    = MTLBlendFactorOne;
-    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-
-    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-    vd.attributes[0].format = MTLVertexFormatFloat2; /* position */
-    vd.attributes[0].offset = 0;
-    vd.attributes[0].bufferIndex = 0;
-    vd.attributes[1].format = MTLVertexFormatFloat4; /* color+alpha */
-    vd.attributes[1].offset = 8;
-    vd.attributes[1].bufferIndex = 0;
-    vd.layouts[0].stride = 24;
-    pd.vertexDescriptor = vd;
-
-    g_particle_pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!g_particle_pipeline) NSLog(@"emacs-mtl: particle pipeline error: %@", err);
   }
 
   /* Image pipeline (RGBA textures, alpha blending) */
@@ -1150,12 +1050,10 @@ mtl_setup_frame (struct frame *f)
   [ubuf release];
   fd.emacsFrame   = f;
 
-  MtlAnimator *anim = [[MtlAnimator alloc] init];
-  fd.animator = anim;
-  [anim release];
-
   /* Register the Metal implementation of the gfx driver vtable
      (the neutral policy in gfxterm.c draws through it).  */
+  if (!gfx_drv && gfx_latency_on_p ())
+    mtl_gfx_driver.watch_input (true);
   gfx_drv = &mtl_gfx_driver;
 
   objc_setAssociatedObject (view, &mtl_frame_key,
@@ -1163,27 +1061,6 @@ mtl_setup_frame (struct frame *f)
   mtl_comp_register (fd);
   [fd release];
   return fd;
-}
-
-/* -----------------------------------------------------------------------
-   Spring physics helpers
-   ----------------------------------------------------------------------- */
-
-#define SPRING_OMEGA 8.0f  /* sqrt(k/m): settles in ~150ms */
-
-/* How long a torpedo trail sample stays visible before it fully fades.
-   The tail dissipates on its own this many seconds after the cursor stops. */
-#define MTL_TRAIL_LIFETIME 0.40f
-
-static void
-spring_update (MtlSpring1D *s, float target, float dt)
-{
-  float omega = SPRING_OMEGA;
-  float c1 = s->pos - target;
-  float c2 = s->vel + omega * c1;
-  float e   = expf (-omega * dt);
-  s->pos = target + (c1 + c2 * dt) * e;
-  s->vel = (c2 - omega * (c1 + c2 * dt)) * e;
 }
 
 /* Sequence tracing for present-flow debugging (MTL_LOG_SEQ=1). */
@@ -1201,59 +1078,37 @@ mtl_log_seq_p (void)
                   CACurrentMediaTime (), ##__VA_ARGS__); } while (0)
 
 /* -----------------------------------------------------------------------
-   Latency log (gpu-latency-log): when each present was asked for and
-   when it reached the screen.
+   Latency log (gpu-latency-log), see gfxcomp.h.
    ----------------------------------------------------------------------- */
 
-#define MTL_LATENCY_SAMPLES 4096
-
-/* An input event that no render cycle has shown after this many seconds
-   is dropped instead of being charged to a later one.  */
-#define MTL_LATENCY_STALE 1.0
-
-static os_unfair_lock mtl_latency_lock = OS_UNFAIR_LOCK_INIT;
-static struct mtl_latency_sample mtl_latency_ring[MTL_LATENCY_SAMPLES];
-static unsigned mtl_latency_count;      /* samples stored since the last read */
-static _Atomic bool mtl_latency_on;
 static id mtl_latency_monitor;
 
-/* Time of the oldest input event not yet charged to a render cycle, or
-   0.  Main thread only.  */
-static double mtl_latency_input;
-
-void
-mtl_latency_note_input (double t)
-{
-  if (atomic_load (&mtl_latency_on)
-      && (mtl_latency_input == 0
-          || t - mtl_latency_input > MTL_LATENCY_STALE))
-    mtl_latency_input = t;
-}
-
-/* Return the pending input time, or 0 if there is none, and forget it.  */
-static double
-mtl_latency_take_input (void)
-{
-  double t = mtl_latency_input;
-  mtl_latency_input = 0;
-  return CACurrentMediaTime () - t > MTL_LATENCY_STALE ? 0 : t;
-}
-
-/* Callable from any thread.  */
 static void
-mtl_latency_record (struct mtl_latency_sample s)
+mtl_drv_watch_input (bool on)
 {
-  os_unfair_lock_lock (&mtl_latency_lock);
-  if (atomic_load (&mtl_latency_on))
-    mtl_latency_ring[mtl_latency_count++ % MTL_LATENCY_SAMPLES] = s;
-  os_unfair_lock_unlock (&mtl_latency_lock);
+  if (on)
+    {
+      NSEventMask mask = NSEventMaskKeyDown | NSEventMaskScrollWheel;
+      mtl_latency_monitor
+        = [[NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                 handler:^(NSEvent *e) {
+            gfx_latency_note_input (e.timestamp);
+            return e;
+          }] retain];
+    }
+  else
+    {
+      [NSEvent removeMonitor:mtl_latency_monitor];
+      [mtl_latency_monitor release];
+      mtl_latency_monitor = nil;
+    }
 }
 
 /* A sample that waits for its presented time and its GPU times, which
    two handlers on different threads supply.  */
 struct mtl_latency_pending
 {
-  struct mtl_latency_sample sample;
+  struct gfx_latency_sample sample;
   atomic_int parts;             /* how many of the two it has */
 };
 
@@ -1264,293 +1119,10 @@ mtl_latency_finish (struct mtl_latency_pending *p)
 {
   if (atomic_fetch_add (&p->parts, 1) == 1)
     {
-      mtl_latency_record (p->sample);
+      gfx_latency_record (&p->sample);
       free (p);
     }
 }
-
-bool
-mtl_latency_log (bool on)
-{
-  if (on == atomic_load (&mtl_latency_on))
-    return on;
-  if (on)
-    {
-      NSEventMask mask = NSEventMaskKeyDown | NSEventMaskScrollWheel;
-      mtl_latency_monitor
-        = [[NSEvent addLocalMonitorForEventsMatchingMask:mask
-                                                 handler:^(NSEvent *e) {
-            mtl_latency_note_input (e.timestamp);
-            return e;
-          }] retain];
-    }
-  else
-    {
-      [NSEvent removeMonitor:mtl_latency_monitor];
-      [mtl_latency_monitor release];
-      mtl_latency_monitor = nil;
-    }
-  mtl_latency_input = 0;
-  os_unfair_lock_lock (&mtl_latency_lock);
-  mtl_latency_count = 0;
-  atomic_store (&mtl_latency_on, on);
-  os_unfair_lock_unlock (&mtl_latency_lock);
-  return on;
-}
-
-/* Copy the recorded samples, oldest first, into a malloc'd array stored
-   in *OUT, clear the log and return their number.  */
-unsigned
-mtl_latency_take_samples (struct mtl_latency_sample **out)
-{
-  struct mtl_latency_sample *v = xmalloc (sizeof mtl_latency_ring);
-  os_unfair_lock_lock (&mtl_latency_lock);
-  unsigned n = MIN (mtl_latency_count, MTL_LATENCY_SAMPLES);
-  unsigned first = mtl_latency_count - n;
-  for (unsigned i = 0; i < n; i++)
-    v[i] = mtl_latency_ring[(first + i) % MTL_LATENCY_SAMPLES];
-  mtl_latency_count = 0;
-  os_unfair_lock_unlock (&mtl_latency_lock);
-  *out = v;
-  return n;
-}
-
-/* -----------------------------------------------------------------------
-   @implementation MtlAnimator
-   ----------------------------------------------------------------------- */
-
-@implementation MtlAnimator
-
-- (instancetype)init
-{
-  self = [super init];
-  if (!self) return nil;
-  self.cursorMode    = g_mtl_cursor_mode;
-  self.nParticles    = 0;
-  self.trailHead     = 0;
-  self.trailCount    = 0;
-  return self;
-}
-
-- (void)setCursorX:(int)x y:(int)y width:(int)w height:(int)h
-{
-  float fx = (float)x, fy = (float)y;
-
-  /* The first placement is not a motion.  */
-  if (self.curTargetW == 0)
-    {
-      self.curTargetX = fx;
-      self.curTargetY = fy;
-    }
-  if (self.curTargetW == 0 || self.cursorMode != MTL_CURSOR_SPRING)
-    {
-      self.springX = (MtlSpring1D){fx, 0};
-      self.springY = (MtlSpring1D){fy, 0};
-    }
-
-  /* Spawn particles when cursor jumps significantly, unless this redisplay
-     was caused by a typing/editing command (Lisp sets the suppress flag). */
-  float dx = fx - self.curTargetX, dy = fy - self.curTargetY;
-  if (!self.suppressEffects
-      && (fabsf(dx) > (float)w * 1.5f || fabsf(dy) > (float)h * 1.5f)
-      && (self.cursorMode == MTL_CURSOR_PIXIEDUST
-          || self.cursorMode == MTL_CURSOR_SONICBOOM
-          || self.cursorMode == MTL_CURSOR_RIPPLE))
-    [self spawnParticlesAtX:self.curTargetX + w/2 y:self.curTargetY + h/2];
-
-  if (self.cursorMode == MTL_CURSOR_SMEAR)
-    [self smearToX:fx y:fy width:(float) w height:(float) h];
-
-  /* Add to trail history (skipped while typing). */
-  if (!self.suppressEffects
-      && self.cursorMode == MTL_CURSOR_TORPEDO
-      && (fabsf(dx) > 1 || fabsf(dy) > 1))
-    {
-      NSUInteger slot = (self.trailHead + self.trailCount) % MTL_TRAIL_LEN;
-      trailX[slot]   = self.curTargetX;
-      trailY[slot]   = self.curTargetY;
-      trailAge[slot] = 0.0f;            /* fresh sample, fully opaque */
-      if (self.trailCount < g_mtl_trail_len)
-        self.trailCount++;
-      else
-        self.trailHead = (self.trailHead + 1) % MTL_TRAIL_LEN;
-    }
-
-  self.curTargetX = fx;
-  self.curTargetY = fy;
-  self.curTargetW = (float)w;
-  self.curTargetH = (float)h;
-}
-
-/* Smear mode: retarget the four corners on the cell at (X, Y, W, H).
-   Corners on the leading side of the motion jump there at once, the
-   trailing ones follow, so the cursor stretches from where it was and
-   then contracts into the new cell.  That takes g_mtl_smear_duration
-   for a move of 100 pixels or more; below, it shrinks with the
-   logarithm of the distance, to half of it for 10 pixels or less.  */
-- (void)smearToX:(float)x y:(float)y width:(float)w height:(float)h
-{
-  static const float ux[4] = { 0, 1, 1, 0 }, uy[4] = { 0, 0, 1, 1 };
-  float ocx = 0, ocy = 0;
-  for (int i = 0; i < 4; i++)
-    {
-      ocx += smearX[i] / 4;
-      ocy += smearY[i] / 4;
-    }
-  float dx = x + w / 2 - ocx, dy = y + h / 2 - ocy;
-  float dist = sqrtf (dx * dx + dy * dy);
-  /* At rest, the corners are those of the cell last shown, unless the
-     cursor has not been in this mode since.  */
-  BOOL snap = (!self.smearActive
-               && (self.curTargetW == 0
-                   || smearX[0] != self.curTargetX
-                   || smearY[0] != self.curTargetY))
-              || self.suppressEffects
-              || g_mtl_smear_duration <= 0
-              || dist < 0.5f;
-  float duration = (g_mtl_smear_duration
-                    * log10f (MIN (MAX (dist, 10.0f), 100.0f)) / 2);
-  float tau = duration / 3;   /* ~95% settled after duration */
-  for (int i = 0; i < 4; i++)
-    {
-      float tx = x + ux[i] * w, ty = y + uy[i] * h;
-      float dot = 0;
-      if (!snap)
-        {
-          /* Corner direction from the cell center vs. motion direction.  */
-          float cx = ux[i] - 0.5f, cy = uy[i] - 0.5f;
-          dot = (cx * dx + cy * dy) / (dist * sqrtf (cx * cx + cy * cy));
-        }
-      if (snap || dot > 0.1f)
-        {
-          smearX[i] = tx;
-          smearY[i] = ty;
-          smearTau[i] = 0;
-        }
-      else
-        smearTau[i] = tau * (0.5f + 0.5f * -dot);
-    }
-  self.smearActive = !snap;
-}
-
-- (void)spawnParticlesAtX:(float)px y:(float)py
-{
-  BOOL dust = self.cursorMode == MTL_CURSOR_PIXIEDUST;
-  NSUInteger count = dust ? 12 : self.cursorMode == MTL_CURSOR_RIPPLE ? 3 : 1;
-  for (NSUInteger i = 0; i < count && self.nParticles < MTL_MAX_PARTICLES; i++)
-    {
-      float angle = (float)i * 2.399f; /* golden angle ≈ 137.5° */
-      float speed = dust ? 40.0f : 0.0f;
-      MtlParticle *p = &particles[self.nParticles++];
-      p->x     = px;
-      p->y     = py;
-      p->vx    = cosf(angle) * speed;
-      p->vy    = sinf(angle) * speed;
-      p->age   = 0.0f;
-      p->size  = dust ? 3.0f : 2.0f;
-      p->radius = 0.0f;
-      p->growth = dust ? 0.0f : 120.0f * (count - i) / count;
-      /* Real cursor color: a hardcoded pale tint was invisible on light
-         backgrounds. */
-      p->color = self.cursorColor ? self.cursorColor : 0x88C0D0;
-    }
-}
-
-- (BOOL)stepBy:(float)dt
-{
-  BOOL active = NO;
-
-  /* Update spring cursor (spring mode only; torpedo snaps instantly) */
-  if (self.cursorMode == MTL_CURSOR_SPRING)
-    {
-      MtlSpring1D sx = self.springX, sy = self.springY;
-      spring_update (&sx, self.curTargetX, dt);
-      spring_update (&sy, self.curTargetY, dt);
-      float dx = fabsf (sx.pos - self.curTargetX);
-      float dy = fabsf (sy.pos - self.curTargetY);
-      if (dx > 0.5f || dy > 0.5f)
-        active = YES;
-      else
-        {
-          sx = (MtlSpring1D){self.curTargetX, 0};
-          sy = (MtlSpring1D){self.curTargetY, 0};
-        }
-      self.springX = sx;
-      self.springY = sy;
-    }
-
-  if (self.cursorMode == MTL_CURSOR_SMEAR && self.smearActive)
-    {
-      static const float ux[4] = { 0, 1, 1, 0 }, uy[4] = { 0, 0, 1, 1 };
-      BOOL moving = NO;
-      for (int i = 0; i < 4; i++)
-        {
-          float tx = self.curTargetX + ux[i] * self.curTargetW;
-          float ty = self.curTargetY + uy[i] * self.curTargetH;
-          if (smearTau[i] > 0)
-            {
-              float k = 1.0f - expf (-dt / smearTau[i]);
-              smearX[i] += (tx - smearX[i]) * k;
-              smearY[i] += (ty - smearY[i]) * k;
-            }
-          if (fabsf (tx - smearX[i]) < 0.5f && fabsf (ty - smearY[i]) < 0.5f)
-            {
-              smearX[i] = tx;
-              smearY[i] = ty;
-            }
-          else
-            moving = YES;
-        }
-      self.smearActive = moving;
-      if (moving) active = YES;
-    }
-
-  /* Age the torpedo trail so it fades out smoothly on its own.  Samples are
-     pushed oldest-first at trailHead, so the head always holds the oldest one;
-     retire it once it outlives MTL_TRAIL_LIFETIME. */
-  if (self.cursorMode == MTL_CURSOR_TORPEDO && self.trailCount > 0)
-    {
-      for (NSUInteger i = 0; i < self.trailCount; i++)
-        {
-          NSUInteger slot = (self.trailHead + i) % MTL_TRAIL_LEN;
-          trailAge[slot] += dt;
-        }
-      while (self.trailCount > 0
-             && trailAge[self.trailHead] >= MTL_TRAIL_LIFETIME)
-        {
-          self.trailHead = (self.trailHead + 1) % MTL_TRAIL_LEN;
-          self.trailCount--;
-        }
-      if (self.trailCount > 0) active = YES;
-    }
-
-  /* Update particles */
-  if (self.nParticles > 0)
-    {
-      /* The drag is 0.92 per step at 30 steps a second.  */
-      float drag = powf (0.92f, dt * 30.0f);
-      NSUInteger alive = 0;
-      for (NSUInteger i = 0; i < self.nParticles; i++)
-        {
-          MtlParticle *p = &particles[i];
-          p->age += dt / 0.6f; /* 600ms lifetime */
-          if (p->age >= 1.0f) continue;
-          p->x  += p->vx * dt;
-          p->y  += p->vy * dt;
-          p->radius += p->growth * dt;
-          p->vx *= drag;
-          p->vy *= drag;
-          p->growth *= drag;
-          particles[alive++] = *p;
-        }
-      self.nParticles = alive;
-      if (alive > 0) active = YES;
-    }
-
-  return active;
-}
-
-@end
 
 /* -----------------------------------------------------------------------
    @implementation MtlVideoPlayer (inline video)
@@ -1685,45 +1257,10 @@ mtl_latency_take_samples (struct mtl_latency_sample **out)
    @implementation MtlFrameData
    ----------------------------------------------------------------------- */
 
-/* The cursor of a frame's selected window, as the cursor effects take
-   it.  */
-struct mtl_cursor
-{
-  unsigned serial;              /* incremented when the rect changes */
-  int x, y, w, h;
-  unsigned long color;
-  BOOL hidden;                  /* nothing to show, e.g. blinked off */
-  BOOL suppress;                /* the last move starts no effects */
-};
-
-/* What the compositor thread presents of a frame.  */
-struct mtl_scene
-{
-  id<MTLTexture> staticTexture, transitionTexture;      /* retained */
-  NSSize size;                  /* of the layer, in logical pixels */
-  double transitionStart, transitionDuration;
-  int borderWidth;
-  unsigned long borderColor;
-  NSRect borderRect;
-  float dim;                    /* g_mtl_window_dim */
-  unsigned long dimColor;       /* of the overlay */
-  NSRect dimRect, litRect;
-  NSRect flashRect;             /* see the flashRect property */
-  double flashStart, flashDuration;
-  float flashOpacity;
-  unsigned long flashColor;     /* the frame's foreground color */
-  struct mtl_cursor cursor;
-  double interval;              /* least time between animation frames */
-  double latencyInput, latencyDraw;     /* see struct mtl_latency_sample */
-};
-
 @interface MtlFrameData ()
 - (void)publish;
 - (void)commitAndPublish:(BOOL)publish;
 - (void)invalidate;
-- (void)noteCursorX:(int)x y:(int)y width:(int)w height:(int)h
-              color:(unsigned long)color;
-- (BOOL)transitionActive;
 - (double)due;
 - (BOOL)changedAt:(double)now;
 - (void)postponeUntil:(double)time;
@@ -1741,50 +1278,110 @@ struct mtl_scene
 - (void)applyScissorNow;
 @end
 
-static void mtl_fill_rect_alpha_enc (id<MTLRenderCommandEncoder>, float,
-                                     float, float, float, unsigned long,
-                                     float, float, float);
-static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
-                               float, float, unsigned long, float, float);
+/* The overlays of a present on their way to the encoder.  */
+struct mtl_overlays
+{
+  id<MTLRenderCommandEncoder> enc;
+  NSSize size;                  /* of the layer, in logical pixels */
+  id<MTLTexture> target, snapshot;
+  /* Quads of a single color that were not encoded yet.  Metal takes up
+     to 4 KB of vertices this way.  */
+  MtlRectVertex vertices[28 * 6];
+  int count;
+};
+
+static void
+mtl_flush_overlays (struct mtl_overlays *o)
+{
+  if (o->count == 0)
+    return;
+  [o->enc setRenderPipelineState:g_rect_pipeline];
+  [o->enc setVertexBytes:o->vertices
+                  length:o->count * sizeof *o->vertices
+                 atIndex:0];
+  [o->enc drawPrimitives:MTLPrimitiveTypeTriangle
+             vertexStart:0 vertexCount:o->count];
+  o->count = 0;
+}
+
+/* The callback of gfx_comp_draw.  */
+static void
+mtl_draw_overlay (void *data, const struct gfx_quad *q)
+{
+  static const int corners[6] = { 0, 1, 2, 0, 2, 3 };
+  struct mtl_overlays *o = data;
+
+  if (q->kind == GFX_QUAD_COLOR)
+    {
+      if (o->count == countof (o->vertices))
+        mtl_flush_overlays (o);
+      for (int i = 0; i < 6; i++)
+        o->vertices[o->count++]
+          = (MtlRectVertex) { q->x[corners[i]], q->y[corners[i]],
+                              q->r, q->g, q->b, q->a };
+      return;
+    }
+
+  mtl_flush_overlays (o);
+  float w = o->size.width, h = o->size.height;
+  if (q->kind == GFX_QUAD_SNAPSHOT)
+    {
+      struct { float x, y, u, v, a; } vertices[6];
+      for (int i = 0; i < 6; i++)
+        {
+          float x = q->x[corners[i]], y = q->y[corners[i]];
+          vertices[i].x = x;
+          vertices[i].y = y;
+          vertices[i].u = x / w;
+          vertices[i].v = y / h;
+          vertices[i].a = 1;
+        }
+      [o->enc setRenderPipelineState:g_snapshot_pipeline];
+      [o->enc setBlendColorRed:0 green:0 blue:0 alpha:q->a];
+      [o->enc setVertexBytes:vertices length:sizeof vertices atIndex:0];
+      [o->enc setFragmentTexture:o->snapshot atIndex:0];
+    }
+  else
+    {
+      struct { float x, y, u, v; } vertices[6];
+      for (int i = 0; i < 6; i++)
+        {
+          float u = q->x[corners[i]] / w, v = q->y[corners[i]] / h;
+          vertices[i].x = u * 2 - 1;
+          vertices[i].y = 1 - v * 2;
+          vertices[i].u = u;
+          vertices[i].v = v;
+        }
+      [o->enc setRenderPipelineState:g_blit_pipeline];
+      [o->enc setVertexBytes:vertices length:sizeof vertices atIndex:0];
+      [o->enc setFragmentTexture:o->target atIndex:0];
+    }
+  [o->enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
+  [o->enc drawPrimitives:MTLPrimitiveTypeTriangle
+             vertexStart:0 vertexCount:6];
+}
 
 @implementation MtlFrameData
 {
-  /* Used by the main thread only.  */
+  /* The overlays.  */
+  struct gfx_comp comp;
 
-  /* Latency log: end of the oldest render cycle not published yet, and
-     the input event charged to it.  */
-  double latencyDraw, latencyInput;
-
-  /* The cursor as redisplay left it.  */
-  struct mtl_cursor cursor;
-
-  /* Guarded by mtl_comp_mutex, like the animator and the video
+  /* What follows is guarded by the compositor lock, like the video
      player.  */
 
-  struct mtl_scene scene;       /* as published last */
+  /* The textures that go with comp.scene, retained.  */
+  id<MTLTexture> sceneTexture, sceneSnapshot;
   BOOL dead;                    /* the frame was deleted */
-  BOOL dirty;                   /* the scene was not presented yet */
-  BOOL effects;                 /* cursor effects are in flight */
-  BOOL fading;                  /* the last present showed the cross-fade */
-  BOOL flashing;                /* the last present showed a window flash */
-
-  /* The scene was published without new drawing since the last
-     present.  */
-  BOOL requested;
-
-  /* When the main thread committed drawing without publishing it, or 0.
-     The scene does not go with the static texture until the next
-     publish.  */
-  double held;
-
-  double wake;                  /* no present before this time */
-  double stepped;               /* when the animator advanced last */
-  unsigned cursorSerial;        /* of the cursor the animator has */
 
   /* Serial and time of the last present queued, and the serial of the
      last one reported to have reached the screen.  */
   uint64_t presentSerial, presentedSerial;
   double presentTime;
+}
+
+- (struct gfx_comp *)comp
+{
+  return &comp;
 }
 
 /* May run on any thread, after -invalidate.  */
@@ -1793,11 +1390,10 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   self.uniformBuffer = nil;
   self.staticTexture = nil;
   self.scratchTexture = nil;
-  self.transitionTexture = nil;
-  self.animator = nil;
+  self.snapshotTexture = nil;
   self.videoPlayer = nil;
-  [scene.staticTexture release];
-  [scene.transitionTexture release];
+  [sceneTexture release];
+  [sceneSnapshot release];
   [super dealloc];
 }
 
@@ -1816,13 +1412,13 @@ static void mtl_fill_rect_enc (id<MTLRenderCommandEncoder>, float, float,
   self.emacsFrame = NULL;
   [NSObject cancelPreviousPerformRequestsWithTarget:self];
 
-  pthread_mutex_lock (&mtl_comp_mutex);
+  gfx_comp_lock ();
   dead = YES;
   [self.videoPlayer shutdown];
   self.videoPlayer = nil;
   self.metalLayer = nil;
   [mtl_comp_frames removeObject:self];
-  pthread_mutex_unlock (&mtl_comp_mutex);
+  gfx_comp_unlock ();
 }
 
 /* Clip subsequent draws to R (logical pixels), like the NS backend's
@@ -2330,14 +1926,7 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
   [self.encoder endEncoding];
   self.encoder = nil;
 
-  if (atomic_load (&mtl_latency_on))
-    {
-      if (latencyDraw == 0)
-        latencyDraw = CACurrentMediaTime ();
-      if (latencyInput == 0)
-        latencyInput = mtl_latency_take_input ();
-    }
-
+  gfx_comp_drawn (&comp);
   [self commitAndPublish:present];
 }
 
@@ -2347,18 +1936,17 @@ mtl_batch_append (MtlFrameData *fd, float x0, float y0, float x1, float y1,
    scene with the new one.  */
 - (void)commitAndPublish:(BOOL)publish
 {
-  pthread_mutex_lock (&mtl_comp_mutex);
+  gfx_comp_lock ();
   [self.cmdBuf commit];
   self.cmdBuf = nil;
   if (publish)
     [self publish];
   else
     {
-      if (held == 0)
-        held = CACurrentMediaTime ();
+      gfx_comp_hold (&comp);
       self.needsPresent = YES;
     }
-  pthread_mutex_unlock (&mtl_comp_mutex);
+  gfx_comp_unlock ();
 }
 
 static void
@@ -2375,58 +1963,26 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
    committed.  */
 - (void)publish
 {
-  if (self.transitionTexture
-      && (CACurrentMediaTime ()
-          >= self.transitionStart + self.transitionDuration))
-    self.transitionTexture = nil;
-
-  mtl_set_texture (&scene.staticTexture, self.staticTexture);
-  mtl_set_texture (&scene.transitionTexture, self.transitionTexture);
-  scene.size = self.metalLayer.frame.size;
-  scene.transitionStart = self.transitionStart;
-  scene.transitionDuration = self.transitionDuration;
-  scene.borderWidth = self.borderWidth;
-  scene.borderColor = self.borderColor;
-  scene.borderRect = self.borderRect;
-  scene.dim = g_mtl_window_dim;
-  scene.dimColor = (g_mtl_window_dim_color >= 0
-                    ? (unsigned long) g_mtl_window_dim_color
-                    : self.emacsFrame
-                    ? ns_color_to_pixel (FRAME_BACKGROUND_COLOR
-                                         (self.emacsFrame))
-                    : 0);
-  scene.dimRect = self.dimRect;
-  scene.litRect = self.litRect;
-  scene.flashRect = self.flashRect;
-  scene.flashStart = self.flashStart;
-  scene.flashDuration = self.flashDuration;
-  scene.flashOpacity = self.flashOpacity;
-  scene.flashColor = (self.flashDuration > 0 && self.emacsFrame
-                      ? ns_color_to_pixel (FRAME_FOREGROUND_COLOR
-                                           (self.emacsFrame))
-                      : 0);
-  scene.cursor = cursor;
+  NSSize size = self.metalLayer.frame.size;
+  comp.next.width = size.width;
+  comp.next.height = size.height;
 
   NSInteger fps = 0;
-  if (self.emacsFrame)
-    if (@available (macOS 12.0, *))
-      fps = FRAME_NS_VIEW (self.emacsFrame).window.screen
-              .maximumFramesPerSecond;
-  scene.interval = 1.0 / (fps > 0 ? fps : 60);
+  if (@available (macOS 12.0, *))
+    fps = FRAME_NS_VIEW (self.emacsFrame).window.screen
+            .maximumFramesPerSecond;
+  comp.next.interval = 1.0 / (fps > 0 ? fps : 60);
 
-  if (scene.latencyDraw == 0)
-    scene.latencyDraw = latencyDraw;
-  if (scene.latencyInput == 0)
-    scene.latencyInput = latencyInput;
-  latencyDraw = latencyInput = 0;
+  gfx_comp_publish (&comp, self.emacsFrame);
+  if (comp.next.fade_duration == 0)
+    self.snapshotTexture = nil;
+  mtl_set_texture (&sceneTexture, self.staticTexture);
+  mtl_set_texture (&sceneSnapshot, self.snapshotTexture);
 
   self.needsPresent = NO;
   [NSObject cancelPreviousPerformRequestsWithTarget:self
                                            selector:@selector (presentHeld)
                                              object:nil];
-  held = 0;
-  dirty = YES;
-  wake = 0;
   pthread_cond_signal (&mtl_comp_cond);
 }
 
@@ -2434,11 +1990,11 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
 {
   if (self.encoder)
     return;
-  pthread_mutex_lock (&mtl_comp_mutex);
+  gfx_comp_lock ();
   if (!self.needsPresent)
-    requested = YES;
+    comp.requested = YES;
   [self publish];
-  pthread_mutex_unlock (&mtl_comp_mutex);
+  gfx_comp_unlock ();
 }
 
 /* Present drawing that was kept back.  Events can be read in the middle
@@ -2451,55 +2007,6 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
     gfx_present_held (self.emacsFrame);
 }
 
-/* Take the cursor of the selected window to be the W x H rect at X, Y in
-   COLOR, or to show nothing if W or H is not positive.  */
-- (void)noteCursorX:(int)x y:(int)y width:(int)w height:(int)h
-              color:(unsigned long)color
-{
-  struct mtl_cursor c = cursor;
-  if (w <= 0 || h <= 0)
-    c.hidden = YES;
-  else
-    {
-      /* Blinked off, the cursor can still have a rect: the one of the
-         window's blink-off cursor type.  */
-      struct frame *f = self.emacsFrame;
-      c.hidden = f && XWINDOW (f->selected_window)->cursor_off_p;
-      /* The top byte marks the color as set, so that black (0) is not
-         taken for no color.  */
-      c.color = color | 0xFF000000;
-      if (x != c.x || y != c.y || w != c.w || h != c.h)
-        {
-          c.x = x;
-          c.y = y;
-          c.w = w;
-          c.h = h;
-          c.suppress = g_mtl_cursor_suppress_effects;
-          c.serial++;
-        }
-    }
-  if (c.serial == cursor.serial && c.hidden == cursor.hidden
-      && c.color == cursor.color)
-    return;
-  cursor = c;
-  /* Outside a render cycle, as when a focus change redraws the
-     cursor, nothing else publishes the change.  */
-  [self requestPresent];
-}
-
-/* Return whether the cross-fade is running or its last present has not
-   been replaced by one without it.  */
-- (BOOL)transitionActive
-{
-  pthread_mutex_lock (&mtl_comp_mutex);
-  BOOL active = fading
-    || (self.transitionTexture
-        && (CACurrentMediaTime ()
-            < self.transitionStart + self.transitionDuration));
-  pthread_mutex_unlock (&mtl_comp_mutex);
-  return active;
-}
-
 /* The methods below run on the compositor thread, with the compositor
    lock held.  */
 
@@ -2507,14 +2014,12 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
    something changes.  */
 - (double)due
 {
-  if (dead || !scene.staticTexture
-      || !(dirty || effects || fading || flashing
+  if (dead || !sceneTexture
+      || !(gfx_comp_changed_p (&comp)
            || self.videoPlayer.playing
-           || wake < self.videoPlayer.settleUntil))
+           || comp.wake < self.videoPlayer.settleUntil))
     return INFINITY;
-  double t = wake;
-  if (held > 0)
-    t = MAX (t, held + MTL_HOLD_STALE);
+  double t = gfx_comp_due (&comp);
   if (presentSerial - presentedSerial >= MTL_PRESENTS_QUEUED)
     t = MAX (t, presentTime + MTL_PRESENT_STALE);
   return t;
@@ -2524,78 +2029,50 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
    not, look again one animation frame later.  */
 - (BOOL)changedAt:(double)now
 {
-  if (dirty || effects || fading || flashing
-      || [self.videoPlayer hasNewFrame])
+  if (gfx_comp_changed_p (&comp) || [self.videoPlayer hasNewFrame])
     return YES;
-  wake = now + scene.interval;
+  comp.wake = now + comp.scene.interval;
   return NO;
 }
 
 - (void)postponeUntil:(double)time
 {
-  wake = time;
+  comp.wake = time;
 }
 
 /* Advance the cursor effects to NOW, draw the scene with its overlays to
    DRAWABLE and present it.  */
 - (void)presentOn:(id<CAMetalDrawable>)drawable at:(double)now
 {
-  NSSize sz = scene.size;
-
-  /* What made the frame due, for the latency log.  */
-  unsigned why = ((requested ? MTL_PRESENT_REQUEST : 0)
-                  | (effects ? MTL_PRESENT_EFFECT : 0)
-                  | (fading || flashing ? MTL_PRESENT_FADE : 0)
-                  | ([self.videoPlayer hasNewFrame] ? MTL_PRESENT_VIDEO : 0));
-  requested = NO;
+  NSSize sz = NSMakeSize (comp.scene.width, comp.scene.height);
+  unsigned why = gfx_comp_step (&comp, now);
+  if ([self.videoPlayer hasNewFrame])
+    why |= GFX_DUE_VIDEO;
 
   MTL_SEQ ("PRESENT layer=%.0fx%.0f drawable=%lux%lu static=%lux%lu",
            sz.width, sz.height,
            (unsigned long) drawable.texture.width,
            (unsigned long) drawable.texture.height,
-           (unsigned long) scene.staticTexture.width,
-           (unsigned long) scene.staticTexture.height);
-
-  /* Without the animation overlay (cursor effects, trail, particles),
-     the cursor lives in the static texture (drawn by
-     gfx_draw_window_cursor).  */
-  MtlAnimator *anim = g_mtl_animations_enabled ? self.animator : nil;
-  if (anim)
-    {
-      anim.cursorHidden = scene.cursor.hidden;
-      anim.cursorColor = scene.cursor.color;
-      if (cursorSerial != scene.cursor.serial)
-        {
-          cursorSerial = scene.cursor.serial;
-          anim.suppressEffects = scene.cursor.suppress;
-          [anim setCursorX:scene.cursor.x y:scene.cursor.y
-                     width:scene.cursor.w height:scene.cursor.h];
-        }
-      /* Effects that start with this present show their first step.  */
-      float dt = effects ? (float) MIN (now - stepped, 0.1) : 0;
-      effects = [anim stepBy:dt];
-    }
-  else
-    effects = NO;
-  stepped = now;
+           (unsigned long) sceneTexture.width,
+           (unsigned long) sceneTexture.height);
 
   id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
 
   uint64_t serial = ++presentSerial;
   presentTime = now;
-  struct mtl_latency_sample sample
-    = { scene.latencyInput, scene.latencyDraw, now, 0, why };
-  scene.latencyInput = scene.latencyDraw = 0;
   if (@available (macOS 10.15.4, *))
     {
       /* With the latency log on, the sample is stored once the
          drawable was presented and the command buffer has completed,
          in whichever order.  */
       struct mtl_latency_pending *pending
-        = atomic_load (&mtl_latency_on) ? calloc (1, sizeof *pending) : NULL;
+        = gfx_latency_on_p () ? calloc (1, sizeof *pending) : NULL;
       if (pending)
         {
-          pending->sample = sample;
+          pending->sample = (struct gfx_latency_sample)
+            { .input = comp.scene.latency_input,
+              .draw = comp.scene.latency_draw,
+              .queued = now, .reasons = why };
           [cmd addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             if (buffer.status == MTLCommandBufferStatusCompleted)
               {
@@ -2613,11 +2090,11 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
           }
         dispatch_async (dispatch_get_global_queue
                         (QOS_CLASS_USER_INTERACTIVE, 0), ^{
-          pthread_mutex_lock (&mtl_comp_mutex);
+          gfx_comp_lock ();
           if (presentedSerial < serial)
             presentedSerial = serial;
           pthread_cond_signal (&mtl_comp_cond);
-          pthread_mutex_unlock (&mtl_comp_mutex);
+          gfx_comp_unlock ();
         });
       }];
     }
@@ -2634,7 +2111,7 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
   [enc setVertexBytes:&uniforms length:sizeof uniforms atIndex:1];
   [enc setFragmentBytes:&uniforms length:sizeof uniforms atIndex:1];
 
-  /* 1. Blit static Emacs content */
+  /* Blit static Emacs content */
   {
     typedef struct { float x, y, u, v; } BlitVert;
     BlitVert verts[6] = {
@@ -2644,7 +2121,7 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
     /* Use nearest sampler for pixel-perfect blit (no blur on text) */
     [enc setRenderPipelineState:g_blit_pipeline];
     [enc setVertexBytes:verts length:sizeof(verts) atIndex:0];
-    [enc setFragmentTexture:scene.staticTexture atIndex:0];
+    [enc setFragmentTexture:sceneTexture atIndex:0];
     [enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   }
@@ -2720,237 +2197,16 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
         }
     }
 
-  /* Buffer-switch crossfade: the old content fades out over the new.  */
-  fading = NO;
-  if (scene.transitionTexture && scene.transitionDuration > 0)
-    {
-      float p = (float) ((now - scene.transitionStart)
-                         / scene.transitionDuration);
-      if (p < 1.0f)
-        {
-          fading = YES;
-          float a = 1.0f - p;
-          a = a * a * (3.0f - 2.0f * a);   /* smoothstep del fade-out */
-          typedef struct { float x, y, u, v, al; } ImgVert;
-          float x1 = (float) sz.width, y1 = (float) sz.height;
-          ImgVert verts[6] = {
-            {0,0, 0,0,1}, {x1,0, 1,0,1}, {0,y1, 0,1,1},
-            {x1,0, 1,0,1}, {x1,y1, 1,1,1}, {0,y1, 0,1,1},
-          };
-          [enc setRenderPipelineState:g_snapshot_pipeline];
-          [enc setBlendColorRed:0 green:0 blue:0 alpha:a];
-          [enc setVertexBytes:verts length:sizeof (verts) atIndex:0];
-          [enc setFragmentTexture:scene.transitionTexture atIndex:0];
-          [enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
-          [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                  vertexStart:0 vertexCount:6];
-        }
-    }
-
-  /* Dim the root window's area around the selected window.  */
-  NSRect lit = NSIntersectionRect (scene.litRect, scene.dimRect);
-  if (scene.dim > 0 && !NSIsEmptyRect (lit))
-    {
-      NSRect d = scene.dimRect;
-      float x0 = NSMinX (d), y0 = NSMinY (d), x1 = NSMaxX (d), y1 = NSMaxY (d);
-      float lx0 = NSMinX (lit), ly0 = NSMinY (lit);
-      float lx1 = NSMaxX (lit), ly1 = NSMaxY (lit);
-      float a = scene.dim, sw = sz.width, sh = sz.height;
-      unsigned long c = scene.dimColor;
-      mtl_fill_rect_alpha_enc (enc, x0, y0, x1 - x0, ly0 - y0, c, a, sw, sh);
-      mtl_fill_rect_alpha_enc (enc, x0, ly1, x1 - x0, y1 - ly1, c, a, sw, sh);
-      mtl_fill_rect_alpha_enc (enc, x0, ly0, lx0 - x0, ly1 - ly0, c, a,
-                               sw, sh);
-      mtl_fill_rect_alpha_enc (enc, lx1, ly0, x1 - lx1, ly1 - ly0, c, a,
-                               sw, sh);
-    }
-
-  /* Flash of the window that became the selected one: an overlay that
-     fades out, fast at first.  */
-  flashing = NO;
-  if (scene.flashDuration > 0 && !NSIsEmptyRect (scene.flashRect))
-    {
-      float p = (float) ((now - scene.flashStart) / scene.flashDuration);
-      if (p < 1.0f)
-        {
-          NSRect r = scene.flashRect;
-          float a = scene.flashOpacity * (1.0f - p) * (1.0f - p);
-          mtl_fill_rect_alpha_enc (enc, NSMinX (r), NSMinY (r), NSWidth (r),
-                                   NSHeight (r), scene.flashColor, a,
-                                   sz.width, sz.height);
-          flashing = YES;
-        }
-    }
-
-  /* Selected-window border.  */
-  if (scene.borderWidth > 0 && !NSIsEmptyRect (scene.borderRect))
-    {
-      NSRect b = scene.borderRect;
-      float x = NSMinX (b), y = NSMinY (b), w = NSWidth (b), h = NSHeight (b);
-      float t = MIN (scene.borderWidth, MIN (w, h) / 2);
-      unsigned long c = scene.borderColor;
-      float sw = sz.width, sh = sz.height;
-      mtl_fill_rect_enc (enc, x, y, w, t, c, sw, sh);
-      mtl_fill_rect_enc (enc, x, y + h - t, w, t, c, sw, sh);
-      mtl_fill_rect_enc (enc, x, y + t, t, h - 2 * t, c, sw, sh);
-      mtl_fill_rect_enc (enc, x + w - t, y + t, t, h - 2 * t, c, sw, sh);
-    }
-
-  if (anim)
-    {
-      float cx = anim.cursorMode == MTL_CURSOR_SPRING ? anim.springX.pos : anim.curTargetX;
-      float cy = anim.cursorMode == MTL_CURSOR_SPRING ? anim.springY.pos : anim.curTargetY;
-      float cw = anim.curTargetW, ch = anim.curTargetH;
-
-      float ccr, ccg, ccb;
-      unpack_color (anim.cursorColor, &ccr, &ccg, &ccb);
-
-      /* 2. Torpedo trail (hidden together with the cursor body) */
-      if (anim.cursorMode == MTL_CURSOR_TORPEDO && anim.trailCount > 0
-          && !anim.cursorHidden)
-        {
-          NSUInteger tlen = MIN(anim.trailCount, g_mtl_trail_len);
-          for (NSUInteger i = 0; i < tlen; i++)
-            {
-              NSUInteger slot = (anim.trailHead + i) % MTL_TRAIL_LEN;
-              /* Two combined falloffs so the head stays a sharp instant cursor
-                 and the rest reads as a temporary comet tail:
-                 - spatial: samples nearer the cursor (higher i) are brighter,
-                   so even while moving the tail tapers instead of forming a
-                   uniform bright bar that looks like the cursor sliding;
-                 - temporal: every sample fades with age, so the whole tail
-                   dissipates on its own shortly after the cursor stops. */
-              float pos  = (float)(i + 1) / (float)tlen;        /* 0=tail .. 1=head */
-              float frac = anim->trailAge[slot] / MTL_TRAIL_LIFETIME;
-              if (frac > 1.0f) frac = 1.0f;
-              float life  = 1.0f - frac;
-              float alpha = pos * life * life * 0.5f;  /* spatial x temporal */
-              float scale = 0.35f + 0.55f * pos;       /* narrow toward the tail */
-              float tx = anim->trailX[slot], ty = anim->trailY[slot];
-              float iw = cw * scale, ih = ch * scale;
-              float ox = tx + (cw - iw) * 0.5f, oy = ty + (ch - ih) * 0.5f;
-              float x0=ox, y0=oy, x1=ox+iw, y1=oy+ih;
-              typedef struct { float x,y,r,g,b,a; } RV;
-              float r2=ccr,g2=ccg,b2=ccb;
-              RV v[6] = {
-                {x0,y0,r2,g2,b2,alpha},{x1,y0,r2,g2,b2,alpha},{x0,y1,r2,g2,b2,alpha},
-                {x1,y0,r2,g2,b2,alpha},{x1,y1,r2,g2,b2,alpha},{x0,y1,r2,g2,b2,alpha},
-              };
-              [enc setRenderPipelineState:g_particle_pipeline];
-              [enc setVertexBytes:v length:sizeof(v) atIndex:0];
-              [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-            }
-        }
-
-      /* 3. Cursor (spring-interpolated position).  Hidden during the
-         blink-off phase; effects in flight keep animating.  Only the
-         body-animated modes draw it here: the burst modes rely on the
-         static (inverted glyph) cursor in the texture.  */
-      if (!anim.cursorHidden
-          && (anim.cursorMode == MTL_CURSOR_SPRING
-              || anim.cursorMode == MTL_CURSOR_TORPEDO
-              || anim.cursorMode == MTL_CURSOR_HOLLOW
-              || anim.cursorMode == MTL_CURSOR_BEAM))
-      {
-        unsigned long c = anim.cursorColor;
-        float W = sz.width, H = sz.height;
-        if (anim.cursorMode == MTL_CURSOR_HOLLOW && cw > 2 && ch > 2)
-          {
-            mtl_fill_rect_enc (enc, cx, cy, cw, 1, c, W, H);
-            mtl_fill_rect_enc (enc, cx, cy + ch - 1, cw, 1, c, W, H);
-            mtl_fill_rect_enc (enc, cx, cy + 1, 1, ch - 2, c, W, H);
-            mtl_fill_rect_enc (enc, cx + cw - 1, cy + 1, 1, ch - 2, c, W, H);
-          }
-        else
-          mtl_fill_rect_enc (enc, cx, cy,
-                             (anim.cursorMode == MTL_CURSOR_BEAM
-                              ? MIN (cw, 2) : cw),
-                             ch, c, W, H);
-      }
-
-      /* Smear: the stretched quad in the cursor color, then the cursor
-         cell itself re-blitted from the static texture on top, so the
-         real (inverted-glyph) cursor stays crisp inside it.  */
-      if (anim.cursorMode == MTL_CURSOR_SMEAR && anim.smearActive
-          && !anim.cursorHidden && cw > 0 && ch > 0)
-        {
-          typedef struct { float x,y,r,g,b,a; } RV;
-          float *sx = anim->smearX, *sy = anim->smearY;
-          RV v[6] = {
-            {sx[0],sy[0],ccr,ccg,ccb,1},{sx[1],sy[1],ccr,ccg,ccb,1},
-            {sx[2],sy[2],ccr,ccg,ccb,1},{sx[0],sy[0],ccr,ccg,ccb,1},
-            {sx[2],sy[2],ccr,ccg,ccb,1},{sx[3],sy[3],ccr,ccg,ccb,1},
-          };
-          [enc setRenderPipelineState:g_particle_pipeline];
-          [enc setVertexBytes:v length:sizeof(v) atIndex:0];
-          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-
-          float W = (float) sz.width, H = (float) sz.height;
-          float u0 = cx / W, v0 = cy / H, u1 = (cx + cw) / W, v1 = (cy + ch) / H;
-          float nx0 = u0 * 2 - 1, nx1 = u1 * 2 - 1;
-          float ny0 = 1 - v0 * 2, ny1 = 1 - v1 * 2;
-          typedef struct { float x, y, u, v; } BlitVert;
-          BlitVert bv[6] = {
-            {nx0,ny1,u0,v1},{nx1,ny1,u1,v1},{nx0,ny0,u0,v0},
-            {nx1,ny1,u1,v1},{nx1,ny0,u1,v0},{nx0,ny0,u0,v0},
-          };
-          [enc setRenderPipelineState:g_blit_pipeline];
-          [enc setVertexBytes:bv length:sizeof(bv) atIndex:0];
-          [enc setFragmentTexture:scene.staticTexture atIndex:0];
-          [enc setFragmentSamplerState:g_nearest_sampler atIndex:0];
-          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-        }
-
-      /* 4. Particles (pixiedust / sonicboom / ripple) */
-      if (anim.nParticles > 0)
-        {
-          typedef struct { float x, y, r, g, b, a; } PV;
-          for (NSUInteger i = 0; i < anim.nParticles; i++)
-            {
-              MtlParticle *p = &anim->particles[i];
-              float a = (1.0f - p->age) * (1.0f - p->age);
-              float s = p->size * (1.0f - p->age * 0.5f);
-              float pr, pg, pb;
-              unpack_color (p->color, &pr, &pg, &pb);
-              [enc setRenderPipelineState:g_particle_pipeline];
-              if (p->growth > 0)
-                {
-                  enum { SEGMENTS = 48 };
-                  PV ring[2 * (SEGMENTS + 1)];
-                  float inner = MAX (p->radius - p->size, 0);
-                  for (int k = 0; k <= SEGMENTS; k++)
-                    {
-                      float t = 2 * (float) M_PI * k / SEGMENTS;
-                      float ux = cosf (t), uy = sinf (t);
-                      ring[2 * k] = (PV) { p->x + ux * p->radius,
-                                           p->y + uy * p->radius,
-                                           pr, pg, pb, a };
-                      ring[2 * k + 1] = (PV) { p->x + ux * inner,
-                                               p->y + uy * inner,
-                                               pr, pg, pb, a };
-                    }
-                  [enc setVertexBytes:ring length:sizeof ring atIndex:0];
-                  [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                          vertexStart:0 vertexCount:2 * (SEGMENTS + 1)];
-                  continue;
-                }
-              PV v[6];
-              float x0=p->x-s/2, y0=p->y-s/2, x1=x0+s, y1=y0+s;
-              v[0]=(PV){x0,y0,pr,pg,pb,a}; v[1]=(PV){x1,y0,pr,pg,pb,a};
-              v[2]=(PV){x0,y1,pr,pg,pb,a}; v[3]=(PV){x1,y0,pr,pg,pb,a};
-              v[4]=(PV){x1,y1,pr,pg,pb,a}; v[5]=(PV){x0,y1,pr,pg,pb,a};
-              [enc setVertexBytes:v length:sizeof(v) atIndex:0];
-              [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-            }
-        }
-    }
+  struct mtl_overlays overlays = { .enc = enc, .size = sz,
+                                   .target = sceneTexture,
+                                   .snapshot = sceneSnapshot };
+  gfx_comp_draw (&comp, now, mtl_draw_overlay, &overlays);
+  mtl_flush_overlays (&overlays);
 
   [enc endEncoding];
   [cmd presentDrawable:drawable];
   [cmd commit];
-
-  dirty = NO;
-  wake = now + scene.interval;
+  gfx_comp_presented (&comp, now);
 }
 
 @end
@@ -2960,13 +2216,13 @@ static void
 mtl_comp_wait (double secs)
 {
   if (isinf (secs))
-    pthread_cond_wait (&mtl_comp_cond, &mtl_comp_mutex);
+    pthread_cond_wait (&mtl_comp_cond, &gfx_comp_mutex);
   else if (secs > 0)
     {
       struct timespec ts;
       ts.tv_sec = (time_t) secs;
       ts.tv_nsec = (long) ((secs - (double) ts.tv_sec) * 1e9);
-      pthread_cond_timedwait_relative_np (&mtl_comp_cond, &mtl_comp_mutex,
+      pthread_cond_timedwait_relative_np (&mtl_comp_cond, &gfx_comp_mutex,
                                           &ts);
     }
 }
@@ -2981,7 +2237,7 @@ mtl_comp_run (void *arg)
   for (;;)
     @autoreleasepool
       {
-        pthread_mutex_lock (&mtl_comp_mutex);
+        gfx_comp_lock ();
         double now = CACurrentMediaTime (), next = INFINITY;
         MtlFrameData *fd = nil;
         for (MtlFrameData *c in mtl_comp_frames)
@@ -3004,9 +2260,9 @@ mtl_comp_run (void *arg)
                the frame meanwhile.  */
             [fd retain];
             CAMetalLayer *layer = [fd.metalLayer retain];
-            pthread_mutex_unlock (&mtl_comp_mutex);
+            gfx_comp_unlock ();
             id<CAMetalDrawable> drawable = [layer nextDrawable];
-            pthread_mutex_lock (&mtl_comp_mutex);
+            gfx_comp_lock ();
             now = CACurrentMediaTime ();
             if (!drawable)
               [fd postponeUntil:now + MTL_PRESENT_STALE];
@@ -3022,7 +2278,7 @@ mtl_comp_run (void *arg)
               });
             [fd release];
           }
-        pthread_mutex_unlock (&mtl_comp_mutex);
+        gfx_comp_unlock ();
       }
   return NULL;
 }
@@ -3031,7 +2287,7 @@ mtl_comp_run (void *arg)
 static void
 mtl_comp_register (MtlFrameData *fd)
 {
-  pthread_mutex_lock (&mtl_comp_mutex);
+  gfx_comp_lock ();
   if (!mtl_comp_frames)
     {
       mtl_comp_frames = [[NSMutableArray alloc] init];
@@ -3041,7 +2297,7 @@ mtl_comp_register (MtlFrameData *fd)
       pthread_detach (thread);
     }
   [mtl_comp_frames addObject:fd];
-  pthread_mutex_unlock (&mtl_comp_mutex);
+  gfx_comp_unlock ();
 }
 
 /* -----------------------------------------------------------------------
@@ -3744,25 +3000,61 @@ mtl_drv_cursor_color (struct frame *f)
   return ns_color_to_pixel (FRAME_CURSOR_COLOR (f));
 }
 
-/* Note the cursor for the cursor effects; report whether an animated
-   overlay draws it (the policy then skips the static one to avoid
-   doubling).  W or H <= 0 stands for no cursor to show.  */
+static struct gfx_comp *
+mtl_drv_comp (struct frame *f)
+{
+  return [mtl_get_frame_data (f) comp];
+}
+
+static double
+mtl_drv_now (void)
+{
+  return CACurrentMediaTime ();
+}
+
+static struct frame *
+mtl_drv_focus_frame (struct frame *f)
+{
+  return FRAME_DISPLAY_INFO (f)->ns_focus_frame;
+}
+
+/* Copy the static texture into the snapshot of the cross-fade.  Called
+   from Lisp just before redisplay paints another buffer
+   (pre-redisplay-functions), so it still holds the old content.  */
 static bool
-mtl_drv_note_cursor (struct frame *f, int x, int y, int w, int h,
-                     unsigned long color)
+mtl_drv_take_snapshot (struct frame *f)
 {
   MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd || !g_mtl_animations_enabled)
+  if (!fd || !fd.staticTexture || fd.encoder)
     return false;
-  [fd noteCursorX:x y:y width:w height:h color:color];
-  /* Only the modes that ANIMATE the cursor body draw it in the overlay;
-     for the burst modes (sonicboom/ripple/pixiedust) the policy keeps
-     drawing the proper static cursor (inverted glyph) and the overlay
-     adds just the effects -- a solid overlay body would hide the
-     character under the cursor.  */
-  MtlCursorMode mode = g_mtl_cursor_mode;
-  return (mode == MTL_CURSOR_SPRING || mode == MTL_CURSOR_TORPEDO
-          || mode == MTL_CURSOR_HOLLOW || mode == MTL_CURSOR_BEAM);
+
+  id<MTLTexture> src = fd.staticTexture;
+  id<MTLTexture> snap = fd.snapshotTexture;
+  if (!snap || snap.width != src.width || snap.height != src.height)
+    {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                     width:src.width
+                                    height:src.height
+                                 mipmapped:NO];
+      td.usage = MTLTextureUsageShaderRead;
+      td.storageMode = MTLStorageModePrivate;
+      snap = [g_device newTextureWithDescriptor:td];
+      fd.snapshotTexture = snap;
+      [snap release];
+    }
+
+  id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+  id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+  [blit copyFromTexture:src sourceSlice:0 sourceLevel:0
+           sourceOrigin:MTLOriginMake (0, 0, 0)
+             sourceSize:MTLSizeMake (src.width, src.height, 1)
+              toTexture:snap destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake (0, 0, 0)];
+  [blit endEncoding];
+  [cmd commit];
+
+  return true;
 }
 
 static struct gfx_driver mtl_gfx_driver =
@@ -3795,7 +3087,11 @@ static struct gfx_driver mtl_gfx_driver =
   .frame_foreground     = mtl_drv_frame_foreground,
   .frame_background     = mtl_drv_frame_background,
   .cursor_color         = mtl_drv_cursor_color,
-  .note_cursor          = mtl_drv_note_cursor,
+  .comp                 = mtl_drv_comp,
+  .now                  = mtl_drv_now,
+  .focus_frame          = mtl_drv_focus_frame,
+  .take_snapshot        = mtl_drv_take_snapshot,
+  .watch_input          = mtl_drv_watch_input,
   .background_alpha     = mtl_background_alpha,
 };
 
@@ -3853,7 +3149,7 @@ mtl_frame_alpha (struct frame *f)
    the backend if its root frame has it: Lisp enables the backend from
    `after-make-frame-functions', which does not run for a child frame
    that is created with that hook bound to nil.  The child frame fades
-   in over g_mtl_child_fade seconds, from transparent to the opacity
+   in over gfx_settings.child_fade seconds, from transparent to the opacity
    that its `alpha' parameter gives it.  */
 static void
 mtl_frame_visible_invisible (struct frame *f, bool visible)
@@ -3864,7 +3160,7 @@ mtl_frame_visible_invisible (struct frame *f, bool visible)
       && mtl_get_frame_data (root_frame (f)))
     mtl_enable_frame (f);
 
-  if (visible && g_mtl_child_fade > 0 && FRAME_PARENT_FRAME (f)
+  if (visible && gfx_settings.child_fade > 0 && FRAME_PARENT_FRAME (f)
       && !FRAME_VISIBLE_P (f))
     {
       block_input ();
@@ -3890,7 +3186,7 @@ mtl_frame_visible_invisible (struct frame *f, bool visible)
          focus; the fade starts from 0.  */
       window.alphaValue = 0;
       [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-        context.duration = g_mtl_child_fade;
+        context.duration = gfx_settings.child_fade;
         [[window animator] setAlphaValue:alpha];
       }];
       unblock_input ();
@@ -3945,10 +3241,10 @@ mtl_set_horizontal_scroll_bar (struct window *window,
 static void
 mtl_set_video (MtlFrameData *fd, MtlVideoPlayer *vp)
 {
-  pthread_mutex_lock (&mtl_comp_mutex);
+  gfx_comp_lock ();
   [fd.videoPlayer shutdown];
   fd.videoPlayer = vp;
-  pthread_mutex_unlock (&mtl_comp_mutex);
+  gfx_comp_unlock ();
   [fd requestPresent];
 }
 
@@ -4016,9 +3312,9 @@ mtl_video_set_rect (struct frame *f, int x, int y, int w, int h)
   NSRect r = NSMakeRect (x, y, w, h);
   if (!NSEqualRects (r, fd.videoPlayer.rect))
     {
-      pthread_mutex_lock (&mtl_comp_mutex);
+      gfx_comp_lock ();
       fd.videoPlayer.rect = r;
-      pthread_mutex_unlock (&mtl_comp_mutex);
+      gfx_comp_unlock ();
       [fd requestPresent];
     }
   return true;
@@ -4032,9 +3328,9 @@ mtl_video_set_clip (struct frame *f, int x, int y, int w, int h)
   NSRect r = NSMakeRect (x, y, w, h);
   if (!NSEqualRects (r, fd.videoPlayer.clipRect))
     {
-      pthread_mutex_lock (&mtl_comp_mutex);
+      gfx_comp_lock ();
       fd.videoPlayer.clipRect = r;
-      pthread_mutex_unlock (&mtl_comp_mutex);
+      gfx_comp_unlock ();
       [fd requestPresent];
     }
   return true;
@@ -4072,9 +3368,9 @@ mtl_video_position (struct frame *f)
 static void
 mtl_video_settle (MtlFrameData *fd)
 {
-  pthread_mutex_lock (&mtl_comp_mutex);
+  gfx_comp_lock ();
   fd.videoPlayer.settleUntil = CACurrentMediaTime () + 0.25;
-  pthread_mutex_unlock (&mtl_comp_mutex);
+  gfx_comp_unlock ();
   [fd requestPresent];
 }
 
@@ -4172,55 +3468,6 @@ mtl_video_size (struct frame *f, double *w, double *h)
   return true;
 }
 
-/* Buffer-switch crossfade: copy the CURRENT static texture into the
-   transition snapshot and arm the fade.  Called from Lisp just before
-   redisplay paints the new buffer (pre-redisplay-functions), so the
-   snapshot still holds the old content. */
-bool
-mtl_transition_start (struct frame *f, float duration)
-{
-  MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd || !fd.staticTexture || fd.encoder || duration <= 0
-      || gfx_blank_p (f))
-    return false;
-
-  id<MTLTexture> src = fd.staticTexture;
-  id<MTLTexture> snap = fd.transitionTexture;
-  if (!snap || snap.width != src.width || snap.height != src.height)
-    {
-      MTLTextureDescriptor *td = [MTLTextureDescriptor
-        texture2DDescriptorWithPixelFormat:src.pixelFormat
-                                     width:src.width
-                                    height:src.height
-                                 mipmapped:NO];
-      td.usage = MTLTextureUsageShaderRead;
-      td.storageMode = MTLStorageModePrivate;
-      snap = [g_device newTextureWithDescriptor:td];
-      fd.transitionTexture = snap;
-      [snap release];
-    }
-
-  id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
-  id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-  [blit copyFromTexture:src sourceSlice:0 sourceLevel:0
-           sourceOrigin:MTLOriginMake (0, 0, 0)
-             sourceSize:MTLSizeMake (src.width, src.height, 1)
-              toTexture:snap destinationSlice:0 destinationLevel:0
-      destinationOrigin:MTLOriginMake (0, 0, 0)];
-  [blit endEncoding];
-  [cmd commit];
-
-  fd.transitionStart = CACurrentMediaTime ();
-  fd.transitionDuration = duration;
-  return true;
-}
-
-bool
-mtl_transition_active_p (struct frame *f)
-{
-  return [mtl_get_frame_data (f) transitionActive];
-}
-
 /* -----------------------------------------------------------------------
    Patch terminal rif — replace NS rendering with Metal for a frame's terminal.
    Called from gpu-enable-for-frame.
@@ -4295,117 +3542,6 @@ static const char mtl_resize_obs_key;
 
 @end
 
-/* The window of F to mark as the selected one, or NULL if F should not
-   mark any: only the frame with the input focus does (or the root of
-   the focused child frame).  While the minibuffer is selected, that is
-   the window it was entered from.  */
-static struct window *
-mtl_marked_window (struct frame *f)
-{
-  struct frame *focus = FRAME_DISPLAY_INFO (f)->ns_focus_frame;
-  if (!focus || root_frame (focus) != f)
-    return NULL;
-
-  Lisp_Object window = f->selected_window;
-  if (MINI_WINDOW_P (XWINDOW (window)))
-    window = minibuf_selected_window;
-  if (!WINDOW_LIVE_P (window) || WINDOW_XFRAME (XWINDOW (window)) != f)
-    return NULL;
-  return XWINDOW (window);
-}
-
-/* The rect of window W of F in frame pixels, without W's dividers.
-   Where W touches the frame's internal border, the rect extends up to
-   OUTSET pixels into it.  */
-static NSRect
-mtl_window_rect (struct frame *f, struct window *w, int outset)
-{
-  int ib = FRAME_INTERNAL_BORDER_WIDTH (f);
-  int x0 = WINDOW_LEFT_EDGE_X (w), y0 = WINDOW_TOP_EDGE_Y (w);
-  int x1 = WINDOW_RIGHT_EDGE_X (w), y1 = WINDOW_BOTTOM_EDGE_Y (w);
-
-  outset = MIN (ib, outset);
-  bool right = x1 == FRAME_PIXEL_WIDTH (f) - ib;
-  bool bottom = y1 == FRAME_PIXEL_HEIGHT (f) - ib;
-  x1 += right ? outset : - WINDOW_RIGHT_DIVIDER_WIDTH (w);
-  y1 += bottom ? outset : - WINDOW_BOTTOM_DIVIDER_WIDTH (w);
-  if (x0 == ib) x0 -= outset;
-  if (y0 == ib + FRAME_TOP_MARGIN_HEIGHT (f)) y0 -= outset;
-  return NSMakeRect (x0, y0, x1 - x0, y1 - y0);
-}
-
-/* The window that mtl_marked_window returned last for any frame, NULL
-   results aside.  To compare with only: it may have been deleted.  */
-static struct window *mtl_marked_last;
-
-void
-mtl_update_window_border (struct frame *f, bool force)
-{
-  MtlFrameData *fd = mtl_get_frame_data (f);
-  if (!fd) return;
-
-  bool dim = g_mtl_window_dim > 0;
-  struct window *w = mtl_marked_window (f);
-  NSRect r = NSZeroRect, d = NSZeroRect, lit = NSZeroRect;
-  /* The border uses the frame's internal border where the window touches
-     it, so that less of the window is covered.  */
-  if (w && fd.borderWidth > 0)
-    r = mtl_window_rect (f, w, fd.borderWidth);
-  if (w && dim)
-    {
-      d = mtl_window_rect (f, XWINDOW (FRAME_ROOT_WINDOW (f)), INT_MAX);
-      lit = mtl_window_rect (f, w, INT_MAX);
-    }
-  /* A window flashes when it is marked instead of another one, and the
-     flash follows a change of the window's position or size.  */
-  bool flash = false;
-  double now = CACurrentMediaTime ();
-  if (w && w != mtl_marked_last)
-    {
-      if (g_mtl_window_flash > 0 && g_mtl_window_flash_opacity > 0
-          && mtl_marked_last)
-        {
-          fd.flashRect = mtl_window_rect (f, w, INT_MAX);
-          fd.flashStart = now;
-          fd.flashDuration = g_mtl_window_flash;
-          fd.flashOpacity = g_mtl_window_flash_opacity;
-          flash = true;
-        }
-      else if (now < fd.flashStart + fd.flashDuration)
-        {
-          /* End the flash of the window that was marked before.  */
-          fd.flashDuration = 0;
-          flash = true;
-        }
-      mtl_marked_last = w;
-    }
-  else if (w && now < fd.flashStart + fd.flashDuration)
-    {
-      NSRect fr = mtl_window_rect (f, w, INT_MAX);
-      flash = !NSEqualRects (fr, fd.flashRect);
-      fd.flashRect = fr;
-    }
-  if (NSEqualRects (r, fd.borderRect) && NSEqualRects (d, fd.dimRect)
-      && NSEqualRects (lit, fd.litRect)
-      && (!force || !(w && (fd.borderWidth > 0 || dim))) && !flash)
-    return;
-  fd.borderRect = r;
-  fd.dimRect = d;
-  fd.litRect = lit;
-  if (FRAME_VISIBLE_P (f))
-    [fd requestPresent];
-}
-
-/* Echo area updates also run outside of redisplay, where the selected
-   window can be a temporary one.  */
-static void
-mtl_update_end (struct frame *f)
-{
-  if (redisplaying_p)
-    mtl_update_window_border (f, false);
-  gfx_update_end (f);
-}
-
 /* One copy of the NS rif, patched with our Metal drawing functions.
    Allocated once when mtl_patch_terminal_rif is first called.
    Only the drawing functions are replaced.  */
@@ -4466,7 +3602,7 @@ mtl_patch_terminal_rif (struct frame *f)
       gfx_fallback.frame_up_to_date = term->frame_up_to_date_hook;
     }
   term->update_begin_hook     = gfx_update_begin;
-  term->update_end_hook       = mtl_update_end;
+  term->update_end_hook       = gfx_update_end;
   term->clear_frame_hook      = gfx_clear_frame;
   term->frame_up_to_date_hook = gfx_frame_up_to_date;
 
@@ -4578,34 +3714,6 @@ mtl_detach_resize_observer (NSView *view)
   obs.emacsFrame = NULL;
   objc_setAssociatedObject (view, &mtl_resize_obs_key, nil,
                             OBJC_ASSOCIATION_RETAIN);
-}
-
-static void
-mtl_fill_rect_enc (id<MTLRenderCommandEncoder> enc,
-                    float x, float y, float w, float h,
-                    unsigned long color, float sw, float sh)
-{
-  mtl_fill_rect_alpha_enc (enc, x, y, w, h, color, 1, sw, sh);
-}
-
-static void
-mtl_fill_rect_alpha_enc (id<MTLRenderCommandEncoder> enc,
-                          float x, float y, float w, float h,
-                          unsigned long color, float a, float sw, float sh)
-{
-  if (!g_rect_pipeline || w <= 0 || h <= 0) return;
-  float r, g, b;
-  unpack_color (color, &r, &g, &b);
-  MtlUniforms u = { sw, sh };
-  [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
-  float x1=x+w, y1=y+h;
-  MtlRectVertex v[6] = {
-    {x,y,r,g,b,a},{x1,y,r,g,b,a},{x,y1,r,g,b,a},
-    {x1,y,r,g,b,a},{x1,y1,r,g,b,a},{x,y1,r,g,b,a},
-  };
-  [enc setRenderPipelineState:g_rect_pipeline];
-  [enc setVertexBytes:v length:sizeof(v) atIndex:0];
-  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 }
 
 #endif /* HAVE_MTL */

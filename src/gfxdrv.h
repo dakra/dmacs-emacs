@@ -41,7 +41,8 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
      marks a present as pending (deferred presents are how the policy
      avoids flashing intermediate states: immediate draws outside the
      cycle, and clear-only cycles on garbaged frames).  present () shows
-     the current target content on screen and clears the pending flag;
+     the current target content on screen and clears the pending flag, or
+     does nothing during a cycle, whose end presents anyway;
      present_later () has gfx_present_held called when Emacs next reads
      events outside redisplay, unless a present comes first.
 
@@ -69,6 +70,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include <stdbool.h>
 
 struct frame;
+struct gfx_comp;
 struct window;
 struct font;
 struct image;
@@ -200,13 +202,21 @@ struct gfx_driver
   unsigned long (*frame_background) (struct frame *f);
   unsigned long (*cursor_color) (struct frame *f);
 
-  /* --- Cursor animation hint --- */
-  /* Tell the driver where the cursor landed, or with W or H <= 0 that
-     there is none to show.  Returns true when an animated cursor overlay
-     will draw it (the policy then skips the static cursor to avoid
-     doubling); false for plain static drawing.  */
-  bool (*note_cursor) (struct frame *f, int x, int y, int w, int h,
-                       unsigned long color);
+  /* --- Overlays (optional, see gfxcomp.h) --- */
+  /* The state of F's overlays, or NULL if F has no driver data.  If this
+     op is NULL, there are no overlays and the ops below are not used.  */
+  struct gfx_comp *(*comp) (struct frame *f);
+  /* The time in seconds, on the clock of struct gfx_latency_sample.  */
+  double (*now) (void);
+  /* The frame with the input focus on F's display, or NULL.  */
+  struct frame *(*focus_frame) (struct frame *f);
+  /* Keep a copy of the current target content for GFX_QUAD_SNAPSHOT.
+     Returns false when it cannot, as during a render cycle.  */
+  bool (*take_snapshot) (struct frame *f);
+  /* Start or stop calling gfx_latency_note_input for key presses and
+     scroll events.  The driver starts by itself if gfx_latency_on_p when
+     it sets gfx_drv.  */
+  void (*watch_input) (bool on);
 
   /* --- Translucency (optional) --- */
   /* Opacity in [0, 1] for background fills of KIND on F.  */
