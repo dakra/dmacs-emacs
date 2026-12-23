@@ -794,6 +794,7 @@ See the documentation of `create-fontset-from-fontset-spec' for the format.")
   "Non-nil if Nextstep windowing has been initialized.")
 
 (declare-function x-handle-args "common-win" (args))
+(declare-function ns-list-colors "nsfns.m" (&optional frame))
 (declare-function ns-list-services "nsfns.m" ())
 (declare-function x-open-connection "nsfns.m"
                   (display &optional xrm-string must-succeed))
@@ -820,6 +821,10 @@ See the documentation of `create-fontset-from-fontset-spec' for the format.")
             :error)))
 
   (x-open-connection (or (system-name) "") x-command-line-resources t)
+
+  ;; The dumped list is incomplete if the build could not use the colors
+  ;; in ~/Library/Colors/Emacs.clr.
+  (setq x-colors (ns-list-colors))
 
   ;; Add GNUstep menu items Services, Hide and Quit.  Rename Help to Info
   ;; and put it first (i.e. omit from menu-bar-final-items.
