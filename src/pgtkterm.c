@@ -873,6 +873,25 @@ pgtk_make_frame_invisible (struct frame *f)
 {
   if (FRAME_VISIBLE_P (f))
     {
+      if (FRAME_PARENT_FRAME (f))
+	{
+	  /* Hiding the widget that has the focus leaves the window without
+	     one, and Emacs then receives no keys.  */
+	  GtkWidget *widget = FRAME_GTK_WIDGET (f);
+	  GtkWidget *toplevel = gtk_widget_get_toplevel (widget);
+	  GtkWidget *focus = (GTK_IS_WINDOW (toplevel)
+			      ? gtk_window_get_focus (GTK_WINDOW (toplevel))
+			      : NULL);
+
+	  if (focus
+	      && (focus == widget || gtk_widget_is_ancestor (focus, widget)))
+	    {
+	      block_input ();
+	      gtk_widget_grab_focus (FRAME_GTK_WIDGET (FRAME_PARENT_FRAME (f)));
+	      unblock_input ();
+	    }
+	}
+
       gtk_widget_hide (FRAME_WIDGET (f));
 
       pgtk_wait_for_event (f, "unmap-event");
@@ -4668,6 +4687,16 @@ pgtk_focus_frame (struct frame *f, bool noactivate)
 
   dpyinfo = FRAME_DISPLAY_INFO (f);
 
+  /* A frame and its child frames are widgets in the same window, which
+     remembers which of them has the focus.  */
+  widget = FRAME_GTK_WIDGET (f);
+  if (widget)
+    {
+      block_input ();
+      gtk_widget_grab_focus (widget);
+      unblock_input ();
+    }
+
   if (FRAME_GTK_OUTER_WIDGET (f) && !noactivate)
     {
       /* The user says it is okay to activate the frame.  Call
@@ -4678,13 +4707,7 @@ pgtk_focus_frame (struct frame *f, bool noactivate)
 
       window = GTK_WINDOW (FRAME_GTK_OUTER_WIDGET (f));
       gtk_window_present_with_time (window, dpyinfo->last_user_time);
-      return;
     }
-
-  widget = FRAME_WIDGET (f);
-
-  if (widget)
-    gtk_widget_grab_focus (widget);
 }
 
 static void
