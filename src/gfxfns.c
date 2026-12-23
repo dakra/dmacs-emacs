@@ -352,8 +352,7 @@ QUEUED is when the present was started, before its commands went to
 the graphics processor.
 PRESENTED is when it reached the screen, or nil if the system did not
 report that.  On macOS it does not for a window that is not visible, nor
-for the first present after about a second without one.  With OpenGL
-PRESENTED is always nil, and INPUT is only set by `gpu-latency-mark'.
+for the first present after about a second without one.
 
 REASONS is a list of what, besides that drawing, made the present due:
 `request': something other than drawing changed, such as the
@@ -363,7 +362,8 @@ selected-window border or a video.
 `video': a video had a new frame.
 
 GPU-START and GPU-END are when the graphics processor began and
-finished the commands of the present, or nil if that is not known.
+finished the commands of the present, or nil if that is not known, as
+with OpenGL.
 
 The log keeps the last 4096 presents.  */)
   (void)
