@@ -22,12 +22,13 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
    Wayland.
 
    A frame is drawn into a texture that has the size of the frame in
-   device pixels and keeps its content from one cycle to the next.
-   Presenting copies that texture to an EGL window surface.  On X11 the
-   surface is that of the frame's own window.  On Wayland it belongs to
-   a subsurface below the surface that GTK draws the toplevel window
-   on, and the widget of the frame is transparent, so that scroll bars
-   and child frames, which are GTK widgets inside of it, stay visible.
+   device pixels and keeps its content from one cycle to the next.  The
+   compositor thread copies that texture to an EGL window surface.  On
+   X11 the surface is that of the frame's own window.  On Wayland it
+   belongs to a subsurface below the surface that GTK draws the toplevel
+   window on, and the widget of the frame is transparent, so that scroll
+   bars and child frames, which are GTK widgets inside of it, stay
+   visible.
 
    Everything is drawn as quads whose edges lie on device pixels.  A
    quad takes its pixels one to one from a texture: glyphs, fringe
@@ -42,8 +43,14 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #ifdef HAVE_GFX_GL
 
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -52,6 +59,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include <cairo-ft.h>
 #ifndef HAVE_PGTK
 # include <cairo-xlib.h>
+# include <xcb/present.h>
 # include <xcb/xcb.h>
 #endif
 #include <glib.h>
@@ -66,6 +74,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include "character.h"
 #include "font.h"
 #include "ftfont.h"
+#include "systhread.h"
 #include TERM_HEADER
 
 #ifdef HAVE_PGTK
@@ -94,9 +103,6 @@ static Display_Info *gl_dpyinfo;
 static EGLDisplay gl_display = EGL_NO_DISPLAY;
 static EGLConfig gl_config;
 static EGLContext gl_context = EGL_NO_CONTEXT;
-
-/* The surface that the context is current with.  */
-static EGLSurface gl_current_surface = EGL_NO_SURFACE;
 
 /* Whether the context is current in this thread.  A context can be
    current in one thread only, and Lisp threads draw as well, so it is
@@ -132,16 +138,33 @@ static GLuint gl_scratch_texture, gl_scratch_fbo;
 static int gl_scratch_width, gl_scratch_height;
 
 #ifdef HAVE_PGTK
+static struct wl_display *gl_wl_display;
 static struct wl_subcompositor *gl_subcompositor;
+
+/* The events of the surfaces, which the compositor thread handles.  */
+static struct wl_event_queue *gl_queue;
 #else
 /* The connection of EGL to the X server.  Its events must not arrive on
    the one that Emacs waits for, and XCB code must not use that one: Xlib
    crashes when it finds out about a dead connection that XCB used last.  */
 static xcb_connection_t *gl_connection;
 
+/* Another one, for the events about the windows that the compositor
+   thread waits for: a thread of the OpenGL driver can wait on
+   gl_connection and take events from its socket.  */
+static xcb_connection_t *gl_events;
+
+/* The major opcode of the Present extension, or 0 without it.  */
+static uint8_t gl_present_opcode;
+
 /* The next request of Emacs's connection after the last XSync.  */
 static unsigned long gl_synced_request;
 #endif
+
+/* What the GPU signals when it has finished a past cycle, or NULL, and
+   when that cycle ended.  */
+static GLsync gl_past_cycle;
+static double gl_past_cycle_end;
 
 struct gl_box
 {
@@ -162,9 +185,8 @@ struct gl_frame
   /* Device pixels per pixel of the frame.  */
   int scale;
 
-  bool in_cycle;
-
-  /* Whether the window does not show what the render target has.  */
+  /* Whether the render target has drawing that the compositor thread was
+     not asked to show.  */
   bool needs_present;
 
   /* The GLib source of a requested gfx_present_held, or 0.  */
@@ -173,7 +195,6 @@ struct gl_frame
   /* Nothing is drawn outside of this.  */
   struct gl_box clip;
 
-  EGLSurface surface;
 #ifdef HAVE_PGTK
   struct wl_surface *parent_surface;
   struct wl_surface *wl_surface;
@@ -181,14 +202,60 @@ struct gl_frame
   struct wl_egl_window *egl_window;
   int subsurface_x, subsurface_y;
 
+  gulong unmap_handler, scale_handler;
+#else
+  xcb_window_t window;
+  xcb_present_event_t present_event;
+#endif
+
+  /* The rest is guarded by gl_comp_mutex.  While a cycle is open, the
+     render target and its size belong to the thread that draws, and
+     nothing presents them.  */
+
+  bool in_cycle;
+
+  /* EGL_NO_SURFACE while the frame has no window to show it in.  */
+  EGLSurface surface;
+
+  /* Whether the compositor thread is to show the render target.  */
+  bool dirty;
+
+  /* When the last cycle ended if it left the render target in a state
+     that is not to be shown yet, else 0.  */
+  double held;
+
+  /* When the last present was made, and whether the window system has
+     yet to report that it takes the next one.  */
+  double presented;
+  bool pending;
+
+  /* Whether the compositor thread could have presented the frame but for
+     an open cycle or the state above, and has not done so since.  */
+  bool awaited;
+
+  /* What the GPU signals when it has finished the last cycle, and the
+     last copy to the window.  */
+  GLsync drawn, copied;
+
+  /* The color of the window outside of the render target.  */
+  GLubyte background[4];
+
+#ifdef HAVE_PGTK
+  struct wl_callback *callback;
+
   /* The part of the widget, in pixels of the frame, that is
      transparent because the subsurface shows it.  */
   int shown_width, shown_height;
 
-  gulong unmap_handler, scale_handler;
+  /* The GLib source of a requested gl_shown_changed, or 0.  */
+  guint shown_source;
+#else
+  /* Whether another client has destroyed the window.  */
+  bool destroyed;
 #endif
 };
 
+/* The compositor thread reads this list with gl_comp_mutex locked.  */
 static struct gl_frame *gl_frames;
 
 /* The frame of the innermost open cycle.  Input that arrives while one
@@ -213,28 +280,14 @@ gl_frame (struct frame *f)
 
 /* The context.  */
 
-/* Make the context current with SURFACE.  */
-static bool
-gl_make_current (EGLSurface surface)
-{
-  if (gl_current_p && gl_current_surface == surface)
-    return true;
-  if (!eglMakeCurrent (gl_display, surface, surface, gl_context))
-    return false;
-  gl_current_surface = surface;
-  gl_current_p = true;
-  return true;
-}
-
-/* Prepare for calls of OpenGL.  Return false if that fails.
-
-   This leaves the surface of a window alone: making it current can
-   allocate its next buffer, which then has the size that the window had
-   before this update.  */
+/* Prepare for calls of OpenGL.  Return false if that fails.  */
 static bool
 gl_enter (void)
 {
-  return gl_current_p || gl_make_current (EGL_NO_SURFACE);
+  if (!gl_current_p)
+    gl_current_p = eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+				   gl_context);
+  return gl_current_p;
 }
 
 /* Let other threads use the context, unless a cycle is open.  No other
@@ -246,7 +299,6 @@ gl_leave (void)
     {
       eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
 		      EGL_NO_CONTEXT);
-      gl_current_surface = EGL_NO_SURFACE;
       gl_current_p = false;
     }
 }
@@ -968,18 +1020,543 @@ gl_image_texture (struct image *img, int scale)
 }
 
 
+/* The compositor thread.
+
+   It copies the render targets to the windows, at most once per refresh
+   of the display, so that the thread that draws never waits for the
+   window system.  It has a context of its own, which shares the
+   textures.  An update that ends before the last one was shown replaces
+   it.
+
+   A render target is not shown while a cycle is open, and a cycle opens
+   only when the copy to the window has been requested from the GPU.
+   Fences order the work of the two contexts on the GPU.
+
+   The other threads create and destroy the surfaces of the windows, the
+   latter when the frame is not being presented.  */
+
+/* Guards the last members of struct gl_frame, gl_frames, and what
+   follows here.  Take it for a short time only.  gl_frame_done is called
+   with it held.  */
+static pthread_mutex_t gl_comp_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Signaled when the thread is done with the render target of
+   gl_comp_frame, and when it is done with that frame.  */
+static pthread_cond_t gl_comp_cond;
+
+/* The frame that is being presented, or NULL, and whether its render
+   target is being copied.  */
+static struct gl_frame *gl_comp_frame;
+static bool gl_comp_copying;
+
+/* Written to in order to wake up the thread if it is asleep.  */
+static int gl_comp_wake_fd = -1;
+static bool gl_comp_asleep;
+
+static bool gl_comp_quit;
+
+/* These belong to the thread that starts and stops it.  */
+static bool gl_comp_running;
+static pthread_t gl_comp_thread;
+static EGLContext gl_comp_context = EGL_NO_CONTEXT;
+
+/* How long to wait, in seconds, until the window system reports that it
+   takes the next present, before it gets one anyway.  It does not report
+   anything, or not for a long time, when the window is hidden.  */
+#ifdef HAVE_PGTK
+static const double GL_REPORT_TIMEOUT = 0.1;
+#else
+/* An X server reports the presents of a hidden window about once per
+   second, and the next one could block until then.  */
+static const double GL_REPORT_TIMEOUT = 2;
+/* The time between presents that the X server does not report.  */
+static const double GL_REFRESH = 1.0 / 60;
+/* Whether the last report that was due did not arrive.  */
+static bool gl_unreported;
+#endif
+
+/* A cycle that left the render target in a state not to be shown yet
+   stops holding back an earlier present after this many seconds.  */
+static const double GL_HOLD_TIMEOUT = 0.25;
+
+static double
+gl_now (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void
+gl_comp_lock (void)
+{
+  pthread_mutex_lock (&gl_comp_mutex);
+}
+
+static void
+gl_comp_unlock (void)
+{
+  pthread_mutex_unlock (&gl_comp_mutex);
+}
+
+/* Have the thread look at its frames now.  Call this with the lock
+   held.  */
+static void
+gl_comp_wake (void)
+{
+  if (gl_comp_asleep)
+    {
+      eventfd_write (gl_comp_wake_fd, 1);
+      gl_comp_asleep = false;
+    }
+}
+
+/* Wait until the thread signals gl_comp_cond.  Return false if it has not
+   done so at the time END.  The lock is held.  */
+static bool
+gl_comp_wait_until (double end)
+{
+  struct timespec ts = { .tv_sec = end, .tv_nsec = (end - floor (end)) * 1e9 };
+  return pthread_cond_timedwait (&gl_comp_cond, &gl_comp_mutex, &ts) == 0;
+}
+
+/* Wait up to SECS seconds until the compositor thread has shown what it
+   was asked to show of G.  */
+static void
+gl_wait_presented (struct gl_frame *g, double secs)
+{
+  double end = gl_now () + secs;
+  gl_comp_lock ();
+  while ((g->dirty || gl_comp_frame == g) && gl_comp_wait_until (end))
+    ;
+  gl_comp_unlock ();
+}
+
+/* What follows runs in the compositor thread.  */
+
+/* Return the time from which on G can be presented, or INFINITY until
+   something happens to it.  */
+static double
+gl_comp_due (struct gl_frame *g, double now)
+{
+  if (!g->dirty || g->surface == EGL_NO_SURFACE)
+    return INFINITY;
+  if (g->pending)
+    {
+      double timeout = GL_REPORT_TIMEOUT;
+#ifndef HAVE_PGTK
+      if (g->destroyed)
+	return INFINITY;
+      if (gl_unreported)
+	timeout = GL_REFRESH;
+#endif
+      if (now < g->presented + timeout)
+	return g->presented + timeout;
+    }
+  if (g->in_cycle)
+    {
+      g->awaited = true;
+      return INFINITY;
+    }
+  if (g->held && now < g->held + GL_HOLD_TIMEOUT)
+    {
+      g->awaited = true;
+      return g->held + GL_HOLD_TIMEOUT;
+    }
+  return now;
+}
+
+#ifdef HAVE_PGTK
+
+/* The Wayland compositor takes the next picture of the frame DATA.  */
+static void
+gl_frame_done (void *data, struct wl_callback *callback, uint32_t time)
+{
+  struct gl_frame *g = data;
+  wl_callback_destroy (callback);
+  g->callback = NULL;
+  g->pending = false;
+}
+
+/* Handle the events that have arrived.  The lock is held.  */
+static void
+gl_comp_handle_events (void)
+{
+  wl_display_dispatch_queue_pending (gl_wl_display, gl_queue);
+}
+
+/* Draw the widget of the frame DATA again, whose subsurface has a new
+   size.  This runs in the thread of GTK.  */
+static gboolean
+gl_shown_changed (gpointer data)
+{
+  struct gl_frame *g = data;
+  gl_comp_lock ();
+  g->shown_source = 0;
+  gl_comp_unlock ();
+  gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
+
+  /* The picture that cairo drew is as large, and not needed.  */
+  pgtk_cr_destroy_frame_context (g->f);
+  if (FRAME_X_OUTPUT (g->f)->cr_active)
+    cairo_destroy (FRAME_X_OUTPUT (g->f)->cr_active);
+  FRAME_X_OUTPUT (g->f)->cr_active = NULL;
+  return G_SOURCE_REMOVE;
+}
+
+#else /* !HAVE_PGTK */
+
+/* Likewise.  Another thread that uses gl_events can have read them from
+   the socket, and must call gl_comp_wake then.  */
+static void
+gl_comp_handle_events (void)
+{
+  xcb_generic_event_t *event;
+  while ((event = xcb_poll_for_event (gl_events)))
+    {
+      xcb_window_t exposed = XCB_NONE, presented = XCB_NONE;
+      xcb_window_t destroyed = XCB_NONE;
+      int type = event->response_type & 0x7F;
+      if (type == XCB_EXPOSE)
+	exposed = ((xcb_expose_event_t *) event)->window;
+      else if (type == XCB_DESTROY_NOTIFY)
+	destroyed = ((xcb_destroy_notify_event_t *) event)->window;
+      else if (type == XCB_GE_GENERIC && gl_present_opcode
+	       && (((xcb_ge_generic_event_t *) event)->extension
+		   == gl_present_opcode))
+	{
+	  xcb_present_complete_notify_event_t *complete = (void *) event;
+	  if (complete->event_type == XCB_PRESENT_COMPLETE_NOTIFY
+	      && complete->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP)
+	    presented = complete->window;
+	}
+      free (event);
+
+      for (struct gl_frame *g = gl_frames; g; g = g->next)
+	if (g->surface == EGL_NO_SURFACE)
+	  continue;
+	else if (g->window == exposed)
+	  g->dirty = true;
+	else if (g->window == destroyed)
+	  g->destroyed = true;
+	else if (g->window == presented)
+	  g->pending = gl_unreported = false;
+    }
+}
+
+#endif /* !HAVE_PGTK */
+
+/* Sleep for SECS seconds or until there may be something to present.
+   The lock is held, but not during the sleep.  */
+static void
+gl_comp_sleep (double secs)
+{
+  struct pollfd fds[2] = { { .fd = gl_comp_wake_fd, .events = POLLIN } };
+  int n = 1;
+  int timeout = secs < 1000 ? ceil (secs * 1000) : -1;
+
+#ifdef HAVE_PGTK
+  /* The socket is shared with GDK.  Read from it only if an event for
+     this thread is needed, or it would wake up for all input.  */
+  bool read_p = false;
+  for (struct gl_frame *g = gl_frames; g; g = g->next)
+    read_p |= g->dirty && g->pending;
+  if (read_p && wl_display_get_error (gl_wl_display) == 0)
+    {
+      if (wl_display_prepare_read_queue (gl_wl_display, gl_queue) != 0)
+	return;
+      wl_display_flush (gl_wl_display);
+      fds[n++] = (struct pollfd) { .fd = wl_display_get_fd (gl_wl_display),
+				   .events = POLLIN };
+    }
+#else
+  if (!xcb_connection_has_error (gl_events))
+    fds[n++] = (struct pollfd)
+      { .fd = xcb_get_file_descriptor (gl_events), .events = POLLIN };
+#endif
+
+  gl_comp_asleep = true;
+  gl_comp_unlock ();
+  int ready = poll (fds, n, timeout);
+
+#ifdef HAVE_PGTK
+  if (n > 1)
+    {
+      if (ready > 0 && fds[1].revents)
+	{
+	  wl_display_read_events (gl_wl_display);
+	  /* That can have taken events for GDK from the socket, which
+	     Emacs waits for.  */
+	  g_main_context_wakeup (NULL);
+	}
+      else
+	wl_display_cancel_read (gl_wl_display);
+    }
+#endif
+
+  gl_comp_lock ();
+  gl_comp_asleep = false;
+  eventfd_t count;
+  if (ready > 0 && fds[0].revents)
+    eventfd_read (gl_comp_wake_fd, &count);
+}
+
+/* Tell the thread that draws about a reset of the GPU.  */
+static gboolean
+gl_comp_lost (gpointer data)
+{
+  if (gl_ready && GPOINTER_TO_UINT (data) == gl_generation)
+    gl_lost ();
+  return G_SOURCE_REMOVE;
+}
+
+/* Copy the render target of G to its surface, which is current, with the
+   framebuffer object FBO, and clear the rest with BACKGROUND.  */
+static void
+gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
+{
+  EGLint window_width = g->width, window_height = g->height;
+#ifndef HAVE_PGTK
+  /* The window can have another size than the frame until Emacs learns
+     about it.  */
+  eglQuerySurface (gl_display, g->surface, EGL_WIDTH, &window_width);
+  eglQuerySurface (gl_display, g->surface, EGL_HEIGHT, &window_height);
+#endif
+  int width = min (g->width, window_width);
+  int height = min (g->height, window_height);
+
+  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
+  if (width < window_width || height < window_height)
+    {
+      glClearColor (background[0] / 255.0f, background[1] / 255.0f,
+		    background[2] / 255.0f, 1);
+      glClear (GL_COLOR_BUFFER_BIT);
+    }
+  /* Attaching the texture is what makes the drawing of the other context
+     visible in this one.  */
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D (GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			  GL_TEXTURE_2D, g->texture, 0);
+  glBlitFramebuffer (0, 0, width, height,
+		     0, window_height, width, window_height - height,
+		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glFramebufferTexture2D (GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			  GL_TEXTURE_2D, 0, 0);
+}
+
+/* Show the render target of G in its window.  The lock is held, but not
+   all the time.  */
+static void
+gl_comp_present (struct gl_frame *g, GLuint fbo)
+{
+  GLsync drawn = g->drawn, copied = NULL;
+  GLubyte background[4];
+  memcpy (background, g->background, sizeof background);
+#ifndef HAVE_PGTK
+  if (g->pending)
+    gl_unreported = true;
+#endif
+  g->drawn = NULL;
+  g->dirty = g->awaited = false;
+  gl_comp_frame = g;
+  gl_comp_copying = true;
+  gl_comp_unlock ();
+
+#ifdef HAVE_PGTK
+  int width = g->width, height = g->height, scale = g->scale;
+  wl_egl_window_resize (g->egl_window, width, height, 0, 0);
+#endif
+  bool shown = eglMakeCurrent (gl_display, g->surface, g->surface,
+			       gl_comp_context);
+  if (shown)
+    {
+      if (drawn)
+	glWaitSync (drawn, 0, GL_TIMEOUT_IGNORED);
+      gl_comp_copy (g, fbo, background);
+      copied = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+      glFlush ();
+    }
+  glDeleteSync (drawn);
+
+  gl_comp_lock ();
+  glDeleteSync (g->copied);
+  g->copied = copied;
+  gl_comp_copying = false;
+  pthread_cond_broadcast (&gl_comp_cond);
+  gl_comp_unlock ();
+
+#ifdef HAVE_PGTK
+  struct wl_callback *callback = NULL;
+#endif
+  if (shown)
+    {
+#ifdef HAVE_PGTK
+      static const struct wl_callback_listener listener = { gl_frame_done };
+      callback = wl_surface_frame (g->wl_surface);
+      wl_callback_add_listener (callback, &listener, g);
+      wl_surface_set_buffer_scale (g->wl_surface, scale);
+      eglSwapInterval (gl_display, 0);
+#else
+      eglSwapInterval (gl_display, 1);
+#endif
+      shown = eglSwapBuffers (gl_display, g->surface);
+    }
+  if ((!shown && eglGetError () == EGL_CONTEXT_LOST)
+      || (gl_get_reset_status && gl_get_reset_status ()))
+    /* With a higher priority, this could stop the thread before GDK has
+       finished reading from the socket, which the thread may wait for.  */
+    g_idle_add_full (G_PRIORITY_DEFAULT, gl_comp_lost,
+		     GUINT_TO_POINTER (gl_generation), NULL);
+  eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+		  gl_comp_context);
+#ifdef HAVE_PGTK
+  /* Mesa reads from the socket of GDK as well.  */
+  g_main_context_wakeup (NULL);
+#else
+  xcb_flush (gl_connection);
+#endif
+
+  gl_comp_lock ();
+  g->presented = gl_now ();
+  g->pending = shown;
+#ifdef HAVE_PGTK
+  if (g->callback)
+    wl_callback_destroy (g->callback);
+  g->callback = callback;
+  if (shown && (g->shown_width != width / scale
+		|| g->shown_height != height / scale))
+    {
+      g->shown_width = width / scale;
+      g->shown_height = height / scale;
+      if (!g->shown_source)
+	g->shown_source = g_idle_add_full (G_PRIORITY_DEFAULT,
+					   gl_shown_changed, g, NULL);
+    }
+#endif
+  gl_comp_frame = NULL;
+  pthread_cond_broadcast (&gl_comp_cond);
+}
+
+static void *
+gl_comp_run (void *arg)
+{
+  sys_thread_set_name ("gpu-compositor");
+  eglBindAPI (EGL_OPENGL_ES_API);
+  eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+		  gl_comp_context);
+  GLuint fbo;
+  glGenFramebuffers (1, &fbo);
+
+  gl_comp_lock ();
+  while (!gl_comp_quit)
+    {
+      gl_comp_handle_events ();
+      double now = gl_now (), next = INFINITY;
+      struct gl_frame *g;
+      for (g = gl_frames; g; g = g->next)
+	{
+	  double due = gl_comp_due (g, now);
+	  if (due <= now)
+	    break;
+	  next = fmin (next, due);
+	}
+      if (g)
+	gl_comp_present (g, fbo);
+      else
+	gl_comp_sleep (next - now);
+    }
+  gl_comp_unlock ();
+
+  eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  eglReleaseThread ();
+  return NULL;
+}
+
+/* End the thread.  Return false if it is still running after SECS
+   seconds, which can be INFINITY, because it waits for the window system.
+   Call this before exit: the OpenGL driver has exit handlers that free
+   what the thread uses.  */
+bool
+gl_comp_stop (double secs)
+{
+  if (!gl_comp_running)
+    return true;
+  gl_comp_lock ();
+  gl_comp_quit = true;
+  gl_comp_wake ();
+  gl_comp_unlock ();
+  if (secs < INFINITY)
+    {
+      struct timespec end = timespec_add (current_timespec (),
+					  dtotimespec (secs));
+      gl_comp_running = pthread_timedjoin_np (gl_comp_thread, NULL, &end) != 0;
+    }
+  else
+    gl_comp_running = pthread_join (gl_comp_thread, NULL) != 0;
+  return !gl_comp_running;
+}
+
+/* Start the thread, with a context that has ATTRIBUTES and shares the
+   objects of gl_context.  Return false if that fails.  */
+static bool
+gl_comp_start (const EGLint *attributes)
+{
+  static bool initialized;
+  if (!initialized)
+    {
+      pthread_condattr_t attr;
+      pthread_condattr_init (&attr);
+      pthread_condattr_setclock (&attr, CLOCK_MONOTONIC);
+      pthread_cond_init (&gl_comp_cond, &attr);
+      pthread_condattr_destroy (&attr);
+      gl_comp_wake_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
+      initialized = true;
+    }
+  gl_comp_context = eglCreateContext (gl_display, gl_config, gl_context,
+				      attributes);
+  if (gl_comp_wake_fd < 0 || gl_comp_context == EGL_NO_CONTEXT)
+    return false;
+
+  /* Signals are for the other threads, except those that report a crash
+     of this one.  */
+  sigset_t blocked, old;
+  sigfillset (&blocked);
+  sigdelset (&blocked, SIGABRT);
+  sigdelset (&blocked, SIGBUS);
+  sigdelset (&blocked, SIGFPE);
+  sigdelset (&blocked, SIGILL);
+  sigdelset (&blocked, SIGSEGV);
+  pthread_sigmask (SIG_SETMASK, &blocked, &old);
+  gl_comp_quit = false;
+  gl_comp_running = pthread_create (&gl_comp_thread, NULL, gl_comp_run,
+				    NULL) == 0;
+  pthread_sigmask (SIG_SETMASK, &old, NULL);
+  return gl_comp_running;
+}
+
+
 /* EGL window surfaces.  */
 
 static void
 gl_destroy_surface (struct gl_frame *g)
 {
-  if (g->surface != EGL_NO_SURFACE)
-    {
-      if (gl_current_surface == g->surface)
-	gl_make_current (EGL_NO_SURFACE);
-      eglDestroySurface (gl_display, g->surface);
-      g->surface = EGL_NO_SURFACE;
-    }
+  gl_comp_lock ();
+  while (gl_comp_frame == g)
+    pthread_cond_wait (&gl_comp_cond, &gl_comp_mutex);
+  EGLSurface surface = g->surface;
+  g->surface = EGL_NO_SURFACE;
+  g->needs_present |= g->dirty;
+  g->dirty = g->pending = g->awaited = false;
+#ifdef HAVE_PGTK
+  if (g->callback)
+    wl_callback_destroy (g->callback);
+  g->callback = NULL;
+  g->shown_width = g->shown_height = 0;
+#endif
+  gl_comp_unlock ();
+
+  if (surface != EGL_NO_SURFACE)
+    eglDestroySurface (gl_display, surface);
 #ifdef HAVE_PGTK
   if (g->egl_window)
     wl_egl_window_destroy (g->egl_window);
@@ -991,10 +1568,35 @@ gl_destroy_surface (struct gl_frame *g)
   g->subsurface = NULL;
   g->wl_surface = NULL;
   g->parent_surface = NULL;
-  g->shown_width = g->shown_height = 0;
 #else
-  xcb_flush (gl_connection);
+  if (surface != EGL_NO_SURFACE)
+    {
+      uint32_t no_events = 0;
+      if (gl_present_opcode)
+	xcb_present_select_input (gl_events, g->present_event, g->window, 0);
+      xcb_change_window_attributes (gl_events, g->window, XCB_CW_EVENT_MASK,
+				    &no_events);
+      xcb_flush (gl_events);
+      gl_comp_lock ();
+      gl_comp_wake ();
+      gl_comp_unlock ();
+    }
 #endif
+}
+
+/* Let the compositor thread present to SURFACE from now on.  Return false
+   if it is EGL_NO_SURFACE.  */
+static bool
+gl_set_surface (struct gl_frame *g, EGLSurface surface)
+{
+  gl_comp_lock ();
+  g->surface = surface;
+#ifndef HAVE_PGTK
+  g->destroyed = false;
+#endif
+  gl_comp_wake ();
+  gl_comp_unlock ();
+  return surface != EGL_NO_SURFACE;
 }
 
 #ifdef HAVE_PGTK
@@ -1035,6 +1637,7 @@ gl_prepare_surface (struct gl_frame *g)
       struct wl_compositor *compositor
 	= gdk_wayland_display_get_wl_compositor (gl_dpyinfo->gdpy);
       g->wl_surface = wl_compositor_create_surface (compositor);
+      wl_proxy_set_queue ((struct wl_proxy *) g->wl_surface, gl_queue);
       g->subsurface = wl_subcompositor_get_subsurface (gl_subcompositor,
 						       g->wl_surface, parent);
       wl_subsurface_place_below (g->subsurface, parent);
@@ -1044,28 +1647,24 @@ gl_prepare_surface (struct gl_frame *g)
       g->subsurface_y = y;
       g->egl_window = wl_egl_window_create (g->wl_surface,
 					    g->width, g->height);
-      g->surface = eglCreatePlatformWindowSurface (gl_display, gl_config,
-						   g->egl_window, NULL);
-      if (g->surface == EGL_NO_SURFACE)
+      if (!gl_set_surface (g, eglCreatePlatformWindowSurface (gl_display,
+							      gl_config,
+							      g->egl_window,
+							      NULL)))
 	{
 	  gl_destroy_surface (g);
 	  return false;
 	}
       g->parent_surface = parent;
     }
-  else
+  else if (g->subsurface_x != x || g->subsurface_y != y)
     {
-      wl_egl_window_resize (g->egl_window, g->width, g->height, 0, 0);
-      if (g->subsurface_x != x || g->subsurface_y != y)
-	{
-	  wl_subsurface_set_position (g->subsurface, x, y);
-	  g->subsurface_x = x;
-	  g->subsurface_y = y;
-	  /* The position takes effect when GTK draws next.  */
-	  gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
-	}
+      wl_subsurface_set_position (g->subsurface, x, y);
+      g->subsurface_x = x;
+      g->subsurface_y = y;
+      /* The position takes effect when GTK draws next.  */
+      gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
     }
-  wl_surface_set_buffer_scale (g->wl_surface, g->scale);
   return true;
 }
 
@@ -1080,7 +1679,14 @@ gl_paint_widget (struct frame *f, cairo_t *cr)
   if (!g || !g->texture)
     return false;
   if (g->surface == EGL_NO_SURFACE && !g->in_cycle)
-    gfx_drv->present (f);
+    {
+      gfx_drv->present (f);
+      /* Otherwise the desktop would shine through for a moment.  */
+      gl_wait_presented (g, 0.1);
+    }
+  gl_comp_lock ();
+  int shown_width = g->shown_width, shown_height = g->shown_height;
+  gl_comp_unlock ();
 
   GLubyte bg[4];
   gl_unpack_color (FRAME_BACKGROUND_PIXEL (f), bg);
@@ -1088,7 +1694,7 @@ gl_paint_widget (struct frame *f, cairo_t *cr)
   cairo_set_source_rgb (cr, bg[0] / 255.0, bg[1] / 255.0, bg[2] / 255.0);
   cairo_paint (cr);
   cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
-  cairo_rectangle (cr, 0, 0, g->shown_width, g->shown_height);
+  cairo_rectangle (cr, 0, 0, shown_width, shown_height);
   cairo_fill (cr);
   cairo_restore (cr);
   return true;
@@ -1136,70 +1742,49 @@ gl_prepare_surface (struct gl_frame *g)
       gl_synced_request = NextRequest (dpy);
     }
 
-  if (g->surface == EGL_NO_SURFACE)
+  if (g->surface != EGL_NO_SURFACE)
+    return true;
+  g->window = FRAME_X_WINDOW (g->f);
+  EGLSurface surface = eglCreatePlatformWindowSurface (gl_display, gl_config,
+						       &g->window, NULL);
+  if (surface != EGL_NO_SURFACE)
     {
-      xcb_window_t window = FRAME_X_WINDOW (g->f);
-      g->surface = eglCreatePlatformWindowSurface (gl_display, gl_config,
-						   &window, NULL);
+      uint32_t events = (XCB_EVENT_MASK_EXPOSURE
+			 | XCB_EVENT_MASK_STRUCTURE_NOTIFY);
+      xcb_change_window_attributes (gl_events, g->window, XCB_CW_EVENT_MASK,
+				    &events);
+      if (gl_present_opcode)
+	{
+	  g->present_event = xcb_generate_id (gl_events);
+	  xcb_present_select_input (gl_events, g->present_event, g->window,
+				    XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY);
+	}
+      /* The X server must know this before the first present, which comes
+	 on the other connection.  */
+      free (xcb_get_input_focus_reply (gl_events,
+				       xcb_get_input_focus (gl_events), NULL));
     }
-  return g->surface != EGL_NO_SURFACE;
+  return gl_set_surface (g, surface);
 }
 
 #endif /* !HAVE_PGTK */
 
-/* Show the render target of G.  */
+/* Have the compositor thread show the render target of G.  */
 static void
 gl_present (struct gl_frame *g)
 {
   g->needs_present = true;
-  if (!g->texture || !gl_prepare_surface (g) || !gl_make_current (g->surface))
+  if (!g->texture || !gl_prepare_surface (g))
     return;
-  gl_flush ();
-  eglSwapInterval (gl_display, 0);
-
-  /* On X11 the window can have another size than the frame until Emacs
-     learns about it.  */
-  EGLint window_width = g->width, window_height = g->height;
-  eglQuerySurface (gl_display, g->surface, EGL_WIDTH, &window_width);
-  eglQuerySurface (gl_display, g->surface, EGL_HEIGHT, &window_height);
-  int width = min (g->width, window_width);
-  int height = min (g->height, window_height);
-
-  glBindFramebuffer (GL_READ_FRAMEBUFFER, g->fbo);
-  glBindFramebuffer (GL_DRAW_FRAMEBUFFER, 0);
-  if (width < window_width || height < window_height)
-    {
-      GLubyte bg[4];
-      gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), bg);
-      glClearColor (bg[0] / 255.0f, bg[1] / 255.0f, bg[2] / 255.0f, 1);
-      glClear (GL_COLOR_BUFFER_BIT);
-    }
-  glBlitFramebuffer (0, 0, width, height,
-		     0, window_height, width, window_height - height,
-		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
-  g->needs_present = !eglSwapBuffers (gl_display, g->surface);
-
-#ifndef HAVE_PGTK
-  /* Nothing else reads the events and errors of this connection.  */
-  xcb_flush (gl_connection);
-  xcb_generic_event_t *event;
-  while ((event = xcb_poll_for_event (gl_connection)))
-    free (event);
-#else
-  if (g->shown_width != g->width / g->scale
-      || g->shown_height != g->height / g->scale)
-    {
-      g->shown_width = g->width / g->scale;
-      g->shown_height = g->height / g->scale;
-      gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
-
-      /* The picture that cairo drew is as large, and not needed.  */
-      pgtk_cr_destroy_frame_context (g->f);
-      if (FRAME_X_OUTPUT (g->f)->cr_active)
-	cairo_destroy (FRAME_X_OUTPUT (g->f)->cr_active);
-      FRAME_X_OUTPUT (g->f)->cr_active = NULL;
-    }
-#endif
+  gl_comp_lock ();
+  gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), g->background);
+  g->held = 0;
+  /* If this is false, the thread is waiting until it can present.  */
+  if (!g->dirty || !g->pending || g->awaited)
+    gl_comp_wake ();
+  g->dirty = true;
+  gl_comp_unlock ();
+  g->needs_present = false;
 }
 
 
@@ -1380,9 +1965,9 @@ gl_init_display (void)
 #ifdef HAVE_PGTK
   if (!GDK_IS_WAYLAND_DISPLAY (gl_dpyinfo->gdpy))
     return false;
-  struct wl_display *wl_display
-    = gdk_wayland_display_get_wl_display (gl_dpyinfo->gdpy);
-  gl_display = eglGetPlatformDisplay (EGL_PLATFORM_WAYLAND_KHR, wl_display,
+  gl_wl_display = gdk_wayland_display_get_wl_display (gl_dpyinfo->gdpy);
+  gl_queue = wl_display_create_queue (gl_wl_display);
+  gl_display = eglGetPlatformDisplay (EGL_PLATFORM_WAYLAND_KHR, gl_wl_display,
 				      NULL);
 #else
   Visual *visual = gl_dpyinfo->visual;
@@ -1390,9 +1975,14 @@ gl_init_display (void)
       || visual->blue_mask != 0xFF)
     return false;
   gl_connection = xcb_connect (DisplayString (gl_dpyinfo->display), NULL);
+  gl_events = xcb_connect (DisplayString (gl_dpyinfo->display), NULL);
   gl_synced_request = 0;
-  if (xcb_connection_has_error (gl_connection))
+  if (xcb_connection_has_error (gl_connection)
+      || xcb_connection_has_error (gl_events))
     return false;
+  const xcb_query_extension_reply_t *present
+    = xcb_get_extension_data (gl_events, &xcb_present_id);
+  gl_present_opcode = present && present->present ? present->major_opcode : 0;
   EGLAttrib screen[] = {
     EGL_PLATFORM_XCB_SCREEN_EXT, XScreenNumberOfScreen (gl_dpyinfo->screen),
     EGL_NONE
@@ -1422,8 +2012,7 @@ gl_init_display (void)
     }
   gl_context = eglCreateContext (gl_display, gl_config, EGL_NO_CONTEXT,
 				 attributes);
-  if (gl_context == EGL_NO_CONTEXT
-      || !gl_make_current (EGL_NO_SURFACE))
+  if (gl_context == EGL_NO_CONTEXT || !gl_enter ())
     return false;
 
   gl_renderer = (const char *) glGetString (GL_RENDERER);
@@ -1431,10 +2020,12 @@ gl_init_display (void)
   if (gl_software_renderer_p () && !(force && *force))
     return false;
 #ifdef HAVE_PGTK
-  if (!gl_bind_subcompositor (wl_display))
+  if (!gl_bind_subcompositor (gl_wl_display))
     return false;
+#else
+  gl_unreported = !gl_present_opcode || gl_software_renderer_p ();
 #endif
-  return gl_create_objects ();
+  return gl_create_objects () && gl_comp_start (attributes);
 }
 
 static void gl_free_frame (struct gl_frame *);
@@ -1443,17 +2034,23 @@ static void gl_free_frame (struct gl_frame *);
 static void
 gl_shutdown (void)
 {
+  gl_comp_stop (INFINITY);
   while (gl_frames)
     gl_free_frame (gl_frames);
 #ifdef HAVE_PGTK
   if (gl_subcompositor)
     wl_subcompositor_destroy (gl_subcompositor);
   gl_subcompositor = NULL;
+  if (gl_queue)
+    wl_event_queue_destroy (gl_queue);
+  gl_queue = NULL;
 #endif
   if (gl_display != EGL_NO_DISPLAY)
     {
       eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
 		      EGL_NO_CONTEXT);
+      if (gl_comp_context != EGL_NO_CONTEXT)
+	eglDestroyContext (gl_display, gl_comp_context);
       if (gl_context != EGL_NO_CONTEXT)
 	eglDestroyContext (gl_display, gl_context);
       eglTerminate (gl_display);
@@ -1461,11 +2058,13 @@ gl_shutdown (void)
 #ifndef HAVE_PGTK
   if (gl_connection)
     xcb_disconnect (gl_connection);
-  gl_connection = NULL;
+  if (gl_events)
+    xcb_disconnect (gl_events);
+  gl_connection = gl_events = NULL;
 #endif
   gl_display = EGL_NO_DISPLAY;
-  gl_context = EGL_NO_CONTEXT;
-  gl_current_surface = EGL_NO_SURFACE;
+  gl_context = gl_comp_context = EGL_NO_CONTEXT;
+  gl_past_cycle = NULL;
   gl_current_p = false;
   gl_scratch_texture = gl_scratch_fbo = 0;
   gl_scratch_width = gl_scratch_height = 0;
@@ -1555,15 +2154,51 @@ gl_resize_target (struct gl_frame *g)
   glClear (GL_COLOR_BUFFER_BIT);
 }
 
+/* If the GPU is more than this many seconds behind, wait for it.  What
+   Emacs draws would show late otherwise.  */
+static const double GL_MAX_LAG = 0.008;
+
+static void
+gl_limit_lag (void)
+{
+  if (!gl_past_cycle)
+    return;
+  bool wait = gl_now () - gl_past_cycle_end > GL_MAX_LAG;
+  if (glClientWaitSync (gl_past_cycle, 0, wait ? 1000000000 : 0)
+      != GL_TIMEOUT_EXPIRED || wait)
+    {
+      glDeleteSync (gl_past_cycle);
+      gl_past_cycle = NULL;
+    }
+}
+
 /* Close the cycle of G, if one is open, and return to the one around
    it.  */
 static void
 gl_close_cycle (struct gl_frame *g)
 {
+  if (!g->in_cycle)
+    return;
+  if (gl_cycle_frame == g)
+    gl_flush ();
+  double now = gl_now ();
+  if (!gl_past_cycle)
+    {
+      gl_past_cycle = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl_past_cycle_end = now;
+    }
+  GLsync drawn = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  glFlush ();
+
+  gl_comp_lock ();
+  glDeleteSync (g->drawn);
+  g->drawn = drawn;
   g->in_cycle = false;
+  g->held = now;
+  gl_comp_unlock ();
+
   if (gl_cycle_frame == g)
     {
-      gl_flush ();
       gl_cycle_frame = gl_frames;
       while (gl_cycle_frame && !gl_cycle_frame->in_cycle)
 	gl_cycle_frame = gl_cycle_frame->next;
@@ -1578,6 +2213,8 @@ gl_free_frame (struct gl_frame *g)
     g_source_remove (g->present_source);
   gl_destroy_surface (g);
 #ifdef HAVE_PGTK
+  if (g->shown_source)
+    g_source_remove (g->shown_source);
   g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->unmap_handler);
   g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->scale_handler);
 #endif
@@ -1585,14 +2222,18 @@ gl_free_frame (struct gl_frame *g)
     {
       glDeleteFramebuffers (1, &g->fbo);
       glDeleteTextures (1, &g->texture);
+      glDeleteSync (g->drawn);
+      glDeleteSync (g->copied);
     }
   gl_leave ();
   gfx_free_frame_state (g->f);
 
+  gl_comp_lock ();
   struct gl_frame **p = &gl_frames;
   while (*p != g)
     p = &(*p)->next;
   *p = g->next;
+  gl_comp_unlock ();
   xfree (g);
 }
 
@@ -1622,9 +2263,29 @@ gl_drv_begin_frame (struct frame *f)
 #endif
       )
     gl_lost ();
+  gl_limit_lag ();
+
+  gl_comp_lock ();
+  /* When one cycle follows the other, the compositor thread would hardly
+     get the render target otherwise.  */
+  if (g->awaited && !g->held)
+    for (double end = gl_now () + 0.005;
+	 g->awaited && gl_comp_wait_until (end); )
+      ;
+  g->in_cycle = true;
+  while (gl_comp_frame == g && gl_comp_copying)
+    pthread_cond_wait (&gl_comp_cond, &gl_comp_mutex);
+  GLsync copied = g->copied;
+  g->copied = NULL;
+  gl_comp_unlock ();
+  if (copied)
+    {
+      glWaitSync (copied, 0, GL_TIMEOUT_IGNORED);
+      glDeleteSync (copied);
+    }
+
   gl_resize_target (g);
   gl_reset_clip (g);
-  g->in_cycle = true;
   gl_cycle_frame = g;
 }
 
@@ -1636,7 +2297,13 @@ gl_drv_end_frame (struct frame *f, bool present_p)
   if (present_p)
     gl_present (g);
   else
-    g->needs_present = true;
+    {
+      g->needs_present = true;
+      gl_comp_lock ();
+      if (g->awaited)
+	gl_comp_wake ();
+      gl_comp_unlock ();
+    }
   gl_leave ();
   /* gl_recover does nothing if it runs while a cycle is open.  */
   if (gl_lost_p)
@@ -2133,8 +2800,14 @@ gl_frame_up_to_date (struct frame *f)
 {
   gfx_frame_up_to_date (f);
 #if !defined HAVE_PGTK && defined HAVE_XSYNC
-  if (gl_frame (f))
-    xg_finish_frame_sync (f);
+  struct gl_frame *g = gl_frame (f);
+  if (g && FRAME_X_OUTPUT (f)->xg_sync_end_pending_p)
+    {
+      /* The window manager shows the window at its new size when it
+	 learns that Emacs has drawn it.  */
+      gl_wait_presented (g, 0.05);
+      xg_finish_frame_sync (f);
+    }
 #endif
 }
 
@@ -2225,8 +2898,10 @@ gl_enable_frame (struct frame *f)
   g->f = f;
   g->scale = 1;
   g->surface = EGL_NO_SURFACE;
+  gl_comp_lock ();
   g->next = gl_frames;
   gl_frames = g;
+  gl_comp_unlock ();
   gfx_drv = &gl_driver;
   gl_patch_terminal (f);
 #ifdef HAVE_PGTK
@@ -2317,12 +2992,13 @@ gl_invert_area (struct frame *f, int x, int y, int width, int height)
   gl_drv_end_frame (f, true);
 }
 
-/* Show F again after its window lost its content.  */
+/* The window of F lost its content.  The compositor thread draws it
+   again if it has a surface.  */
 void
 gl_expose_frame (struct frame *f)
 {
   struct gl_frame *g = gl_frame (f);
-  if (!g->in_cycle && !FRAME_GARBAGED_P (f))
+  if (g->surface == EGL_NO_SURFACE && !g->in_cycle && !FRAME_GARBAGED_P (f))
     gl_drv_present (f);
 }
 

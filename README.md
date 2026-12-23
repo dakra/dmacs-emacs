@@ -433,6 +433,10 @@ In order, oldest first:
   frames with OpenGL ES 3.  It draws text, images and the other elements
   of a frame; the animations, borders, dimming, translucent backgrounds
   and video of the Metal driver are missing.
+- **OpenGL: present the frames in a thread**: a thread of its own copies
+  what Emacs has drawn to the window, at most once per refresh of the
+  display.  Emacs does not wait for the window system, and a key costs
+  less time.
 
 ## Building on macOS
 
@@ -456,12 +460,12 @@ make
 ```
 
 `--with-gpu` needs EGL 1.5 and OpenGL ES 3, with PGTK also `wayland-egl`
-and `wayland-client`, and on X11 `xcb` and an EGL driver that offers
-`EGL_EXT_platform_xcb`.  Emacs uses the stock renderer when the only
-OpenGL driver is a software one; set `EMACS_GPU_SOFTWARE=1` to draw with
-that.  Child frames and tooltips always use the stock renderer.  After a
-reset of the GPU the frames use the stock renderer; `M-x gpu-enable`
-makes the selected one use the backend again.
+and `wayland-client`, and on X11 `xcb`, `xcb-present` and an EGL driver
+that offers `EGL_EXT_platform_xcb`.  Emacs uses the stock renderer when
+the only OpenGL driver is a software one; set `EMACS_GPU_SOFTWARE=1` to
+draw with that.  Child frames and tooltips always use the stock renderer.
+After a reset of the GPU the frames use the stock renderer;
+`M-x gpu-enable` makes the selected one use the backend again.
 
 ## Building with Homebrew emacs-plus
 
