@@ -431,8 +431,8 @@ In order, oldest first:
 - **Add an OpenGL driver for the GPU display backend**:
   with the configure option `--with-gpu`, a GTK 3 or PGTK build draws its
   frames with OpenGL ES 3.  It draws text, images and the other elements
-  of a frame; the translucent backgrounds, the video and the fade of
-  child frames of the Metal driver are missing.
+  of a frame; the translucent backgrounds and the video of the Metal
+  driver are missing.
 - **OpenGL: present the frames in a thread**: a thread of its own copies
   what Emacs has drawn to the window, at most once per refresh of the
   display.  Emacs does not wait for the window system, and a key costs
@@ -444,6 +444,10 @@ In order, oldest first:
 - **OpenGL: draw the effects**: the cursor effects, the border, dimming
   and flash of the selected window and the cross-fade look and move on
   GNU/Linux like on macOS, also while Lisp is running.
+- **OpenGL: draw child frames**: a child frame of a frame that uses the
+  backend uses it as well, and fades in with `gpu-child-frame-fade-in`.
+  On Wayland, `raise-frame` and `lower-frame` also have an effect on
+  child frames that overlap, unlike with the stock renderer.
 
 ## Building on macOS
 
@@ -470,9 +474,9 @@ make
 and `wayland-client`, and on X11 `xcb`, `xcb-present` and an EGL driver
 that offers `EGL_EXT_platform_xcb`.  Emacs uses the stock renderer when
 the only OpenGL driver is a software one; set `EMACS_GPU_SOFTWARE=1` to
-draw with that.  Child frames and tooltips always use the stock renderer.
-After a reset of the GPU the frames use the stock renderer;
-`M-x gpu-enable` makes the selected one use the backend again.
+draw with that.  Tooltips always use the stock renderer.  After a reset
+of the GPU the frames use the stock renderer; `M-x gpu-enable` makes the
+selected one use the backend again.
 
 ## Building with Homebrew emacs-plus
 
@@ -535,7 +539,7 @@ The backend is enabled at startup.  Set the environment variable
 translucent backgrounds are only available with the GPU backend.
 
 `M-x gpu-status` shows the current state.  The options are described
-below and in `M-x customize-group RET gpu`.  Those for child frames,
+below and in `M-x customize-group RET gpu`.  Those for
 translucent backgrounds and video only have an effect with Metal.  For
 example:
 
@@ -598,7 +602,7 @@ Windows and frames:
 | `gpu-inactive-window-dim-color` | `nil` | Color of that overlay, nil for the frame's background color. |
 | `gpu-window-flash` | `0.4` | Time a window flashes when it becomes the selected one, at most 2, nil for no flash. |
 | `gpu-window-flash-opacity` | `0.1` | Opacity the flash starts with. |
-| `gpu-child-frame-fade-in` | `0.1` | Time a child frame takes to fade in when it is shown, at most 2, nil for no fade.  The fade runs only while Emacs is idle: a child frame shown before a long computation appears after it. |
+| `gpu-child-frame-fade-in` | `0.1` | Time a child frame takes to fade in when it is shown, at most 2, nil for no fade.  On macOS the fade runs only while Emacs is idle: a child frame shown before a long computation appears after it. |
 | `gpu-buffer-transitions` | `t` | Whether the old contents fade out when a window shows another buffer. |
 | `gpu-buffer-transition-duration` | `0.15` | Time that cross-fade takes. |
 

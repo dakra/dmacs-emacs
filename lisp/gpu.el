@@ -21,9 +21,9 @@
 ;; backend (emacs-gpu).
 ;;
 ;; The backend draws frames with Metal on macOS, and with OpenGL in a
-;; GTK build on GNU/Linux.  Translucent backgrounds, video
-;; and the fade of child frames need Metal, and so do the times of input
-;; and of the screen in the latency log.
+;; GTK build on GNU/Linux.  Translucent backgrounds and
+;; video need Metal, and so do the times of input and of the screen in the
+;; latency log.
 ;;
 ;; Usage:
 ;;
@@ -476,9 +476,9 @@ A number between 0.0 and 1.0.  See `gpu-window-flash'."
 
 (defcustom gpu-child-frame-fade-in 0.1
   "Seconds a child frame takes to fade in when it is shown.
-A number of at most 2; if nil, child frames show at once.  The fade
-advances only while Emacs is idle, so a child frame shown before a long
-computation appears only after it."
+A number of at most 2; if nil, child frames show at once.  On macOS the
+fade advances only while Emacs is idle, so a child frame shown before a
+long computation appears only after it."
   :type '(choice (const :tag "No fade" nil)
                  (number :tag "Seconds"))
   :initialize #'custom-initialize-default
