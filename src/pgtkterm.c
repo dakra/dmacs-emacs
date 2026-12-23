@@ -1020,7 +1020,8 @@ pgtk_set_parent_frame (struct frame *f, Lisp_Object new_value,
 	}
 
 #ifdef HAVE_GFX_GL
-      /* The new toplevel is not prepared for OpenGL.  */
+      /* It gets another window to draw in.  */
+      bool gpu = gfx_frame_gpu_p (f);
       gl_disable_frame (f);
 #endif
 
@@ -1101,6 +1102,10 @@ pgtk_set_parent_frame (struct frame *f, Lisp_Object new_value,
       unblock_input ();
 
       fset_parent_frame (f, new_value);
+#ifdef HAVE_GFX_GL
+      if (gpu && (p == NULL || gfx_frame_gpu_p (p)))
+	gl_enable_frame (f);
+#endif
     }
 }
 

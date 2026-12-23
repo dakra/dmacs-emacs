@@ -27,8 +27,12 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
    X11 the surface is that of the frame's own window.  On Wayland it
    belongs to a subsurface below the surface that GTK draws the toplevel
    window on, and the widget of the frame is transparent, so that scroll
-   bars and child frames, which are GTK widgets inside of it, stay
-   visible.
+   bars, which are GTK widgets inside of it, stay visible.
+
+   A child frame has a texture of its own.  On X11 it also has a window,
+   and is presented like any other frame.  On Wayland the compositor
+   thread draws its texture on top of that of its toplevel frame, and
+   the widget of the child frame is transparent as well.
 
    Everything is drawn as quads whose edges lie on device pixels.  A
    quad takes its pixels one to one from a texture: glyphs, fringe
@@ -175,6 +179,18 @@ struct gl_box
   int x0, y0, x1, y1;
 };
 
+/* Where a frame is in the picture that its toplevel frame shows.  */
+struct gl_place
+{
+  /* The child frame that is drawn next, on top of this one, or NULL.  */
+  struct gl_frame *above;
+
+  /* The position of the frame, and the part of the picture that the
+     frame can cover.  */
+  int x, y;
+  struct gl_box visible;
+};
+
 /* What a frame that draws with OpenGL needs.  Lengths are in device
    pixels, from the top left corner of the frame.  */
 struct gl_frame
@@ -210,11 +226,27 @@ struct gl_frame
   struct wl_egl_window *egl_window;
   int subsurface_x, subsurface_y;
 
+  /* Whether the frame was drawn after its widget was shown.  */
+  bool fresh;
+
+  /* What gl_update_places finds out.  */
+  struct gl_place new_place;
+
   gulong unmap_handler, scale_handler;
 #else
   xcb_window_t window;
   xcb_present_event_t present_event;
+
+  gulong style_handler;
 #endif
+
+  /* Whether the frame is a child frame that fades in when it has been
+     drawn.  */
+  bool fade_in;
+
+  /* Whether the frame itself becomes opaque in the last fade, instead of
+     a snapshot that becomes transparent.  Guarded like the snapshot.  */
+  bool appears;
 
   /* The overlays, and whether there is something to present.  */
   struct gfx_comp comp;
@@ -224,6 +256,14 @@ struct gl_frame
      draws, and nothing presents them.  */
 
   bool in_cycle;
+
+  /* The frame whose surface shows this one: the frame itself, on Wayland
+     the toplevel frame of a child frame, or NULL if the child frame is
+     not shown.  The members `above' lead from that frame to all others
+     that its surface shows.  They and the places change only while no
+     render target of them is being copied.  */
+  struct gl_frame *root;
+  struct gl_place place;
 
   /* EGL_NO_SURFACE while the frame has no window to show it in.  */
   EGLSurface surface;
@@ -239,11 +279,16 @@ struct gl_frame
   bool awaited;
 
   /* What the GPU signals when it has finished the last cycle, and the
-     last copy to the window.  */
+     last copy to the window.  While the render target is being copied,
+     they belong to the compositor thread.  */
   GLsync drawn, copied;
 
   /* The color of the window outside of the render target.  */
   GLubyte background[4];
+
+  /* Where the overlays of the frame are in gl_overlays.  Only the
+     compositor thread uses this.  */
+  int overlay_start, overlay_end;
 
 #ifdef HAVE_PGTK
   struct wl_callback *callback;
@@ -257,6 +302,11 @@ struct gl_frame
 #else
   /* Whether another client has destroyed the window.  */
   bool destroyed;
+
+  /* Whether the frame is a child frame that was hidden and not drawn
+     since it was shown again.  The Expose event of its window must not
+     show the old contents.  */
+  bool hidden;
 #endif
 };
 
@@ -1044,12 +1094,13 @@ gl_image_texture (struct image *img, int scale)
    and what follows here.  Take it for a short time only.  gl_frame_done
    is called with it held.  */
 
-/* Signaled when the thread is done with the render target of
-   gl_comp_frame, and when it is done with that frame.  */
+/* Signaled when the thread is done with the render targets that
+   gl_comp_frame shows, and when it is done with that frame.  */
 static pthread_cond_t gl_comp_cond;
 
 /* The frame that is being presented, or NULL, and whether its render
-   target is being copied.  */
+   target and those of the child frames in its surface are being
+   copied.  */
 static struct gl_frame *gl_comp_frame;
 static bool gl_comp_copying;
 
@@ -1111,6 +1162,15 @@ gl_comp_wait_until (double end)
   return pthread_cond_timedwait (&gl_comp_cond, &gfx_comp_mutex, &ts) == 0;
 }
 
+/* Wait until the render target of G is not being copied.  The lock is
+   held.  */
+static void
+gl_comp_wait_copied (struct gl_frame *g)
+{
+  while (gl_comp_copying && g->root && gl_comp_frame == g->root)
+    pthread_cond_wait (&gl_comp_cond, &gfx_comp_mutex);
+}
+
 /* Wait up to SECS seconds until the compositor thread has shown what it
    was asked to show of G.  */
 static void
@@ -1125,15 +1185,36 @@ gl_wait_presented (struct gl_frame *g, double secs)
 
 /* What follows runs in the compositor thread.  */
 
+/* Return whether a present of G would differ from the last one.  */
+static bool
+gl_comp_changed_p (struct gl_frame *g)
+{
+  for (; g; g = g->place.above)
+    if (gfx_comp_changed_p (&g->comp))
+      return true;
+  return false;
+}
+
+/* Return whether G or a child frame that it shows has an open cycle or is
+   held, so that G cannot be presented now.  */
+static bool
+gl_comp_blocked_p (struct gl_frame *g)
+{
+  for (; g; g = g->place.above)
+    if (g->in_cycle || g->comp.held > 0)
+      return true;
+  return false;
+}
+
 /* Return the time from which on G can be presented, or INFINITY until
    something happens to it.  */
 static double
 gl_comp_due (struct gl_frame *g, double now)
 {
-  if (!gfx_comp_changed_p (&g->comp) || g->surface == EGL_NO_SURFACE)
+  if (g->surface == EGL_NO_SURFACE || !gl_comp_changed_p (g))
     return INFINITY;
 #ifndef HAVE_PGTK
-  if (g->destroyed)
+  if (g->destroyed || g->hidden)
     return INFINITY;
 #endif
   if (g->pending)
@@ -1146,9 +1227,14 @@ gl_comp_due (struct gl_frame *g, double now)
       if (now < g->presented + timeout)
 	return g->presented + timeout;
     }
-  double due = g->in_cycle ? INFINITY : gfx_comp_due (&g->comp);
-  if (due > now && (g->in_cycle || g->comp.held > 0))
-    g->awaited = true;
+  double due = 0;
+  for (struct gl_frame *l = g; l; l = l->place.above)
+    {
+      double t = l->in_cycle ? INFINITY : gfx_comp_due (&l->comp);
+      if (t > now && (l->in_cycle || l->comp.held > 0))
+	l->awaited = true;
+      due = fmax (due, t);
+    }
   return due;
 }
 
@@ -1246,7 +1332,7 @@ gl_comp_sleep (double secs)
      this thread is needed, or it would wake up for all input.  */
   bool read_p = false;
   for (struct gl_frame *g = gl_frames; g; g = g->next)
-    read_p |= gfx_comp_changed_p (&g->comp) && g->pending;
+    read_p |= g->pending && gl_comp_changed_p (g);
   if (read_p && wl_display_get_error (gl_wl_display) == 0)
     {
       if (wl_display_prepare_read_queue (gl_wl_display, gl_queue) != 0)
@@ -1297,7 +1383,7 @@ gl_comp_lost (gpointer data)
 }
 
 /* A corner of a triangle of an overlay, in device pixels from the top left
-   corner of the window.  */
+   corner of the frame.  */
 struct gl_overlay_vertex
 {
   GLfloat x, y;
@@ -1305,7 +1391,12 @@ struct gl_overlay_vertex
   GLuint kind;			/* enum gfx_quad_kind */
 };
 
-/* The overlays of the present that is being made.  */
+/* The kind of the quad for the render target of a child frame, besides
+   those of enum gfx_quad_kind.  */
+enum { GL_QUAD_FRAME = GFX_QUAD_TARGET + 1 };
+
+/* The overlays of the present that is being made, one frame after the
+   other.  Those of a child frame begin with its GL_QUAD_FRAME.  */
 enum { GL_MAX_OVERLAY_VERTICES = 6 * 4096 };
 static struct gl_overlay_vertex gl_overlays[GL_MAX_OVERLAY_VERTICES];
 static int gl_overlay_count;
@@ -1316,6 +1407,12 @@ gl_add_overlay (void *data, const struct gfx_quad *quad)
 {
   static const int corners[6] = { 0, 1, 2, 0, 2, 3 };
   struct gl_frame *g = data;
+  if (quad->kind == GFX_QUAD_SNAPSHOT && g->appears)
+    {
+      for (int i = 0; i < 6; i++)
+	gl_overlays[g->overlay_start + i].color[3] = 1 - quad->a;
+      return;
+    }
   if (gl_overlay_count + 6 > GL_MAX_OVERLAY_VERTICES)
     return;
   for (int i = 0; i < 6; i++)
@@ -1334,27 +1431,31 @@ layout (location = 0) in vec2 position;\n\
 layout (location = 1) in vec4 color;\n\
 layout (location = 2) in uint kind;\n\
 uniform highp vec2 window_size;\n\
+uniform highp ivec2 origin;\n\
 flat out mediump vec4 quad_color;\n\
 flat out lowp uint quad_kind;\n\
 void main ()\n\
 {\n\
   quad_color = color;\n\
   quad_kind = kind;\n\
-  vec2 pos = position / window_size * 2.0 - 1.0;\n\
+  vec2 pos = (position + vec2 (origin)) / window_size * 2.0 - 1.0;\n\
   gl_Position = vec4 (pos.x, - pos.y, 0.0, 1.0);\n\
 }\n";
 
-/* The textures cover the window from its top left corner on.  */
+/* The top left corner of the textures and of the frame is at ORIGIN in the
+   window.  */
 static const char gl_overlay_fragment_shader[] = "#version 300 es\n\
 flat in mediump vec4 quad_color;\n\
 flat in lowp uint quad_kind;\n\
 uniform highp vec2 window_size;\n\
+uniform highp ivec2 origin;\n\
 uniform mediump sampler2D snapshot;\n\
 uniform mediump sampler2D target;\n\
 layout (location = 0) out mediump vec4 result;\n\
 void main ()\n\
 {\n\
-  highp ivec2 texel = ivec2 (gl_FragCoord.x, window_size.y - gl_FragCoord.y);\n\
+  highp ivec2 texel\n\
+    = ivec2 (gl_FragCoord.x, window_size.y - gl_FragCoord.y) - origin;\n\
   if (quad_kind == 0u)\n\
     result = quad_color;\n\
   else if (quad_kind == 1u)\n\
@@ -1365,7 +1466,7 @@ void main ()\n\
 
 /* Only the compositor thread uses this program.  */
 static GLuint gl_overlay_program;
-static GLint gl_window_size;
+static GLint gl_window_size, gl_origin;
 
 /* Set up the context of the compositor thread to draw the overlays.  */
 static void
@@ -1373,6 +1474,7 @@ gl_prepare_overlays (void)
 {
   glUseProgram (gl_overlay_program);
   gl_window_size = glGetUniformLocation (gl_overlay_program, "window_size");
+  gl_origin = glGetUniformLocation (gl_overlay_program, "origin");
   glUniform1i (glGetUniformLocation (gl_overlay_program, "snapshot"), 0);
   glUniform1i (glGetUniformLocation (gl_overlay_program, "target"), 1);
 
@@ -1395,22 +1497,34 @@ gl_prepare_overlays (void)
   glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
 
-/* Draw the overlays of G to its surface, which is WIDTH x HEIGHT
+/* Draw gl_overlays to the surface of G, which is WIDTH x HEIGHT
    pixels.  */
 static void
 gl_draw_overlays (struct gl_frame *g, int width, int height)
 {
   glViewport (0, 0, width, height);
   glUniform2f (gl_window_size, width, height);
-  /* Binding the textures is what makes the drawing of the other context
-     visible in this one.  */
-  glActiveTexture (GL_TEXTURE0);
-  glBindTexture (GL_TEXTURE_2D, g->snapshot);
-  glActiveTexture (GL_TEXTURE1);
-  glBindTexture (GL_TEXTURE_2D, g->texture);
   glBufferData (GL_ARRAY_BUFFER, gl_overlay_count * sizeof *gl_overlays,
 		gl_overlays, GL_STREAM_DRAW);
-  glDrawArrays (GL_TRIANGLES, 0, gl_overlay_count);
+  for (struct gl_frame *l = g; l; l = l->place.above)
+    {
+      if (l != g)
+	{
+	  struct gl_box v = l->place.visible;
+	  glEnable (GL_SCISSOR_TEST);
+	  glScissor (v.x0, height - v.y1, v.x1 - v.x0, v.y1 - v.y0);
+	}
+      glUniform2i (gl_origin, l->place.x, l->place.y);
+      /* Binding the textures is what makes the drawing of the other
+	 context visible in this one.  */
+      glActiveTexture (GL_TEXTURE0);
+      glBindTexture (GL_TEXTURE_2D, l->snapshot);
+      glActiveTexture (GL_TEXTURE1);
+      glBindTexture (GL_TEXTURE_2D, l->texture);
+      glDrawArrays (GL_TRIANGLES, l->overlay_start,
+		    l->overlay_end - l->overlay_start);
+    }
+  glDisable (GL_SCISSOR_TEST);
   /* A texture that the other context deletes stays as long as it is
      bound here.  */
   glBindTexture (GL_TEXTURE_2D, 0);
@@ -1420,7 +1534,7 @@ gl_draw_overlays (struct gl_frame *g, int width, int height)
 
 /* Copy the render target of G to its surface, which is current, with the
    framebuffer object FBO, clear the rest with BACKGROUND, and draw the
-   overlays.  */
+   overlays and the child frames.  */
 static void
 gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
 {
@@ -1455,31 +1569,52 @@ gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
     gl_draw_overlays (g, window_width, window_height);
 }
 
-/* Advance the effects of G, and show its render target with the overlays
-   in its window.  The lock is held, but not all the time.  */
+/* Return the earlier one of the times A and B, which are 0 if there is
+   none.  */
+static double
+gl_earlier (double a, double b)
+{
+  return a > 0 && b > 0 ? min (a, b) : max (a, b);
+}
+
+/* Advance the effects of G and of the child frames that it shows, and show
+   the render targets with the overlays in the window of G.  The lock is
+   held, but not all the time.  */
 static void
 gl_comp_present (struct gl_frame *g, GLuint fbo)
 {
-  GLsync drawn = g->drawn, copied = NULL;
   GLubyte background[4];
   memcpy (background, g->background, sizeof background);
 #ifndef HAVE_PGTK
   if (g->pending)
     gl_unreported = true;
 #endif
-  g->drawn = NULL;
-  g->awaited = false;
 
   double now = gl_now ();
-  unsigned reasons = gfx_comp_step (&g->comp, now);
+  struct gfx_latency_sample sample = { .queued = now };
   gl_overlay_count = 0;
-  gfx_comp_draw (&g->comp, now, gl_add_overlay, g);
+  for (struct gl_frame *l = g; l; l = l->place.above)
+    {
+      sample.reasons |= gfx_comp_step (&l->comp, now);
+      l->overlay_start = gl_overlay_count;
+      if (l != g)
+	{
+	  float width = (float) l->width / l->scale;
+	  float height = (float) l->height / l->scale;
+	  gl_add_overlay (l, &(struct gfx_quad)
+			  { .kind = GL_QUAD_FRAME, .a = 1,
+			    .x = { 0, width, width, 0 },
+			    .y = { 0, 0, height, height } });
+	}
+      gfx_comp_draw (&l->comp, now, gl_add_overlay, l);
+      l->overlay_end = gl_overlay_count;
+      sample.input = gl_earlier (sample.input, l->comp.scene.latency_input);
+      sample.draw = gl_earlier (sample.draw, l->comp.scene.latency_draw);
+      gfx_comp_presented (&l->comp, now);
+      l->awaited = false;
+    }
   if (gfx_latency_on_p ())
-    gfx_latency_record (&(struct gfx_latency_sample)
-			{ .input = g->comp.scene.latency_input,
-			  .draw = g->comp.scene.latency_draw,
-			  .queued = now, .reasons = reasons });
-  gfx_comp_presented (&g->comp, now);
+    gfx_latency_record (&sample);
 
   gl_comp_frame = g;
   gl_comp_copying = true;
@@ -1493,17 +1628,21 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 			       gl_comp_context);
   if (shown)
     {
-      if (drawn)
-	glWaitSync (drawn, 0, GL_TIMEOUT_IGNORED);
+      for (struct gl_frame *l = g; l; l = l->place.above)
+	if (l->drawn)
+	  glWaitSync (l->drawn, 0, GL_TIMEOUT_IGNORED);
       gl_comp_copy (g, fbo, background);
-      copied = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-      glFlush ();
     }
-  glDeleteSync (drawn);
+  for (struct gl_frame *l = g; l; l = l->place.above)
+    {
+      glDeleteSync (l->drawn);
+      l->drawn = NULL;
+      glDeleteSync (l->copied);
+      l->copied = shown ? glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : NULL;
+    }
+  glFlush ();
 
   gfx_comp_lock ();
-  glDeleteSync (g->copied);
-  g->copied = copied;
   gl_comp_copying = false;
   pthread_cond_broadcast (&gl_comp_cond);
   gfx_comp_unlock ();
@@ -1728,7 +1867,114 @@ gl_set_surface (struct gl_frame *g, EGLSurface surface)
   return surface != EGL_NO_SURFACE;
 }
 
+/* Take G and the frames above it from their list.  The lock is held, and
+   none of them is being copied.  */
+static void
+gl_clear_places (struct gl_frame *g)
+{
+  while (g)
+    {
+      struct gl_frame *above = g->place.above;
+      g->root = g->place.above = NULL;
+      g = above;
+    }
+}
+
+/* Show nothing of G in the surface of another frame, and no child frame
+   in that of G.  */
+static void
+gl_unlink_frame (struct gl_frame *g)
+{
+  gfx_comp_lock ();
+  gl_comp_wait_copied (g);
+  struct gl_frame *root = g->root;
+  if (root && root != g)
+    {
+      struct gl_frame *below = root;
+      while (below->place.above != g)
+	below = below->place.above;
+      below->place.above = g->place.above;
+      g->root = g->place.above = NULL;
+      root->comp.dirty = true;
+      gl_comp_wake ();
+    }
+  else
+    gl_clear_places (g);
+  gfx_comp_unlock ();
+}
+
 #ifdef HAVE_PGTK
+
+/* Find the child frames in the window of G, whose place is NEW_PLACE, and
+   those in theirs.  Append them to the list that ends with BELOW, the
+   lowest one first, and return the new end of the list.  */
+static struct gl_frame *
+gl_stack_children (struct gl_frame *g, struct gl_frame *below)
+{
+  below->new_place.above = NULL;
+  GdkWindow *window = gtk_widget_get_window (FRAME_GTK_WIDGET (g->f));
+  if (!window)
+    return below;
+  /* GDK has the topmost window first.  */
+  for (GList *w = g_list_last (gdk_window_peek_children (window)); w;
+       w = w->prev)
+    {
+      struct gl_frame *c = gl_frames;
+      while (c && !(c->fresh && (gtk_widget_get_window (FRAME_GTK_WIDGET (c->f))
+				 == w->data)))
+	c = c->next;
+      if (!c)
+	continue;
+      /* GTK moves the widget to X and Y when it draws next.  */
+      int x, y;
+      GtkWidget *widget = FRAME_GTK_WIDGET (c->f);
+      GtkContainer *fixed = GTK_CONTAINER (gtk_widget_get_parent (widget));
+      gtk_container_child_get (fixed, widget, "x", &x, "y", &y, NULL);
+      struct gl_place *p = &c->new_place, *in = &g->new_place;
+      p->x = in->x + x * g->scale;
+      p->y = in->y + y * g->scale;
+      p->visible.x0 = max (p->x, in->visible.x0);
+      p->visible.y0 = max (p->y, in->visible.y0);
+      p->visible.x1 = max (p->visible.x0, min (p->x + c->width,
+					       in->visible.x1));
+      p->visible.y1 = max (p->visible.y0, min (p->y + c->height,
+					       in->visible.y1));
+      below->new_place.above = c;
+      below = gl_stack_children (c, c);
+    }
+  return below;
+}
+
+/* Find out where the child frames are in the picture of the toplevel
+   frame of F, and have it shown if that has changed.  */
+static void
+gl_update_places (struct frame *f)
+{
+  struct gl_frame *root = gl_frame (root_frame (f));
+  if (!root)
+    return;
+  root->new_place = (struct gl_place)
+    { .visible = { 0, 0, root->width, root->height } };
+  gl_stack_children (root, root);
+
+  struct gl_frame *l = root;
+  while (l && memcmp (&l->place, &l->new_place, sizeof l->place) == 0)
+    l = l->place.above;
+  if (!l)
+    return;
+
+  gfx_comp_lock ();
+  gl_comp_wait_copied (root);
+  gl_clear_places (root);
+  for (l = root; l; l = l->place.above)
+    {
+      l->root = root;
+      l->place = l->new_place;
+    }
+  root->comp.dirty = true;
+  gl_comp_wake ();
+  gfx_comp_unlock ();
+}
 
 /* Return the toplevel GDK window of the frame of G, which the Wayland
    surface belongs to, and store the position of the frame in it.  */
@@ -1748,10 +1994,10 @@ gl_toplevel_window (struct gl_frame *g, int *x, int *y)
   return window;
 }
 
-/* Prepare the EGL surface of G for its render target.  Return false if
-   the frame has no window to show it in.  */
+/* Prepare the EGL surface of G, a toplevel frame, for its render target.
+   Return false if the frame has no window to show it in.  */
 static bool
-gl_prepare_surface (struct gl_frame *g)
+gl_prepare_toplevel_surface (struct gl_frame *g)
 {
   int x, y;
   GdkWindow *window = gl_toplevel_window (g, &x, &y);
@@ -1797,6 +2043,22 @@ gl_prepare_surface (struct gl_frame *g)
   return true;
 }
 
+/* Prepare the surface that shows G.  Return false if there is none.  */
+static bool
+gl_prepare_surface (struct gl_frame *g)
+{
+  GtkWidget *widget = FRAME_GTK_WIDGET (g->f);
+  bool shown = g->root != NULL;
+  if (!FRAME_PARENT_FRAME (g->f) && !gl_prepare_toplevel_surface (g))
+    return false;
+  g->fresh = gtk_widget_get_mapped (widget);
+  gl_update_places (g->f);
+  /* What GTK has drawn there may cover the frame.  */
+  if (!shown && g->root)
+    gtk_widget_queue_draw (widget);
+  return g->root != NULL;
+}
+
 /* Paint the widget of F on CR if F draws with OpenGL: transparent where
    the subsurface shows the frame, and with the frame's background
    elsewhere.  Return whether that was done.  GTK can ask for this in
@@ -1807,6 +2069,19 @@ gl_paint_widget (struct frame *f, cairo_t *cr)
   struct gl_frame *g = gl_frame (f);
   if (!g || !g->texture)
     return false;
+  /* GTK also draws after it has moved or raised a child frame.  */
+  gl_update_places (f);
+  if (FRAME_PARENT_FRAME (f))
+    {
+      if (g->root)
+	{
+	  cairo_save (cr);
+	  cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
+	  cairo_paint (cr);
+	  cairo_restore (cr);
+	}
+      return true;
+    }
   if (g->surface == EGL_NO_SURFACE && !g->in_cycle)
     {
       gfx_drv->present (f);
@@ -1833,7 +2108,11 @@ gl_paint_widget (struct frame *f, cairo_t *cr)
 static void
 gl_widget_unmapped (GtkWidget *widget, gpointer data)
 {
-  gl_destroy_surface (data);
+  struct gl_frame *g = data;
+  g->fresh = false;
+  gl_update_places (g->f);
+  if (!FRAME_PARENT_FRAME (g->f))
+    gl_destroy_surface (g);
 }
 
 /* A compositor need not show the subsurface where the surface above it
@@ -1916,11 +2195,19 @@ gl_publish (struct gl_frame *g)
   g->comp.next.height = FRAME_PIXEL_HEIGHT (g->f);
   gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), g->background);
   /* If this is false, the thread is waiting until it can present.  */
-  if (!gfx_comp_changed_p (&g->comp) || !g->pending || g->awaited)
+  if (!gl_comp_changed_p (g->root) || !g->root->pending || g->awaited)
     gl_comp_wake ();
   g->comp.requested |= !g->needs_present;
   gfx_comp_publish (&g->comp, g->f);
   g->needs_present = false;
+#ifndef HAVE_PGTK
+  /* Redisplay can draw a frame once more after it was hidden.  */
+  if (g->hidden && FRAME_VISIBLE_P (g->f))
+    {
+      g->hidden = false;
+      gl_comp_wake ();
+    }
+#endif
 }
 
 /* Show the render target of G and its overlays as they are now.  */
@@ -2276,6 +2563,18 @@ gl_renderer_name (void)
   return gl_available_p () ? gl_renderer : NULL;
 }
 
+#ifndef HAVE_PGTK
+/* Let the X server not fill the window of the child frame DATA when it is
+   shown.  That would be visible until the first present.  */
+static void
+gl_clear_background (GtkWidget *widget, gpointer data)
+{
+  struct gl_frame *g = data;
+  if (FRAME_PARENT_FRAME (g->f) && gtk_widget_get_window (widget))
+    gdk_window_set_background_pattern (gtk_widget_get_window (widget), NULL);
+}
+#endif
+
 #ifdef HAVE_PGTK
 /* The next cycle gives the frame a render target of the new scale, which
    starts empty.  */
@@ -2357,8 +2656,7 @@ gl_claim_target (struct gl_frame *g)
 {
   gfx_comp_lock ();
   g->in_cycle = true;
-  while (gl_comp_frame == g && gl_comp_copying)
-    pthread_cond_wait (&gl_comp_cond, &gfx_comp_mutex);
+  gl_comp_wait_copied (g);
   GLsync copied = g->copied;
   g->copied = NULL;
   gfx_comp_unlock ();
@@ -2379,6 +2677,40 @@ gl_release_target (struct gl_frame *g, GLsync drawn)
   g->in_cycle = false;
 }
 
+/* Let the child frame of G, of which a cycle is open, fade in.  On
+   X11, where the parent frame is not visible through a translucent child
+   frame, a snapshot of it fades out.  */
+static void
+gl_start_fade_in (struct gl_frame *g)
+{
+#ifdef HAVE_PGTK
+  g->appears = true;
+#else
+  struct frame *f = g->f, *parent = FRAME_PARENT_FRAME (f);
+  struct gl_frame *p = parent ? gl_frame (parent) : NULL;
+  if (!p || !p->texture)
+    return;
+  /* The snapshot would not have another child frame below F.  */
+  for (struct gl_frame *l = gl_frames; l; l = l->next)
+    if (l != g && FRAME_PARENT_FRAME (l->f) == parent
+	&& FRAME_VISIBLE_P (l->f)
+	&& f->left_pos < l->f->left_pos + FRAME_PIXEL_WIDTH (l->f)
+	&& l->f->left_pos < f->left_pos + FRAME_PIXEL_WIDTH (f)
+	&& f->top_pos < l->f->top_pos + FRAME_PIXEL_HEIGHT (l->f)
+	&& l->f->top_pos < f->top_pos + FRAME_PIXEL_HEIGHT (f))
+      return;
+  if (!g->snapshot)
+    g->snapshot = gl_new_texture (GL_RGBA8, g->width, g->height);
+  glActiveTexture (GL_TEXTURE0 + GL_UNIT_UPLOAD);
+  glBindTexture (GL_TEXTURE_2D, g->snapshot);
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, p->fbo);
+  glCopyTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, f->left_pos * g->scale,
+		       f->top_pos * g->scale, g->width, g->height);
+#endif
+  g->comp.next.fade_start = gl_now ();
+  g->comp.next.fade_duration = gfx_settings.child_fade;
+}
+
 /* Close the cycle of G, if one is open, and return to the one around
    it.  PRESENT_P means that the drawing is to be shown now.  */
 static void
@@ -2388,6 +2720,11 @@ gl_close_cycle (struct gl_frame *g, bool present_p)
     return;
   if (gl_cycle_frame == g)
     gl_flush ();
+  if (g->fade_in && !gfx_blank_p (g->f) && !FRAME_GARBAGED_P (g->f))
+    {
+      g->fade_in = false;
+      gl_start_fade_in (g);
+    }
   if (!gl_past_cycle)
     {
       gl_past_cycle = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -2420,15 +2757,19 @@ gl_close_cycle (struct gl_frame *g, bool present_p)
 static void
 gl_free_frame (struct gl_frame *g)
 {
+  g->fade_in = false;
   gl_close_cycle (g, false);
   if (g->present_source)
     g_source_remove (g->present_source);
   gl_destroy_surface (g);
+  gl_unlink_frame (g);
 #ifdef HAVE_PGTK
   if (g->shown_source)
     g_source_remove (g->shown_source);
   g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->unmap_handler);
   g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->scale_handler);
+#else
+  g_signal_handler_disconnect (FRAME_GTK_WIDGET (g->f), g->style_handler);
 #endif
   if (g->texture && gl_enter ())
     {
@@ -2481,7 +2822,7 @@ gl_drv_begin_frame (struct frame *f)
   gfx_comp_lock ();
   /* When one cycle follows the other, the compositor thread would hardly
      get the render target otherwise.  */
-  if (g->awaited && !g->comp.held)
+  if (g->awaited && g->root && !gl_comp_blocked_p (g->root))
     for (double end = gl_now () + 0.005;
 	 g->awaited && gl_comp_wait_until (end); )
       ;
@@ -2961,6 +3302,7 @@ gl_drv_take_snapshot (struct frame *f)
   if (!g->texture || g->in_cycle || !gl_enter ())
     return false;
   gl_claim_target (g);
+  g->appears = false;
   if (!g->snapshot)
     g->snapshot = gl_new_texture (GL_RGBA8, g->width, g->height);
   glActiveTexture (GL_TEXTURE0 + GL_UNIT_UPLOAD);
@@ -3024,6 +3366,34 @@ gl_delete_frame (struct frame *f)
 {
   gl_disable_frame (f);
   gl_orig_delete_frame_hook (f);
+}
+
+static void (*gl_orig_frame_visible_hook) (struct frame *, bool);
+
+/* Show or hide F.  A child frame draws like its parent frame.  */
+static void
+gl_frame_visible (struct frame *f, bool visible)
+{
+  struct frame *parent = FRAME_PARENT_FRAME (f);
+#ifndef HAVE_PGTK
+  struct gl_frame *g = gl_frame (f);
+  if (parent && !visible && g)
+    {
+      gfx_comp_lock ();
+      g->hidden = true;
+      g->awaited = false;
+      gfx_comp_unlock ();
+    }
+#endif
+  if (visible && parent && gl_frame (parent) && gl_enable_frame (f)
+      && !FRAME_VISIBLE_P (f))
+    {
+      gl_frame (f)->fade_in = gfx_settings.child_fade > 0;
+#ifndef HAVE_PGTK
+      gl_clear_background (FRAME_GTK_WIDGET (f), gl_frame (f));
+#endif
+    }
+  gl_orig_frame_visible_hook (f, visible);
 }
 
 static void
@@ -3120,6 +3490,8 @@ gl_patch_terminal (struct frame *f)
 
   gl_orig_delete_frame_hook = t->delete_frame_hook;
   t->delete_frame_hook = gl_delete_frame;
+  gl_orig_frame_visible_hook = t->frame_visible_invisible_hook;
+  t->frame_visible_invisible_hook = gl_frame_visible;
 }
 
 
@@ -3139,6 +3511,12 @@ gl_enable_frame (struct frame *f)
   g->f = f;
   g->scale = 1;
   g->surface = EGL_NO_SURFACE;
+#ifdef HAVE_PGTK
+  bool toplevel = !FRAME_PARENT_FRAME (f);
+#else
+  bool toplevel = true;
+#endif
+  g->root = toplevel ? g : NULL;
   gfx_comp_lock ();
   g->next = gl_frames;
   gl_frames = g;
@@ -3146,13 +3524,20 @@ gl_enable_frame (struct frame *f)
   gfx_drv = &gl_driver;
   gl_patch_terminal (f);
 #ifdef HAVE_PGTK
-  gl_prepare_toplevel (FRAME_GTK_OUTER_WIDGET (f));
+  if (toplevel)
+    gl_prepare_toplevel (FRAME_GTK_OUTER_WIDGET (f));
   GtkWidget *widget = FRAME_GTK_WIDGET (f);
   g->unmap_handler = g_signal_connect (widget, "unmap",
 				       G_CALLBACK (gl_widget_unmapped), g);
   g->scale = gtk_widget_get_scale_factor (widget);
   g->scale_handler = g_signal_connect (widget, "notify::scale-factor",
 				       G_CALLBACK (gl_scale_changed), g);
+#else
+  /* GTK sets the background after a change of the style.  */
+  g->style_handler = g_signal_connect_after (FRAME_GTK_WIDGET (f),
+					     "style-updated",
+					     G_CALLBACK (gl_clear_background),
+					     g);
 #endif
   gl_enter ();
   gfx_warm_glyph_cache (f);
@@ -3172,6 +3557,17 @@ gl_disable_frame (struct frame *f)
       block_input ();
       gl_free_frame (g);
       SET_FRAME_GARBAGED (f);
+#ifdef HAVE_PGTK
+      /* Its surface showed its child frames.  */
+      for (g = gl_frames; g; )
+	if (FRAME_PARENT_FRAME (g->f) == f)
+	  {
+	    gl_disable_frame (g->f);
+	    g = gl_frames;
+	  }
+	else
+	  g = g->next;
+#endif
       unblock_input ();
     }
 }
@@ -3239,7 +3635,11 @@ void
 gl_expose_frame (struct frame *f)
 {
   struct gl_frame *g = gl_frame (f);
-  if (g->surface == EGL_NO_SURFACE && !g->in_cycle && !FRAME_GARBAGED_P (f))
+  bool shown = g->surface != EGL_NO_SURFACE;
+#ifndef HAVE_PGTK
+  shown &= !g->hidden;
+#endif
+  if (!shown && !g->in_cycle && !FRAME_GARBAGED_P (f))
     gl_drv_present (f);
 }
 
