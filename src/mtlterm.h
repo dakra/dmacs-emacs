@@ -75,6 +75,10 @@ typedef struct gfx_glyph MtlGlyphCacheEntry;
 /* Whether playback is running, so that new frames are to be expected.
    The main thread sets it, the compositor thread reads it.  */
 @property (atomic, assign) BOOL                         playing;
+/* Maps a point of the video as it is to be shown to the point of its
+   pictures that belongs there, both in the unit square.  All zero while
+   that is not known.  A thread of AVFoundation sets it.  */
+@property (atomic, assign) CGAffineTransform            orientation;
 /* NSNotificationCenter token of the end-of-item observer (retained; this
    file is compiled without ARC, so raw ivar assignments would not
    retain).  Its block retains the player until -shutdown removes it.  */
