@@ -225,12 +225,15 @@ type specifier when available."
                 ;; But don't do it for other operations, like `test-completion'
                 ;; (bug#80873).
                 (memq action '(nil t))
-                (mapcar #'intern (all-completions string
-                                                  definition-prefixes)))))
+                (let ((table (make-hash-table :test #'eq)))
+                  (dolist (prefix (all-completions string definition-prefixes)
+                                  table)
+                    (puthash (intern prefix) t table))))))
       (complete-with-action action obarray string
                             (if pred (lambda (sym)
                                        (or (funcall pred sym)
-                                           (memq sym prefix-completions))))))))
+                                           (and prefix-completions
+                                                (gethash sym prefix-completions)))))))))
 
 (defvar describe-function-orig-buffer nil
   "Buffer that was current when `describe-function' was invoked.
