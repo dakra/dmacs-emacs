@@ -49,6 +49,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 #include "termchar.h"
 #include "blockinput.h"
 #include TERM_HEADER
+#include "gfxcomp.h"
 #include "gfxdrv.h"
 
 /* The active driver, registered by the platform backend before any policy
@@ -1635,6 +1636,11 @@ gfx_update_end (struct frame *f)
 
   MOUSE_HL_INFO (f)->mouse_face_defer = false;
 
+  /* Echo area updates also run outside of redisplay, where the selected
+     window can be a temporary one.  */
+  if (redisplaying_p)
+    gfx_update_window_marks (f, false);
+
   /* A cycle that only cleared the garbaged frame (no content drawn)
      commits to the render target but defers the present: presenting it
      would flash a blank frame for the tens of ms the follow-up cycle
@@ -1785,14 +1791,14 @@ gfx_after_update_window_line (struct window *w, struct glyph_row *desired_row)
    Cursor.
    ----------------------------------------------------------------------- */
 
-/* Hide the animated cursor if it is the one of W.  The driver tracks one
-   cursor per frame, that of the frame's selected window.  */
+/* Hide the animated cursor if it is the one of W.  A frame has one, that
+   of its selected window.  */
 static void
 gfx_hide_animated_cursor (struct window *w)
 {
   struct frame *f = WINDOW_XFRAME (w);
-  if (w == XWINDOW (f->selected_window) && gfx_drv->note_cursor)
-    gfx_drv->note_cursor (f, 0, 0, 0, 0, 0);
+  if (w == XWINDOW (f->selected_window))
+    gfx_note_cursor (f, 0, 0, 0, 0, 0);
 }
 
 void
@@ -1905,14 +1911,11 @@ gfx_draw_window_cursor (struct window *w,
   bool immediate = !gfx_drv->in_cycle (f);
   if (immediate) gfx_begin_frame (f);
 
-  /* Let the driver know where the cursor landed (cursor animations).
-     The animator tracks one cursor per frame, so only the selected
-     window's cursor feeds it.  When it reports that an animated overlay
-     will draw the cursor, skip the static one here to avoid a double
-     cursor.  */
-  bool animated = w == XWINDOW (f->selected_window)
-                  && gfx_drv->note_cursor
-                  && gfx_drv->note_cursor (f, fx, fy, cwidth, h, cc);
+  /* The cursor effects follow one cursor per frame, that of the selected
+     window.  When an animated overlay draws it, skip the static one here
+     to avoid a double cursor.  */
+  bool animated = (w == XWINDOW (f->selected_window)
+                   && gfx_note_cursor (f, fx, fy, cwidth, h, cc));
 
   if (!animated)
     switch (cursor_type)

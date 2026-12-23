@@ -41,6 +41,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #ifdef HAVE_MTL
 /* mtlterm.h uses Objective-C imports; only declare what emacs.c needs. */
 extern void syms_of_mtlfns (void);
+extern void syms_of_gfxfns (void);
 #endif
 
 #ifdef HAVE_GFX_GL
@@ -2427,6 +2428,7 @@ android_emacs_init (int argc, char **argv, char *dump_file)
 #endif /* HAVE_NS */
 #ifdef HAVE_MTL
       syms_of_mtlfns ();
+      syms_of_gfxfns ();
 #endif /* HAVE_MTL */
 #ifdef HAVE_GFX_GL
       syms_of_glfns ();
