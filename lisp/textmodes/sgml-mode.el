@@ -1662,11 +1662,14 @@ LCON is the lexical context, if any."
 
   (pcase-exhaustive (car lcon)
 
-    ((or (guard (let ((case-fold-search t))
-              (cl-find (concat "\\`" (regexp-opt sgml-whitespace-sensitive-tags) "\\'")
-                       (save-excursion (sgml-get-context))
-                       :test #'string-match-p
-                       :key #'sgml-tag-name)))
+    ((or (guard (and sgml-whitespace-sensitive-tags
+                     (let ((case-fold-search t))
+                       (cl-find (concat "\\`"
+                                        (regexp-opt sgml-whitespace-sensitive-tags)
+                                        "\\'")
+                                (save-excursion (sgml-get-context))
+                                :test #'string-match-p
+                                :key #'sgml-tag-name))))
          ;; We don't know how to indent it.  Let's be honest about it.
          'pi 'cdata)
      nil)
