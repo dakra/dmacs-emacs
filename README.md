@@ -437,6 +437,10 @@ In order, oldest first:
   what Emacs has drawn to the window, at most once per refresh of the
   display.  Emacs does not wait for the window system, and a key costs
   less time.
+- **Share the effects of the GPU display backend between the drivers**:
+  the cursor effects, the border, dimming and flash of the selected
+  window, the cross-fade and the latency log are in files of their own,
+  without calls to Metal, so that the OpenGL driver can get them.
 
 ## Building on macOS
 

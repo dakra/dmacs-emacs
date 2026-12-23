@@ -45,17 +45,17 @@
 
 ;;; Code:
 
-;; Primitives implemented in C (src/mtlfns.m, and the basic ones also in
-;; src/glfns.c); declared here so the byte compiler knows their arity when
-;; this file is built without the backend.
+;; Primitives implemented in C (src/gfxfns.c and src/mtlfns.m, and the
+;; basic ones also in src/glfns.c); declared here so the byte compiler
+;; knows their arity when this file is built without the backend.
 (declare-function gpu-backend-p "mtlfns.m" ())
 (declare-function gpu-frame-enabled-p "mtlfns.m" (&optional frame))
 (declare-function gpu-device-name "mtlfns.m" ())
 (declare-function gpu-enable-for-frame "mtlfns.m" (frame))
-(declare-function gpu-cursor-mode "mtlfns.m" (mode))
-(declare-function gpu-trail-length "mtlfns.m" (length))
-(declare-function gpu-animations "mtlfns.m" (&optional enable))
-(declare-function gpu-animation-status "mtlfns.m" ())
+(declare-function gpu-cursor-mode "gfxfns.c" (mode))
+(declare-function gpu-trail-length "gfxfns.c" (length))
+(declare-function gpu-animations "gfxfns.c" (&optional enable))
+(declare-function gpu-animation-status "gfxfns.c" ())
 (declare-function gpu-draw-stats "mtlfns.m" ())
 
 (defgroup gpu nil
@@ -293,8 +293,8 @@ The window system still handles events, menus, and scroll bars."
 ;; ---------------------------------------------------------------------------
 ;; Latency log
 
-(declare-function gpu-latency-log "mtlfns.m" (enable))
-(declare-function gpu-latency-samples "mtlfns.m" ())
+(declare-function gpu-latency-log "gfxfns.c" (enable))
+(declare-function gpu-latency-samples "gfxfns.c" ())
 
 (defun gpu--latency-line (label seconds)
   "Return a line LABEL summarizing the durations SECONDS, or nil if none."
@@ -367,7 +367,7 @@ describes.  A present with several reasons counts for each."
 ;; ---------------------------------------------------------------------------
 ;; Selected-window border
 
-(declare-function gpu-selected-window-border "mtlfns.m" (frame width color))
+(declare-function gpu-selected-window-border "gfxfns.c" (frame width color))
 
 (defun gpu--set-window-border (symbol value)
   "Set SYMBOL to VALUE and update the selected-window border."
@@ -393,7 +393,7 @@ The value is either a color name or a face whose foreground is used."
   :set #'gpu--set-window-border
   :group 'gpu)
 
-(declare-function gpu-window-dim "mtlfns.m" (opacity &optional color))
+(declare-function gpu-window-dim "gfxfns.c" (opacity &optional color))
 
 (defun gpu--set-window-dim (symbol value)
   "Set SYMBOL to VALUE and update the dimming of the other windows."
@@ -430,7 +430,7 @@ gives an overlay of that color.  See `gpu-inactive-window-dim'."
       (gpu-window-dim gpu-inactive-window-dim
                       gpu-inactive-window-dim-color))))
 
-(declare-function gpu-window-flash "mtlfns.m" (seconds &optional opacity))
+(declare-function gpu-window-flash "gfxfns.c" (seconds &optional opacity))
 
 (defun gpu--set-window-flash (symbol value)
   "Set SYMBOL to VALUE and update the flash of the selected window."
@@ -466,7 +466,7 @@ A number between 0.0 and 1.0.  See `gpu-window-flash'."
     (with-demoted-errors "GPU window flash: %S"
       (gpu-window-flash gpu-window-flash gpu-window-flash-opacity))))
 
-(declare-function gpu-child-frame-fade "mtlfns.m" (seconds))
+(declare-function gpu-child-frame-fade "gfxfns.c" (seconds))
 
 (defun gpu--set-child-frame-fade (symbol value)
   "Set SYMBOL to VALUE and update the fade of child frames."
