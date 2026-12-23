@@ -38,9 +38,9 @@ extern const char *gl_renderer_name (void);
 extern bool gl_enable_frame (struct frame *);
 extern void gl_disable_frame (struct frame *);
 extern void gl_display_closed (Display_Info *);
+extern bool gl_comp_stop (double);
 extern cairo_surface_t *gl_capture_frame (struct frame *);
 extern struct gl_atlas_stats gl_get_atlas_stats (void);
-extern bool gl_comp_stop (double);
 
 /* For the window system code.  F draws with OpenGL, see
    gfx_frame_gpu_p.  */
