@@ -169,6 +169,11 @@ extern char etext;
 #include "comp.h"
 #include "thread.h"
 
+/* Bugs of this fork are not for the address in configure.ac, which is
+   that of the GNU project.  */
+#undef PACKAGE_BUGREPORT
+#define PACKAGE_BUGREPORT "https://github.com/dakra/emacs-dmacs/issues"
+
 static const char emacs_version[] = PACKAGE_VERSION;
 static const char emacs_copyright[] = COPYRIGHT;
 static const char emacs_bugreport[] = PACKAGE_BUGREPORT;
@@ -3629,7 +3634,9 @@ component .BUILD is present.  This is now stored separately in
   Vemacs_version = build_string (emacs_version);
 
   DEFVAR_LISP ("report-emacs-bug-address", Vreport_emacs_bug_address,
-	       doc: /* Address of mailing list for GNU Emacs bugs.  */);
+	       doc: /* Where to report bugs of this Emacs.
+This is the address of a mailing list, or the URL of the issues of a
+GitHub repository.  */);
   Vreport_emacs_bug_address = build_string (emacs_bugreport);
 
   DEFVAR_LISP ("dump-mode", Vdump_mode,

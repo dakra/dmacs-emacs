@@ -24,10 +24,11 @@
 
 ;;; Commentary:
 
-;; `M-x report-emacs-bug' starts an email note to the Emacs maintainers
-;; describing a problem.  You need to be able to send mail from Emacs
-;; to complete the process.  Alternatively, compose the bug report in
-;; Emacs then paste it into your normal mail client.
+;; `M-x report-emacs-bug' opens the page for a new issue in a web
+;; browser.  If `report-emacs-bug-address' is a mail address, it starts
+;; an email note instead.  You need to be able to send mail from Emacs
+;; to complete that.  Alternatively, compose the bug report in Emacs
+;; then paste it into your normal mail client.
 
 ;; `M-x submit-emacs-patch' can be used to send a patch to the Emacs
 ;; maintainers.
@@ -66,6 +67,8 @@
 (declare-function x-server-version "xfns.c" (&optional terminal))
 (declare-function message-sort-headers "message" ())
 (declare-function w32--os-description "w32-fns" ())
+(declare-function gpu-device-name nil ())
+(declare-function gpu-frame-enabled-p nil (&optional frame))
 (defvar message-strip-special-text-properties)
 
 (defun report-emacs-bug-can-use-osx-open ()
@@ -209,14 +212,39 @@ This requires either the macOS \"open\" command, or the freedesktop
 
 ;;;###autoload
 (defun report-emacs-bug (topic &optional _unused)
-  "Report a bug in GNU Emacs.
-Prompts for bug subject.  Leaves you in a mail buffer.
-
-Already submitted bugs can be found in the Emacs bug tracker:
-
-  https://debbugs.gnu.org/cgi/pkgreport.cgi?package=emacs;max-bugs=100;base-order=1;bug-rev=1"
+  "Report a bug in this Emacs to `report-emacs-bug-address'.
+Prompts for bug subject.  If the address is a URL, opens a page there on
+which you can describe and submit the bug.  Otherwise, leaves you in a
+mail buffer."
   (declare (advertised-calling-convention (topic) "24.5"))
   (interactive "sBug Subject: ")
+  (if (string-prefix-p "https:" report-emacs-bug-address)
+      (browse-url (format "%s/new?title=%s&body=%s"
+                          report-emacs-bug-address
+                          (url-hexify-string topic)
+                          (url-hexify-string (report-emacs-bug--issue))))
+    (report-emacs-bug--mail topic)))
+
+(defun report-emacs-bug--issue ()
+  "Return the initial text of an issue on GitHub.
+Issues are public, so it leaves out the name of the computer that built
+Emacs, and abbreviates the user's home directory."
+  (let ((gpu (and (fboundp 'gpu-frame-enabled-p) (gpu-frame-enabled-p)
+                  (gpu-device-name))))
+    (with-temp-buffer
+      (insert "<!-- Describe exactly what you did and what happened, if \
+possible starting\nfrom `emacs -Q`.  Does it also happen with \
+EMACS_GPU_DISABLE=1 in the\nenvironment? -->\n\n\n```")
+      (let ((emacs-build-system nil))
+        (emacs-build-description))
+      (insert "Configured features:\n" system-configuration-features
+              "\n\nDrawn with: " (cond (gpu)
+                                       ((display-graphic-p) "the stock renderer")
+                                       (t "a text terminal")) "\n```\n")
+      (string-replace (expand-file-name "~/") "~/" (buffer-string)))))
+
+(defun report-emacs-bug--mail (topic)
+  "Compose a mail to report a bug with subject TOPIC."
   ;; The syntax `version;' is preferred to `[version]' because the
   ;; latter could be mistakenly stripped by mailing software.
   (setq topic (concat emacs-version "; " topic))
@@ -557,7 +585,7 @@ Message buffer where you can explain more about the patch."
     (goto-char (point-min))
     (view-mode 1)
     (button-mode 1))
-  (compose-mail-other-window report-emacs-bug-address subject)
+  (compose-mail-other-window "bug-gnu-emacs@gnu.org" subject)
   (rfc822-goto-eoh)
   (insert "X-Debbugs-Cc: ")
   (let ((maint (let (files)
