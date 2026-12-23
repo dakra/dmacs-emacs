@@ -1111,6 +1111,7 @@ frame_parm_handler ns_frame_parm_handlers[] =
 #ifdef NS_IMPL_COCOA
   ns_set_appearance,
   ns_set_transparent_titlebar,
+  ns_set_undecorated_round,
 #endif
   NULL,
   NULL,
@@ -1428,6 +1429,12 @@ DEFUN ("x-create-frame", Fx_create_frame, Sx_create_frame,
   FRAME_NS_TRANSPARENT_TITLEBAR (f) = !NILP (tem) && !EQ (tem, Qunbound);
   store_frame_param (f, Qns_transparent_titlebar,
                      FRAME_NS_TRANSPARENT_TITLEBAR (f) ? Qt : Qnil);
+
+  tem = gui_display_get_arg (dpyinfo, parms, Qundecorated_round, NULL, NULL,
+                             RES_TYPE_BOOLEAN);
+  FRAME_UNDECORATED_ROUND (f) = !NILP (tem) && !EQ (tem, Qunbound);
+  store_frame_param (f, Qundecorated_round,
+                     FRAME_UNDECORATED_ROUND (f) ? Qt : Qnil);
 #endif
 
   parent_frame = gui_display_get_arg (dpyinfo, parms, Qparent_frame, NULL, NULL,
