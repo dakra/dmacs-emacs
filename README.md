@@ -462,6 +462,9 @@ In order, oldest first:
   opened.  On macOS the player says why it cannot play a file.
 - **Metal: show rotated videos upright**: such as those of a phone that was
   held upright.
+- **Put the controls of gpu-video-mode in one line**: the times are on both
+  sides of the progress bar.  With `gpu-video-controls-inside`, the
+  controls cover the bottom of the video, and only while they are needed.
 
 ## Building on macOS
 
@@ -637,6 +640,7 @@ GNU/Linux that needs libmpv.
 | Option | Default | Description |
 | --- | --- | --- |
 | `gpu-video-file-extensions` | `("mp4" "mov" "m4v" "3gp")`, on GNU/Linux also `"mkv"`, `"webm"` and others | Extensions of the files to open in that mode.  Call `gpu-video-register-auto-mode` after a change. |
+| `gpu-video-controls-inside` | `nil` | Whether the button, the times and the progress bar cover the bottom of the video, while it is paused and for a few seconds after a command or a movement of the mouse.  If nil, they are in a line below it. |
 | `gpu-video-seek-step` | `5` | Seconds that the left and right arrow keys jump. |
 | `gpu-video-seek-long-step` | `60` | Seconds that the up and down arrow keys jump. |
 
