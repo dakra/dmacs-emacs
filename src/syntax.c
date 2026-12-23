@@ -491,6 +491,7 @@ parse_sexp_propertize (ptrdiff_t charpos)
       modiff_count modiffs = CHARS_MODIFF;
       safe_calln (Qinternal__syntax_propertize,
 		  make_fixnum (min (zv, 1 + charpos)));
+      maybe_quit ();
       if (modiffs != CHARS_MODIFF)
 	error ("internal--syntax-propertize modified the buffer!");
       if (syntax_propertize__done <= charpos
