@@ -539,4 +539,14 @@ the `parse-partial-sexp's are expected to stop.  See
     (should (= (skip-chars-forward "a-c\u0100-\x3fff80") 4))
     (should (= (skip-chars-forward "\u0100-\x3fffff") 1))))
 
+;; Test that a quit while syntax properties are computed is not ignored.
+(ert-deftest syntax-tests-quit-in-propertize ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(a)")
+    (setq-local syntax-propertize-function
+                (lambda (_beg _end) (signal 'quit nil)))
+    (should (eq (condition-case nil (scan-lists 1 1 0) (quit 'quit))
+                'quit))))
+
 ;;; syntax-tests.el ends here
