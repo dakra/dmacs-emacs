@@ -28,6 +28,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include TERM_HEADER
 
 #include "gfxdrv.h"
+#include "gfxvideo.h"
 #include "glterm.h"
 
 DEFUN ("gpu-backend-p", Fgl_backend_p, Sgl_backend_p, 0, 0, 0,
@@ -140,6 +141,7 @@ syms_of_glfns (void)
   defsubr (&Sgl_enable_for_frame);
   defsubr (&Sgl_capture_frame);
   defsubr (&Sgl_draw_stats);
+  syms_of_gfxvideo ();
 
   DEFVAR_BOOL ("gpu-builtin-box-drawing", gpu_builtin_box_drawing,
     doc: /* Non-nil means the GPU backend draws box-drawing characters itself.

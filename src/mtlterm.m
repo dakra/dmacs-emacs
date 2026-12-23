@@ -3289,6 +3289,17 @@ mtl_video_close (struct frame *f)
   return true;
 }
 
+/* Why the inline video cannot be played, or nil if there is no video or
+   nothing is known to be wrong with it.  */
+NSString *
+mtl_video_error (struct frame *f)
+{
+  MtlFrameData *fd = mtl_get_frame_data (f);
+  AVPlayerItem *item = fd.videoPlayer.player.currentItem;
+  if (item.status != AVPlayerItemStatusFailed) return nil;
+  return item.error.localizedDescription ?: @"unknown error";
+}
+
 bool
 mtl_video_set_paused (struct frame *f, bool paused)
 {
