@@ -1465,9 +1465,10 @@ Already submitted bugs can be found in the Emacs bug tracker:
   https://debbugs.gnu.org/cgi/pkgreport.cgi?package=emacs;max-bugs=100;base-order=1;bug-rev=1"
   (interactive "sBug Subject: ")
   (report-emacs-bug subject)
-  (save-excursion
-    (goto-char (point-min))
-    (insert (format "X-Debbugs-Package: %s\n" gnus-bug-package))))
+  (unless (string-prefix-p "https:" report-emacs-bug-address)
+    (save-excursion
+      (goto-char (point-min))
+      (insert (format "X-Debbugs-Package: %s\n" gnus-bug-package)))))
 
 (defun gnus-summary-yank-message (buffer n)
   "Yank the current article into a composed message."
