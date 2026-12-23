@@ -60,4 +60,50 @@
   (should-error
    (syntax-propertize--shift-groups-and-backrefs "\\(a\\)\\3" 7)))
 
+;; Test that text whose propertizing was interrupted is propertized again.
+(ert-deftest syntax-propertize-interrupted ()
+  (dolist (how (list (lambda () (signal 'quit nil))
+                     (lambda () (throw 'syntax-propertize-interrupted nil))))
+    (with-temp-buffer
+      (insert "a;b")
+      (let ((calls 0))
+        (setq-local syntax-propertize-function
+                    (lambda (_beg _end)
+                      (when (= (setq calls (1+ calls)) 1)
+                        (funcall how))
+                      (put-text-property 2 3 'syntax-table '(1))))
+        (catch 'syntax-propertize-interrupted
+          (condition-case nil (syntax-propertize (point-max)) (quit nil)))
+        (syntax-propertize (point-max))
+        (should (equal (get-text-property 2 'syntax-table) '(1)))
+        (syntax-propertize (point-max))
+        (should (= calls 2))))))
+
+;; Test that text is not propertized again after two quits, so that C-g
+;; helps if `syntax-propertize-function' hangs.
+(ert-deftest syntax-propertize-quit-twice ()
+  (with-temp-buffer
+    (insert "a;b")
+    (let ((calls 0))
+      (setq-local syntax-propertize-function
+                  (lambda (_beg _end)
+                    (setq calls (1+ calls))
+                    (signal 'quit nil)))
+      (dotimes (_ 4)
+        (condition-case nil (syntax-propertize (point-max)) (quit nil)))
+      (should (= calls 2)))))
+
+;; Test that text whose propertizing failed is not propertized again.
+(ert-deftest syntax-propertize-error ()
+  (with-temp-buffer
+    (insert "a;b")
+    (let ((calls 0))
+      (setq-local syntax-propertize-function
+                  (lambda (_beg _end)
+                    (setq calls (1+ calls))
+                    (error "Failed")))
+      (should-error (syntax-propertize (point-max)))
+      (syntax-propertize (point-max))
+      (should (= calls 1)))))
+
 ;;; syntax-tests.el ends here.
