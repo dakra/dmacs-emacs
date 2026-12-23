@@ -499,8 +499,12 @@ It's also used so that `syntax-ppss-flush-cache' can be used from within
 
 (defun internal--syntax-propertize (charpos)
   ;; FIXME: Called directly from C.
-  (save-match-data
-    (syntax-propertize (min (+ syntax-propertize-chunks charpos) (point-max)))))
+  (condition-case nil
+      (save-match-data
+        (syntax-propertize (min (+ syntax-propertize-chunks charpos)
+                                (point-max))))
+    ;; The caller ignores all signals, but checks this flag.
+    (quit (setq quit-flag t))))
 
 ;;; Incrementally compute and memoize parser state.
 
