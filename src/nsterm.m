@@ -2186,10 +2186,36 @@ ns_set_transparent_titlebar (struct frame *f, Lisp_Object new_value,
   if ([window respondsToSelector: @selector(titlebarAppearsTransparent)]
       && !EQ (new_value, old_value))
     {
-      window.titlebarAppearsTransparent = !NILP (new_value);
+      window.titlebarAppearsTransparent = (!NILP (new_value)
+                                           || FRAME_UNDECORATED_ROUND (f));
       FRAME_NS_TRANSPARENT_TITLEBAR (f) = !NILP (new_value);
     }
 #endif /* MAC_OS_X_VERSION_MAX_ALLOWED >= 101000 */
+}
+
+void
+ns_set_undecorated_round (struct frame *f, Lisp_Object new_value,
+                          Lisp_Object old_value)
+/* --------------------------------------------------------------------------
+     Set frame F's `undecorated-round' parameter.  If non-nil, F's window
+     has no title bar, but unlike that of an undecorated frame it has
+     round corners.
+   -------------------------------------------------------------------------- */
+{
+  NSTRACE ("ns_set_undecorated_round");
+
+  if (!EQ (new_value, old_value))
+    {
+      EmacsView *view = FRAME_NS_VIEW (f);
+
+      block_input ();
+      FRAME_UNDECORATED_ROUND (f) = !NILP (new_value);
+      [(EmacsWindow *)[view window] setUndecoratedRound];
+      /* There is no windowDidMove notification if only the top edge of
+	 the window moved.  */
+      [view updateFramePosition];
+      unblock_input ();
+    }
 }
 #endif /* NS_IMPL_COCOA */
 
@@ -9198,6 +9224,9 @@ static void cancel_ns_deferred_UAZoomChangeFocus_timer ()
         }
 
       [w setContentView:[fw contentView]];
+#ifdef NS_IMPL_COCOA
+      [w setUndecoratedRound];
+#endif
       [w setBackgroundColor: col];
       if ([col alphaComponent] != (EmacsCGFloat) 1.0)
         [w setOpaque: NO];
@@ -9868,6 +9897,11 @@ static void cancel_ns_deferred_UAZoomChangeFocus_timer ()
 		 | NSWindowStyleMaskMiniaturizable
 		 | NSWindowStyleMaskClosable);
 
+#ifdef NS_IMPL_COCOA
+  if (FRAME_UNDECORATED_ROUND (f) && (styleMask & NSWindowStyleMaskTitled))
+    styleMask |= NSWindowStyleMaskFullSizeContentView;
+#endif
+
   last_drag_event = nil;
 
   width = FRAME_TEXT_COLS_TO_PIXEL_WIDTH (f, f->text_cols);
@@ -9910,6 +9944,10 @@ static void cancel_ns_deferred_UAZoomChangeFocus_timer ()
 #if defined (NS_IMPL_COCOA) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101000
       if ([self respondsToSelector:@selector(titlebarAppearsTransparent)])
         [self setTitlebarAppearsTransparent:FRAME_NS_TRANSPARENT_TITLEBAR (f)];
+#endif
+#ifdef NS_IMPL_COCOA
+      if (FRAME_UNDECORATED_ROUND (f))
+        [self setUndecoratedRound];
 #endif
 
       [self setParentChildRelationships];
@@ -9958,6 +9996,9 @@ static void cancel_ns_deferred_UAZoomChangeFocus_timer ()
 - (void)createToolbar: (struct frame *)f
 {
   if (FRAME_UNDECORATED (f)
+#ifdef NS_IMPL_COCOA
+      || FRAME_UNDECORATED_ROUND (f)
+#endif
       || [self styleMask] == NSWindowStyleMaskBorderless
       || !FRAME_EXTERNAL_TOOL_BAR (f)
       || [self toolbar] != nil)
@@ -9988,6 +10029,41 @@ static void cancel_ns_deferred_UAZoomChangeFocus_timer ()
   }
 #endif
 }
+
+#ifdef NS_IMPL_COCOA
+/* Hide or show the title bar according to the frame parameter
+   `undecorated-round'.  The window keeps its size.  */
+- (void)setUndecoratedRound
+{
+  struct frame *f = ((EmacsView *)[self delegate])->emacsframe;
+  BOOL round = FRAME_UNDECORATED_ROUND (f);
+  NSRect frame = [self frame];
+
+  NSTRACE ("[EmacsWindow setUndecoratedRound]");
+
+  if (!([self styleMask] & NSWindowStyleMaskTitled))
+    return;
+
+  if (round)
+    {
+      [[self toolbar] release];
+      [self setToolbar:nil];
+      [self setStyleMask:([self styleMask]
+                          | NSWindowStyleMaskFullSizeContentView)];
+    }
+  else
+    [self setStyleMask:([self styleMask]
+                        & ~NSWindowStyleMaskFullSizeContentView)];
+  [self setTitlebarAppearsTransparent:(round
+                                       || FRAME_NS_TRANSPARENT_TITLEBAR (f))];
+  [self setTitleVisibility:round ? NSWindowTitleHidden : NSWindowTitleVisible];
+  [[self standardWindowButton:NSWindowCloseButton] setHidden:round];
+  [[self standardWindowButton:NSWindowMiniaturizeButton] setHidden:round];
+  [[self standardWindowButton:NSWindowZoomButton] setHidden:round];
+  [self createToolbar:f];
+  [self setFrame:frame display:YES];
+}
+#endif
 
 - (void)dealloc
 {

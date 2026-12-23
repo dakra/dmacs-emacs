@@ -442,6 +442,9 @@ enum ns_return_frame_mode
 - (NSInteger) borderWidth;
 - (BOOL) restackWindow: (NSWindow *) win above: (BOOL) above;
 - (void) setAppearance;
+#ifdef NS_IMPL_COCOA
+- (void) setUndecoratedRound;
+#endif
 - (void) setLastDragEvent: (NSEvent *) event;
 - (NSDragOperation) beginDrag: (NSDragOperation) op
 		forPasteboard: (NSPasteboard *) pasteboard
@@ -512,6 +515,7 @@ enum ns_return_frame_mode
 #ifdef NS_IMPL_GNUSTEP
 - (void)windowDidMove: (id)sender;
 #endif
+- (void) updateFramePosition;
 - (Lisp_Object) showFontPanel;
 - (int)fullscreenState;
 
@@ -1246,6 +1250,8 @@ extern void ns_set_appearance (struct frame *f, Lisp_Object new_value,
 extern void ns_set_transparent_titlebar (struct frame *f,
                                          Lisp_Object new_value,
                                          Lisp_Object old_value);
+extern void ns_set_undecorated_round (struct frame *f, Lisp_Object new_value,
+                                      Lisp_Object old_value);
 #endif
 extern int ns_select (int nfds, fd_set *readfds, fd_set *writefds,
 		      fd_set *exceptfds, struct timespec *timeout,
