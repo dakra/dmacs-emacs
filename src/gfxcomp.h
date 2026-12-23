@@ -213,6 +213,11 @@ struct gfx_comp
   unsigned cursor_serial;	/* of the cursor that the animator has */
   double stepped;		/* when the animator advanced last */
 
+  /* The video of gfxvideo.c in the frame, or NULL, and whether its picture
+     or its place has changed since the last present.  */
+  struct gfx_video *video;
+  bool video_changed;
+
   double wake;			/* no present before this time */
 };
 

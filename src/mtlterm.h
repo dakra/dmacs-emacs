@@ -163,6 +163,7 @@ extern void mtl_warm_glyph_cache (struct frame *f);
 extern bool mtl_video_open (struct frame *f, const char *path,
                             int x, int y, int w, int h, bool loop);
 extern bool mtl_video_close (struct frame *f);
+extern NSString *mtl_video_error (struct frame *f);
 extern bool mtl_video_set_paused (struct frame *f, bool paused);
 extern bool mtl_video_set_rect (struct frame *f, int x, int y, int w, int h);
 extern bool mtl_video_set_clip (struct frame *f, int x, int y, int w, int h);

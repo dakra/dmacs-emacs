@@ -49,6 +49,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 
 #ifdef HAVE_GFX_GL
 
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -91,12 +92,16 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "gfxcomp.h"
 #include "gfxdrv.h"
+#include "gfxvideo.h"
 #include "glterm.h"
 
 /* The EGL headers of libglvnd before 1.3.4 lack these.  */
 #ifndef EGL_PLATFORM_XCB_EXT
 # define EGL_PLATFORM_XCB_EXT 0x31DC
 # define EGL_PLATFORM_XCB_SCREEN_EXT 0x31DE
+#endif
+#ifndef EGL_DRM_RENDER_NODE_FILE_EXT
+# define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
 #endif
 
 
@@ -111,6 +116,12 @@ static Display_Info *gl_dpyinfo;
 static EGLDisplay gl_display = EGL_NO_DISPLAY;
 static EGLConfig gl_config;
 static EGLContext gl_context = EGL_NO_CONTEXT;
+
+/* What the contexts are created with.  */
+static EGLint gl_context_attributes[5];
+
+/* Makes an EGL image the content of a texture, or NULL.  */
+static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC gl_image_to_texture;
 
 /* Whether the context is current in this thread.  A context can be
    current in one thread only, and Lisp threads draw as well, so it is
@@ -307,8 +318,8 @@ struct gl_frame
   bool pending;
 
 #ifdef HAVE_PGTK
-  /* Whether the last present showed only the next step of an effect.  New
-     drawing replaces such a present while it is pending.  */
+  /* Whether the last present showed only the next step of an effect or of
+     a video.  New drawing replaces such a present while it is pending.  */
   bool animated;
 #endif
 
@@ -328,6 +339,10 @@ struct gl_frame
   /* Where the overlays of the frame are in gl_overlays.  Only the
      compositor thread uses this.  */
   int overlay_start, overlay_end;
+
+  /* The picture of a video that the present being made shows, or NULL.
+     Likewise.  */
+  struct gfx_picture *picture;
 
 #ifdef HAVE_PGTK
   struct wl_callback *callback;
@@ -1616,12 +1631,18 @@ struct gl_overlay_vertex
 {
   GLfloat x, y;
   GLfloat color[4];
-  GLuint kind;			/* enum gfx_quad_kind */
+  GLuint kind;			/* enum gfx_quad_kind, or GL_QUAD_... */
 };
 
-/* The kind of the quad for the render target of a child frame, besides
-   those of enum gfx_quad_kind.  */
-enum { GL_QUAD_FRAME = GFX_QUAD_TARGET + 1 };
+/* Kinds of quads besides those of enum gfx_quad_kind.  */
+enum
+  {
+    /* The picture of gfx_video_take.  The members r, g, b, a are its left
+       and top edge, width and height.  */
+    GL_QUAD_VIDEO = GFX_QUAD_TARGET + 1,
+    /* The render target of a child frame.  */
+    GL_QUAD_FRAME,
+  };
 
 /* The overlays of the present that is being made, one frame after the
    other.  Those of a child frame begin with its GL_QUAD_FRAME.  */
@@ -1643,6 +1664,19 @@ gl_add_overlay (void *data, const struct gfx_quad *quad)
     }
   if (gl_overlay_count + 6 > GL_MAX_OVERLAY_VERTICES)
     return;
+  if (quad->kind == GL_QUAD_VIDEO)
+    {
+      for (int i = 0; i < 6; i++)
+	gl_overlays[gl_overlay_count++] = (struct gl_overlay_vertex)
+	  {
+	    .x = quad->x[corners[i]] * g->scale,
+	    .y = quad->y[corners[i]] * g->scale,
+	    .color = { quad->r * g->scale, quad->g * g->scale,
+		       1 / (quad->b * g->scale), 1 / (quad->a * g->scale) },
+	    .kind = quad->kind,
+	  };
+      return;
+    }
   for (int i = 0; i < 6; i++)
     gl_overlays[gl_overlay_count++] = (struct gl_overlay_vertex)
       {
@@ -1660,7 +1694,7 @@ layout (location = 1) in vec4 color;\n\
 layout (location = 2) in uint kind;\n\
 uniform highp vec2 window_size;\n\
 uniform highp ivec2 origin;\n\
-flat out mediump vec4 quad_color;\n\
+flat out highp vec4 quad_color;\n\
 flat out lowp uint quad_kind;\n\
 void main ()\n\
 {\n\
@@ -1674,12 +1708,13 @@ void main ()\n\
    window.  */
 static const char gl_overlay_fragment_shader[] = "#version 300 es\n\
 #extension GL_EXT_blend_func_extended : enable\n\
-flat in mediump vec4 quad_color;\n\
+flat in highp vec4 quad_color;\n\
 flat in lowp uint quad_kind;\n\
 uniform highp vec2 window_size;\n\
 uniform highp ivec2 origin;\n\
 uniform mediump sampler2D snapshot;\n\
 uniform mediump sampler2D target;\n\
+uniform mediump sampler2D video;\n\
 " GL_FRAGMENT_OUTPUTS "\
 void main ()\n\
 {\n\
@@ -1689,9 +1724,12 @@ void main ()\n\
     result = quad_color;\n\
   else if (quad_kind == 1u)\n\
     result = quad_color.a * texelFetch (snapshot, texel, 0);\n\
+  else if (quad_kind == 3u)\n\
+    result = vec4 (texture (video, (vec2 (texel) + 0.5 - quad_color.xy)\n\
+				   * quad_color.zw).rgb, 1.0);\n\
   else\n\
     result = quad_color.a * texelFetch (target, texel, 0);\n\
-  cover = quad_kind == 3u ? result.aaaa : quad_color.aaaa;\n\
+  cover = quad_kind >= 3u ? result.aaaa : quad_color.aaaa;\n\
 }\n";
 
 /* Only the compositor thread uses this program.  */
@@ -1707,6 +1745,7 @@ gl_prepare_overlays (void)
   gl_origin = glGetUniformLocation (gl_overlay_program, "origin");
   glUniform1i (glGetUniformLocation (gl_overlay_program, "snapshot"), 0);
   glUniform1i (glGetUniformLocation (gl_overlay_program, "target"), 1);
+  glUniform1i (glGetUniformLocation (gl_overlay_program, "video"), 2);
 
   GLuint vertex_array, vertex_buffer;
   glGenVertexArrays (1, &vertex_array);
@@ -1725,6 +1764,15 @@ gl_prepare_overlays (void)
 
   glEnable (GL_BLEND);
   glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+/* Let the texture that is bound be scaled smoothly.  */
+static void
+gl_set_scaling (void)
+{
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
 /* Draw gl_overlays to the surface of G, which is WIDTH x HEIGHT
@@ -1751,12 +1799,23 @@ gl_draw_overlays (struct gl_frame *g, int width, int height)
       glBindTexture (GL_TEXTURE_2D, l->snapshot);
       glActiveTexture (GL_TEXTURE1);
       glBindTexture (GL_TEXTURE_2D, l->texture);
+      GLuint video = 0;
+      if (l->picture)
+	{
+	  glActiveTexture (GL_TEXTURE2);
+	  glGenTextures (1, &video);
+	  glBindTexture (GL_TEXTURE_2D, video);
+	  gl_image_to_texture (GL_TEXTURE_2D, l->picture->image);
+	  gl_set_scaling ();
+	}
       glDrawArrays (GL_TRIANGLES, l->overlay_start,
 		    l->overlay_end - l->overlay_start);
+      glDeleteTextures (1, &video);
     }
   glDisable (GL_SCISSOR_TEST);
   /* A texture that the other context deletes stays as long as it is
      bound here.  */
+  glActiveTexture (GL_TEXTURE1);
   glBindTexture (GL_TEXTURE_2D, 0);
   glActiveTexture (GL_TEXTURE0);
   glBindTexture (GL_TEXTURE_2D, 0);
@@ -1807,6 +1866,14 @@ gl_earlier (double a, double b)
   return a > 0 && b > 0 ? min (a, b) : max (a, b);
 }
 
+static void
+gl_video_destroy_fence (struct gfx_picture *p)
+{
+  if (p->fence)
+    eglDestroySync (gl_display, p->fence);
+  p->fence = NULL;
+}
+
 /* Advance the effects of G and of the child frames that it shows, and show
    the render targets with the overlays in the window of G.  The lock is
    held, but not all the time.  */
@@ -1839,6 +1906,18 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 			  { .kind = GL_QUAD_FRAME, .a = 1,
 			    .x = { 0, width, width, 0 },
 			    .y = { 0, 0, height, height } });
+	}
+      l->picture = gfx_video_take (&l->comp, l->scale);
+      struct gfx_rect video, visible;
+      if (gfx_video_place (&l->comp, &video, &visible))
+	{
+	  float x0 = visible.x, x1 = x0 + visible.width;
+	  float y0 = visible.y, y1 = y0 + visible.height;
+	  gl_add_overlay (l, &(struct gfx_quad)
+			  { .kind = GL_QUAD_VIDEO,
+			    .x = { x0, x1, x1, x0 }, .y = { y0, y0, y1, y1 },
+			    .r = video.x, .g = video.y, .b = video.width,
+			    .a = video.height });
 	}
       gfx_comp_draw (&l->comp, now, gl_add_overlay, l);
       l->overlay_end = gl_overlay_count;
@@ -1873,10 +1952,21 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
       l->drawn = NULL;
       glDeleteSync (l->copied);
       l->copied = shown ? glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0) : NULL;
+      if (l->picture && shown)
+	{
+	  gl_video_destroy_fence (l->picture);
+	  l->picture->fence = eglCreateSync (gl_display, EGL_SYNC_FENCE, NULL);
+	}
     }
   glFlush ();
 
   gfx_comp_lock ();
+  for (struct gl_frame *l = g; l; l = l->place.above)
+    if (l->picture)
+      {
+	gfx_video_release (l->picture);
+	l->picture = NULL;
+      }
   gl_comp_copying = false;
   pthread_cond_broadcast (&gl_comp_cond);
   gfx_comp_unlock ();
@@ -2005,6 +2095,8 @@ gl_comp_stop (double secs)
 {
   if (!gl_comp_running)
     return true;
+  if (!gfx_video_close_all (secs))
+    return false;
   gfx_comp_lock ();
   gl_comp_quit = true;
   gl_comp_wake ();
@@ -2020,10 +2112,10 @@ gl_comp_stop (double secs)
   return !gl_comp_running;
 }
 
-/* Start the thread, with a context that has ATTRIBUTES and shares the
-   objects of gl_context.  Return false if that fails.  */
+/* Start the thread, with a context that shares the objects of gl_context.
+   Return false if that fails.  */
 static bool
-gl_comp_start (const EGLint *attributes)
+gl_comp_start (void)
 {
   static bool initialized;
   if (!initialized)
@@ -2037,7 +2129,7 @@ gl_comp_start (const EGLint *attributes)
       initialized = true;
     }
   gl_comp_context = eglCreateContext (gl_display, gl_config, gl_context,
-				      attributes);
+				      gl_context_attributes);
   if (gl_comp_wake_fd < 0 || gl_comp_context == EGL_NO_CONTEXT)
     return false;
 
@@ -2734,13 +2826,16 @@ gl_init_display (void)
       || !eglInitialize (gl_display, NULL, NULL))
     return false;
 
-  EGLint attributes[] = {
-    EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE, EGL_NONE, EGL_NONE
-  };
+  EGLint *attributes = gl_context_attributes;
+  attributes[0] = EGL_CONTEXT_MAJOR_VERSION;
+  attributes[1] = 3;
+  attributes[2] = attributes[4] = EGL_NONE;
   const char *extensions = eglQueryString (gl_display, EGL_EXTENSIONS);
   if (!extensions || !strstr (extensions, "EGL_KHR_surfaceless_context")
       || !eglBindAPI (EGL_OPENGL_ES_API) || !gl_choose_config ())
     return false;
+  gl_image_to_texture = ((PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
+			 eglGetProcAddress ("glEGLImageTargetTexture2DOES"));
   /* Without this, some drivers end the process when the GPU was reset.  */
   gl_get_reset_status = NULL;
   if (strstr (extensions, "EGL_EXT_create_context_robustness"))
@@ -2768,7 +2863,7 @@ gl_init_display (void)
 #else
   gl_unreported = !gl_present_opcode || gl_software_renderer_p ();
 #endif
-  return gl_create_objects () && gl_comp_start (attributes);
+  return gl_create_objects () && gl_comp_start ();
 }
 
 static void gl_free_frame (struct gl_frame *);
@@ -3058,6 +3153,7 @@ static void
 gl_free_frame (struct gl_frame *g)
 {
   g->fade_in = false;
+  gfx_video_close (&g->comp);
   gl_close_cycle (g, false);
   if (g->present_source)
     g_source_remove (g->present_source);
@@ -3628,6 +3724,122 @@ gl_drv_take_snapshot (struct frame *f)
   return true;
 }
 
+/* Videos.  See struct gfx_video_driver for the threads that call these
+   functions.  */
+
+/* The context shares no objects with the other ones: Mesa crashes if one
+   context deletes a buffer while another one that shares it is being
+   created.  */
+static void *
+gl_video_new_context (void)
+{
+  if (!gl_image_to_texture)
+    return NULL;
+  EGLContext context = eglCreateContext (gl_display, gl_config, EGL_NO_CONTEXT,
+					 gl_context_attributes);
+  return context == EGL_NO_CONTEXT ? NULL : context;
+}
+
+static bool
+gl_video_enter (void *context)
+{
+  return (eglBindAPI (EGL_OPENGL_ES_API)
+	  && eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+			     context));
+}
+
+static void
+gl_video_leave (void *context)
+{
+  eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  eglDestroyContext (gl_display, context);
+  eglReleaseThread ();
+}
+
+static void *
+gl_video_get_proc_address (const char *name)
+{
+  return eglGetProcAddress (name);
+}
+
+/* Return a file descriptor for the GPU that draws, or -1.  */
+static int
+gl_video_open_device (void)
+{
+  PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display
+    = ((PFNEGLQUERYDISPLAYATTRIBEXTPROC)
+       eglGetProcAddress ("eglQueryDisplayAttribEXT"));
+  PFNEGLQUERYDEVICESTRINGEXTPROC query_device
+    = ((PFNEGLQUERYDEVICESTRINGEXTPROC)
+       eglGetProcAddress ("eglQueryDeviceStringEXT"));
+  EGLAttrib device;
+  if (!query_display || !query_device
+      || !query_display (gl_display, EGL_DEVICE_EXT, &device))
+    return -1;
+  const char *file = query_device ((EGLDeviceEXT) device,
+				   EGL_DRM_RENDER_NODE_FILE_EXT);
+  return file ? open (file, O_RDWR | O_CLOEXEC) : -1;
+}
+
+static void
+gl_video_free_picture (struct gfx_picture *p)
+{
+  gl_video_destroy_fence (p);
+  if (p->image)
+    eglDestroyImage (gl_display, p->image);
+  glDeleteFramebuffers (1, &p->fbo);
+  glDeleteTextures (1, &p->texture);
+  *p = (struct gfx_picture) { 0 };
+}
+
+static bool
+gl_video_prepare_picture (struct gfx_picture *p, int width, int height)
+{
+  if (p->fence)
+    eglClientWaitSync (gl_display, p->fence, 0, EGL_FOREVER);
+  if (p->image && p->width == width && p->height == height)
+    return true;
+
+  gl_video_free_picture (p);
+  if (width > gl_max_texture_size || height > gl_max_texture_size)
+    return false;
+  glGenTextures (1, &p->texture);
+  glBindTexture (GL_TEXTURE_2D, p->texture);
+  glTexStorage2D (GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+  gl_set_scaling ();
+  glBindTexture (GL_TEXTURE_2D, 0);
+  glGenFramebuffers (1, &p->fbo);
+  glBindFramebuffer (GL_FRAMEBUFFER, p->fbo);
+  glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+			  p->texture, 0);
+  glBindFramebuffer (GL_FRAMEBUFFER, 0);
+  p->width = width;
+  p->height = height;
+  p->image = eglCreateImage (gl_display, eglGetCurrentContext (),
+			     EGL_GL_TEXTURE_2D,
+			     (EGLClientBuffer) (uintptr_t) p->texture, NULL);
+  return p->image != NULL;
+}
+
+static void
+gl_video_finish_picture (struct gfx_picture *p)
+{
+  glFinish ();
+}
+
+static const struct gfx_video_driver gl_video_driver =
+{
+  .new_context = gl_video_new_context,
+  .enter = gl_video_enter,
+  .leave = gl_video_leave,
+  .get_proc_address = gl_video_get_proc_address,
+  .open_device = gl_video_open_device,
+  .prepare_picture = gl_video_prepare_picture,
+  .finish_picture = gl_video_finish_picture,
+  .free_picture = gl_video_free_picture,
+  .wake = gl_comp_wake,
+};
+
 static struct gfx_driver gl_driver =
 {
   .name = "opengl",
@@ -3663,6 +3875,7 @@ static struct gfx_driver gl_driver =
   .now = gl_now,
   .focus_frame = gl_drv_focus_frame,
   .take_snapshot = gl_drv_take_snapshot,
+  .video = &gl_video_driver,
 };
 
 

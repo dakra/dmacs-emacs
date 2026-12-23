@@ -21,7 +21,8 @@
 ;; backend (emacs-gpu).
 ;;
 ;; The backend draws frames with Metal on macOS, and with OpenGL in a
-;; GTK build on GNU/Linux.  Video needs Metal.
+;; GTK build on GNU/Linux.  There, playing videos also needs libmpv, the
+;; library of the media player mpv.
 ;;
 ;; Usage:
 ;;
@@ -44,8 +45,8 @@
 
 ;;; Code:
 
-;; Primitives implemented in C (src/gfxfns.c and src/mtlfns.m, and the
-;; basic ones also in src/glfns.c); declared here so the byte compiler
+;; Primitives implemented in C (src/gfxfns.c, and src/mtlfns.m or
+;; src/glfns.c and src/gfxvideo.c); declared here so the byte compiler
 ;; knows their arity when this file is built without the backend.
 (declare-function gpu-backend-p "mtlfns.m" ())
 (declare-function gpu-frame-enabled-p "mtlfns.m" (&optional frame))
@@ -558,6 +559,24 @@ so the GPU snapshot still holds the old pixels."
 ;; ---------------------------------------------------------------------------
 ;; Inline video
 
+(declare-function gpu-video-available-p "gfxvideo.c" ())
+(declare-function gpu-video-error "gfxvideo.c" (&optional frame))
+(declare-function gpu-video-open "gfxvideo.c"
+                  (file x y width height &optional loop frame))
+(declare-function gpu-video-close "gfxvideo.c" (&optional frame))
+(declare-function gpu-video-pause "gfxvideo.c" (paused &optional frame))
+(declare-function gpu-video-move "gfxvideo.c"
+                  (x y width height &optional clip frame))
+(declare-function gpu-video-duration "gfxvideo.c" (&optional frame))
+(declare-function gpu-video-position "gfxvideo.c" (&optional frame))
+(declare-function gpu-video-seek "gfxvideo.c" (seconds &optional frame))
+(declare-function gpu-video-playing-p "gfxvideo.c" (&optional frame))
+(declare-function gpu-video-size "gfxvideo.c" (&optional frame))
+(declare-function gpu-video-set-speed "gfxvideo.c" (rate &optional frame))
+(declare-function gpu-video-set-volume "gfxvideo.c" (volume &optional frame))
+(declare-function gpu-video-mute "gfxvideo.c" (muted &optional frame))
+(declare-function gpu-video-step "gfxvideo.c" (n &optional frame))
+
 (defvar gpu--video-state nil
   "Active inline video: (MARKER WIDTH HEIGHT FRAME), or nil.")
 
@@ -577,12 +596,19 @@ decoding) while it is not visible."
           (gpu-video-stop)
         (let* ((win (get-buffer-window (marker-buffer marker) frame))
                (vis (and win (pos-visible-in-window-p marker win t))))
-          (if (not (and vis (listp vis)))
-              (gpu-video-move 0 -32768 w h nil frame)
-            (let* ((edges (window-inside-pixel-edges win))
-                   (x (+ (nth 0 edges) (nth 0 vis)))
-                   (y (+ (nth 1 edges) (nth 1 vis))))
-              (gpu-video-move x y w h edges frame))))))))
+          (if-let* ((reason (gpu-video-error frame)))
+              (let ((file (get-text-property marker 'gpu-video
+                                             (marker-buffer marker))))
+                (gpu-video-stop)
+                (message "Cannot play %s: %s" file reason))
+            (unless (if (not (and vis (listp vis)))
+                        (gpu-video-move 0 -32768 w h nil frame)
+                      (let* ((edges (window-inside-pixel-edges win))
+                             (x (+ (nth 0 edges) (nth 0 vis)))
+                             (y (+ (nth 1 edges) (nth 1 vis))))
+                        (gpu-video-move x y w h edges frame)))
+              ;; The frame does not draw with the GPU anymore.
+              (gpu-video-stop))))))))
 
 ;;;###autoload
 (defun gpu-video-insert (file width height &optional loop)
@@ -596,6 +622,8 @@ replaces the previous one.  It takes the frame's video player from a
 inline video when its window is selected or while this buffer is not
 shown in the frame."
   (interactive "fVideo file: \nnWidth (px): \nnHeight (px): ")
+  (unless (gpu-video-available-p)
+    (user-error "Playing videos needs libmpv, see `gpu-video-available-p'"))
   (gpu-video-stop)
   (insert (propertize " "
                       'display `(space :width (,width) :height (,height))
@@ -634,26 +662,14 @@ shown in the frame."
 
 (require 'svg)
 
-(declare-function gpu-video-open "mtlfns.m"
-                  (file x y width height &optional loop frame))
-(declare-function gpu-video-close "mtlfns.m" (&optional frame))
-(declare-function gpu-video-pause "mtlfns.m" (paused &optional frame))
-(declare-function gpu-video-move "mtlfns.m"
-                  (x y width height &optional clip frame))
-(declare-function gpu-video-duration "mtlfns.m" (&optional frame))
-(declare-function gpu-video-position "mtlfns.m" (&optional frame))
-(declare-function gpu-video-seek "mtlfns.m" (seconds &optional frame))
-(declare-function gpu-video-playing-p "mtlfns.m" (&optional frame))
-(declare-function gpu-video-size "mtlfns.m" (&optional frame))
-(declare-function gpu-video-set-speed "mtlfns.m" (rate &optional frame))
-(declare-function gpu-video-set-volume "mtlfns.m" (volume &optional frame))
-(declare-function gpu-video-mute "mtlfns.m" (muted &optional frame))
-(declare-function gpu-video-step "mtlfns.m" (n &optional frame))
-
-(defcustom gpu-video-file-extensions '("mp4" "mov" "m4v" "3gp")
+(defcustom gpu-video-file-extensions
+  (append '("mp4" "mov" "m4v" "3gp")
+          ;; The player of macOS does not support these.
+          (unless (featurep 'ns)
+            '("mkv" "webm" "avi" "ogv" "mpg" "mpeg" "wmv" "flv")))
   "File extensions opened in `gpu-video-mode'.
-These are container formats that AVFoundation decodes.  Changing this takes
-effect on the next call to `gpu-video-register-auto-mode'."
+Changing this takes effect on the next call to
+`gpu-video-register-auto-mode'."
   :type '(repeat string)
   :group 'gpu)
 
@@ -952,11 +968,14 @@ video's natural aspect ratio when known."
               (put-text-property p (1+ p) 'display
                                  `(space :width (,tw) :height (,th)))))))
       (let ((vis (pos-visible-in-window-p gpu-video--vid-marker win t)))
-        (if (and vis (listp vis))
-            (gpu-video-move (+ (nth 0 edges) (nth 0 vis))
-                            (+ (nth 1 edges) (nth 1 vis))
-                            tw th edges frame)
-          (gpu-video-move 0 -32768 tw th nil frame))))))
+        (unless (if (and vis (listp vis))
+                    (gpu-video-move (+ (nth 0 edges) (nth 0 vis))
+                                    (+ (nth 1 edges) (nth 1 vis))
+                                    tw th edges frame)
+                  (gpu-video-move 0 -32768 tw th nil frame))
+          ;; The frame has lost its video, as after a reset of the GPU.
+          ;; Have `gpu-video--sync' open it again.
+          (set-frame-parameter frame 'gpu-video-owner nil))))))
 
 ;; The owner is a buffer, which a saved desktop cannot restore.
 (add-to-list 'frameset-filter-alist '(gpu-video-owner . :never))
@@ -979,6 +998,19 @@ If the video cannot be opened, stop BUF's playback and say so."
       (gpu-video--teardown buf)
       (message "Cannot play %s" gpu-video--file))))
 
+(defun gpu-video--show-error (buf reason)
+  "Stop BUF's playback and show REASON, a string, below the video."
+  (gpu-video--teardown buf)
+  (with-current-buffer buf
+    (let ((inhibit-read-only t)
+          (buffer-file-name nil))
+      (save-excursion
+        (goto-char gpu-video--ctrl-start)
+        (delete-region (point) (point-max))
+        (insert (format "Cannot play %s: %s\n" gpu-video--file reason)))
+      (setq gpu-video--ctrl-start nil)
+      (set-buffer-modified-p nil))))
+
 (defun gpu-video--sync (buf)
   "Drive playback for BUF: claim, position and redraw as needed.
 Runs on the per-buffer timer.  There is one video player per frame: with
@@ -992,8 +1024,8 @@ several video buffers visible, the one selected last plays."
          ((not (frame-live-p frame))
           (gpu-video--teardown buf))
          ((not (gpu-frame-enabled-p frame))
-          ;; Startup turns Metal on after it visits the files on the
-          ;; command line and restores a saved desktop.  Wait for it.
+          ;; Startup turns the backend on after it visits the files on
+          ;; the command line and restores a saved desktop.  Wait for it.
           nil)
          ((and win
                (or (eq owner buf)
@@ -1002,11 +1034,13 @@ several video buffers visible, the one selected last plays."
                              (get-buffer-window owner frame)))))
           (unless (eq owner buf)
             (gpu-video--claim buf frame))
-          (gpu-video--fit buf win frame)
-          (let ((now (float-time)))
-            (when (> (- now gpu-video--last-draw) 0.2)
-              (setq gpu-video--last-draw now)
-              (gpu-video--draw-controls buf))))
+          (if-let* ((reason (gpu-video-error frame)))
+              (gpu-video--show-error buf reason)
+            (gpu-video--fit buf win frame)
+            (let ((now (float-time)))
+              (when (> (- now gpu-video--last-draw) 0.2)
+                (setq gpu-video--last-draw now)
+                (gpu-video--draw-controls buf)))))
          ((eq (frame-parameter frame 'gpu-video-owner) buf)
           ;; We own the player but are not visible: park it off-screen.
           (gpu-video-move 0 -32768
@@ -1045,6 +1079,9 @@ several video buffers visible, the one selected last plays."
     (insert "\n\n")
     (setq gpu-video--ctrl-start (copy-marker (point) nil))
     (gpu-video--draw-controls (current-buffer))
+    ;; If point were below the video, a window that gets smaller would
+    ;; scroll the video out of view.
+    (goto-char (point-min))
     (set-buffer-modified-p nil)
     (setq gpu-video--timer
           (run-at-time 0 0.04 #'gpu-video--sync (current-buffer)))))
@@ -1057,17 +1094,32 @@ several video buffers visible, the one selected last plays."
   (gpu-video-mode)
   t)
 
+(defun gpu-video--refuse-save ()
+  "Signal an error if the buffer does not hold the contents of its file."
+  (unless find-file-literally
+    (user-error "Saving buffer `%s' would destroy the video" (buffer-name))))
+
 (defun gpu-video--setup-unsupported ()
   "Show a notice when inline video playback is not available."
   (let ((inhibit-read-only t))
     (buffer-disable-undo)
     (erase-buffer)
-    (if (display-graphic-p)
-        (insert "Video playback requires the GPU backend.\n\n"
-                "Enable it with M-x gpu-enable, then revert this buffer\n"
-                "with M-x revert-buffer.")
-      (insert "Video playback needs a graphical frame.\n\n"
-              "Revert this buffer from one with M-x revert-buffer."))
+    (insert
+     (cond
+      ((not (display-graphic-p))
+       "Video playback needs a graphical frame.
+
+Revert this buffer from one with M-x revert-buffer.")
+      ((and (fboundp 'gpu-video-available-p) (not (gpu-video-available-p)))
+       "Video playback needs libmpv, the library of the media player mpv.
+
+Install mpv, or its library if your system has a separate package for it,
+then revert this buffer with M-x revert-buffer.")
+      (t
+       "Video playback requires the GPU backend.
+
+Enable it with M-x gpu-enable, then revert this buffer
+with M-x revert-buffer.")))
     (set-buffer-modified-p nil)))
 
 (defvar gpu-video-mode-map
@@ -1110,6 +1162,8 @@ The video autoplays and loops, with play/pause and a clickable timeline.
               revert-buffer-function #'gpu-video--revert
               buffer-stale-function #'ignore)
   (auto-save-mode -1)
+  ;; This stays when the major mode changes.
+  (add-hook 'write-file-functions #'gpu-video--refuse-save nil t)
   (add-hook 'kill-buffer-hook
             (lambda () (gpu-video--teardown (current-buffer))) nil t)
   (add-hook 'change-major-mode-hook
@@ -1117,14 +1171,14 @@ The video autoplays and loops, with play/pause and a clickable timeline.
               (gpu-video--teardown (current-buffer))
               (kill-local-variable 'revert-buffer-function))
             nil t)
-  ;; Video playback needs the AVFoundation player of the Metal backend on
-  ;; the frame.  Startup turns Metal on after it visits the files on the
+  ;; Startup turns the backend on after it visits the files on the
   ;; command line and restores a saved desktop, unless EMACS_GPU_DISABLE
   ;; is set (`common-win--enable-gpu').
   (if (and (fboundp 'gpu-video-open) (fboundp 'gpu-backend-p) (gpu-backend-p)
            (display-graphic-p)
            (or (gpu-frame-enabled-p)
-               (member (getenv "EMACS_GPU_DISABLE") '(nil ""))))
+               (member (getenv "EMACS_GPU_DISABLE") '(nil "")))
+           (gpu-video-available-p))
       (gpu-video--setup)
     (gpu-video--setup-unsupported)))
 
@@ -1216,7 +1270,10 @@ that visits such files without reading their contents."
 
 ;;;###autoload
 (add-to-list 'auto-mode-alist
-             '("\\.\\(?:mp4\\|mov\\|m4v\\|3gp\\)\\'" . gpu-video-mode))
+             (cons (if (featurep 'ns)
+                       "\\.\\(?:mp4\\|mov\\|m4v\\|3gp\\)\\'"
+                     "\\.\\(?:mp4\\|mov\\|m4v\\|3gp\\|mkv\\|webm\\|avi\\|ogv\\|mpe?g\\|wmv\\|flv\\)\\'")
+                   'gpu-video-mode))
 
 ;; Refresh the mapping from `gpu-video-file-extensions' when this file loads.
 (gpu-video-register-auto-mode)
