@@ -460,6 +460,8 @@ In order, oldest first:
   there in more formats, such as Matroska and WebM.  The library of the
   player mpv is optional: Emacs looks for it when the first video is
   opened.  On macOS the player says why it cannot play a file.
+- **Metal: show rotated videos upright**: such as those of a phone that was
+  held upright.
 
 ## Building on macOS
 
