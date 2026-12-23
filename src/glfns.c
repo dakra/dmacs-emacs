@@ -60,13 +60,17 @@ DEFUN ("gpu-device-name", Fgl_device_name, Sgl_device_name, 0, 0, 0,
 DEFUN ("gpu-enable-for-frame", Fgl_enable_for_frame, Sgl_enable_for_frame,
        1, 1, 0,
        doc: /* Draw FRAME with OpenGL from now on.
-Return t if that is the case, and nil if FRAME is a child frame or a
-tooltip, which keep their usual renderer.  */)
+Return t if that is the case.  Return nil if FRAME is a tooltip, or a
+child frame whose parent frame is not drawn with OpenGL: it keeps its
+usual renderer.  A child frame of a frame that is drawn with OpenGL uses
+it as well from the next time that it is made visible.  */)
   (Lisp_Object frame)
 {
   struct frame *f = decode_window_system_frame (frame);
 
-  if (FRAME_PARENT_FRAME (f) || FRAME_TOOLTIP_P (f))
+  if (FRAME_TOOLTIP_P (f)
+      || (FRAME_PARENT_FRAME (f)
+	  && !gfx_frame_gpu_p (FRAME_PARENT_FRAME (f))))
     return Qnil;
   if (!gl_enable_frame (f))
     error ("OpenGL is not available on the display of this frame");
