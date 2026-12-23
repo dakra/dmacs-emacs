@@ -2166,7 +2166,7 @@ key, a click, or a menu-item"))
                   :help "Our doctor will help you feel better"))
     (define-key menu [send-emacs-bug-report]
       '(menu-item "Send Bug Report..." report-emacs-bug
-                  :help "Send e-mail to Emacs maintainers"))
+                  :help "Report a bug in this Emacs"))
     (define-key menu [emacs-manual-bug]
       '(menu-item "How to Report a Bug" info-emacs-bug
                   :help "Read about how to report an Emacs bug"))

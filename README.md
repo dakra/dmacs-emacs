@@ -465,6 +465,9 @@ In order, oldest first:
 - **Put the controls of gpu-video-mode in one line**: the times are on both
   sides of the progress bar.  With `gpu-video-controls-inside`, the
   controls cover the bottom of the video, and only while they are needed.
+- **Report bugs on GitHub instead of to the GNU project**:
+  `M-x report-emacs-bug` opens a new issue in the browser, with a
+  description of the build.
 
 ## Building on macOS
 

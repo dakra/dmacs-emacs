@@ -595,8 +595,7 @@ They are stored here to reduce the size of Emacs proper.
 .
 .
 .SH BUGS
-There is a mailing list, @PACKAGE_BUGREPORT@, for reporting Emacs
-bugs and fixes.
+Report bugs to <https://github.com/dakra/emacs-dmacs/issues>.
 But before reporting something as a bug, please try to be sure that
 it really is a bug, not a misunderstanding or a deliberate feature.
 We ask you to read the section "Reporting Bugs" in the Emacs manual
@@ -613,8 +612,8 @@ in the next release, if possible.
 For personal assistance, consult the service directory at
 <https://www.fsf.org/resources/service/> for a list of people who offer it.
 
-Please do not send anything but bug reports to this mailing list.
-For other Emacs lists, see <https://savannah.gnu.org/mail/?group=emacs>.
+For the Emacs mailing lists, see
+<https://savannah.gnu.org/mail/?group=emacs>.
 .
 .
 .SH UNRESTRICTIONS
