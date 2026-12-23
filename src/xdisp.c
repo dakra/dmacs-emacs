@@ -873,6 +873,7 @@ wset_redisplay (struct window *w)
   if (!BASE_EQ (make_lisp_ptr (w, Lisp_Vectorlike), selected_window))
     redisplay_other_windows ();
   w->redisplay = true;
+  w->redisplay_buffer_only = false;
 }
 
 void
@@ -17469,7 +17470,7 @@ reconsider_clip_changes (struct window *w)
 }
 
 static void
-propagate_buffer_redisplay (void)
+propagate_buffer_redisplay (bool all_windows)
 { /* Resetting b->text->redisplay is problematic!
      We can't just reset it in the case that some window that displays
      it has not been redisplayed; and such a window can stay
@@ -17485,9 +17486,28 @@ propagate_buffer_redisplay (void)
     {
       struct window *thisw = XWINDOW (XCAR (ws));
       struct buffer *thisb = XBUFFER (thisw->contents);
-      if (thisb->text->redisplay)
-	thisw->redisplay = true;
+      if (thisb->text->redisplay && !thisw->redisplay)
+	{
+	  thisw->redisplay = true;
+	  thisw->redisplay_buffer_only
+	    = all_windows && frame_redisplay_p (XFRAME (thisw->frame));
+	}
     }
+}
+
+/* Return true if W's current matrix can't be relied on because of
+   changes other than to the text of its buffer.  BEG_UNCHANGED and
+   END_UNCHANGED tell which part of the text changed only if no other
+   window shows the buffer.  */
+
+static bool
+window_or_frame_changed_p (struct window *w)
+{
+  return (windows_or_buffers_changed
+	  && (windows_or_buffers_changed != REDISPLAY_SOME
+	      || XFRAME (w->frame)->redisplay
+	      || (w->redisplay && !w->redisplay_buffer_only)
+	      || buffer_window_count (XBUFFER (w->contents)) != 1));
 }
 
 #define STOP_POLLING					\
@@ -18051,7 +18071,7 @@ redisplay_internal (void)
       FOR_EACH_FRAME (tail, frame)
 	XFRAME (frame)->updated_p = false;
 
-      propagate_buffer_redisplay ();
+      propagate_buffer_redisplay (true);
 
       Lisp_Object tty_root_frames = Qnil;
       FOR_EACH_FRAME (tail, frame)
@@ -18328,7 +18348,7 @@ redisplay_internal (void)
 	  && buffer_window_count (XBUFFER (w->contents)) > 1)
 	/* This can happen if b->text->redisplay was set during
 	   jit-lock.  */
-	propagate_buffer_redisplay ();
+	propagate_buffer_redisplay (false);
       mark_window_display_accurate_1 (w, true);
 
       /* Say overlay arrows are up to date.  */
@@ -20843,8 +20863,6 @@ redisplay_window (Lisp_Object window, bool just_this_one_p)
 
   specbind (Qinhibit_point_motion_hooks, Qt);
 
-  /* When windows_or_buffers_changed is non-zero, we can't rely
-     on the window end being valid, so set it to zero there.  */
   if (windows_or_buffers_changed)
     {
       /* If window starts on a continuation line, maybe adjust the
@@ -20852,10 +20870,15 @@ redisplay_window (Lisp_Object window, bool just_this_one_p)
       if (XMARKER (w->start)->buffer == current_buffer)
 	compute_window_start_on_continuation_line (w);
 
-      w->window_end_valid = false;
-      /* If so, we also can't rely on current matrix
-	 and should not fool try_cursor_movement below.  */
-      current_matrix_up_to_date_p = false;
+      /* When windows or frames changed, we can't rely on the window end
+	 being valid, so set it to zero there.  */
+      if (window_or_frame_changed_p (w))
+	{
+	  w->window_end_valid = false;
+	  /* If so, we also can't rely on current matrix
+	     and should not fool try_cursor_movement below.  */
+	  current_matrix_up_to_date_p = false;
+	}
     }
 
   /* Some sanity checks.  */
@@ -23016,8 +23039,13 @@ try_window_id (struct window *w)
     GIVE_UP (1);
 
   /* This flag is used to prevent redisplay optimizations.  */
-  if (windows_or_buffers_changed || f->cursor_type_changed)
+  if (window_or_frame_changed_p (w) || f->cursor_type_changed)
     GIVE_UP (2);
+
+  /* If top-line visibility has changed, give up.  */
+  if (w->current_matrix->tab_line_p != window_wants_tab_line (w)
+      || w->current_matrix->header_line_p != window_wants_header_line (w))
+    GIVE_UP (28);
 
   /* This function's optimizations cannot be used if overlays have
      changed in the buffer displayed by the window, so give up if they
@@ -23036,6 +23064,7 @@ try_window_id (struct window *w)
   /* Window must either use window-based redisplay or be full width.  */
   if (!FRAME_WINDOW_P (f)
       && (FRAME_INITIAL_P (f)
+	  || FRAME_PARENT_FRAME (f)
 	  || !FRAME_LINE_INS_DEL_OK (f)
 	  || !WINDOW_FULL_WIDTH_P (w)))
     GIVE_UP (4);
