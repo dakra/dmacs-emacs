@@ -4478,6 +4478,7 @@ Default face attributes override any local face attributes.  */)
     {
       struct face_cache *c = FRAME_FACE_CACHE (f);
       struct face *newface;
+      struct font *newfont;
       struct face *oldface =
 	c ? FACE_FROM_ID_OR_NULL (f, DEFAULT_FACE_ID) : NULL;
       Lisp_Object attrs[LFACE_VECTOR_SIZE];
@@ -4497,7 +4498,14 @@ Default face attributes override any local face attributes.  */)
 
 	  merge_face_vectors (NULL, f, lvec, attrs, 0);
 	  vcopy (local_lface, 0, attrs, LFACE_VECTOR_SIZE);
+
+	  /* Opening the font can handle window system events, which must
+	     not find the frame without a default face.  Handling them below
+	     can free NEWFACE.  */
+	  block_input ();
 	  newface = realize_face (c, lvec, DEFAULT_FACE_ID);
+	  newfont = newface->font;
+	  unblock_input ();
 
 	  if ((! UNSPECIFIEDP (gvec[LFACE_FAMILY_INDEX])
 	       || ! UNSPECIFIEDP (gvec[LFACE_FOUNDRY_INDEX])
@@ -4506,9 +4514,9 @@ Default face attributes override any local face attributes.  */)
 	       || ! UNSPECIFIEDP (gvec[LFACE_SLANT_INDEX])
 	       || ! UNSPECIFIEDP (gvec[LFACE_SWIDTH_INDEX])
 	       || ! UNSPECIFIEDP (gvec[LFACE_FONT_INDEX]))
-	      && newface->font)
+	      && newfont)
 	    {
-	      Lisp_Object name = newface->font->props[FONT_NAME_INDEX];
+	      Lisp_Object name = newfont->props[FONT_NAME_INDEX];
 	      AUTO_FRAME_ARG (arg, Qfont, name);
 
 #ifdef HAVE_WINDOW_SYSTEM
