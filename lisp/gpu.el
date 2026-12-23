@@ -684,6 +684,14 @@ These are `gpu-video-seek-long-forward' and `gpu-video-seek-long-backward'."
   :type 'number
   :group 'gpu)
 
+(defcustom gpu-video-controls-inside nil
+  "Whether the controls of `gpu-video-mode' are inside the video.
+If nil, they are in a line below the video.  Otherwise the video can fill
+the window, and they cover its bottom while it is paused and for a few
+seconds after a command or a movement of the mouse."
+  :type 'boolean
+  :group 'gpu)
+
 (defvar gpu-video--speed 1.0
   "Playback rate of the videos in `gpu-video-mode' buffers.")
 (defvar gpu-video--volume 1.0
@@ -709,6 +717,18 @@ These are `gpu-video-seek-long-forward' and `gpu-video-seek-long-backward'."
   "Non-nil when the user has paused this buffer's video.")
 (defvar-local gpu-video--last-draw 0.0
   "`float-time' of the last control redraw (throttling).")
+(defvar-local gpu-video--drawn nil
+  "What the control area shows, or nil if it is empty.")
+(defvar-local gpu-video--controls-width 400
+  "Width in pixels of the control area.")
+(defvar-local gpu-video--bar-width 1
+  "Width in pixels of the timeline bar.")
+(defvar-local gpu-video--bar-images nil
+  "The images of the timeline bar, see `gpu-video--make-bar-images'.")
+(defvar-local gpu-video--active 0.0
+  "`float-time' of the last command or movement of the mouse.")
+(defvar-local gpu-video--mouse nil
+  "Last known position of the mouse, as from `mouse-pixel-position'.")
 
 (defun gpu-video--format-time (secs)
   "Format SECS as MM:SS, or \"--:--\" when SECS is nil or negative."
@@ -717,26 +737,34 @@ These are `gpu-video-seek-long-forward' and `gpu-video-seek-long-backward'."
         (format "%02d:%02d" (/ s 60) (% s 60)))
     "--:--"))
 
-(defun gpu-video--bar-svg (width fraction)
-  "Return an SVG progress bar WIDTH pixels wide, FRACTION (0..1) filled."
-  (let* ((w (max 1 width))
-         (h 16)
-         (cy (/ h 2))
-         (track 4)
-         (fillw (max 0 (min w (round (* w (or fraction 0))))))
-         (svg (svg-create w h)))
-    (svg-rectangle svg 0 (- cy (/ track 2)) w track
-                   :rx 2 :fill "#808080" :fill-opacity 0.4)
-    (when (> fillw 0)
-      (svg-rectangle svg 0 (- cy (/ track 2)) fillw track
-                     :rx 2 :fill "#4ea1ff"))
-    (svg-circle svg fillw cy 5 :fill "#4ea1ff")
-    (svg-image svg :scale 1 :ascent 'center)))
+(defconst gpu-video--bar-height 16
+  "Height in pixels of the timeline bar.")
+(defconst gpu-video--handle-width 10
+  "Width in pixels of the handle on the timeline bar.")
+
+(defun gpu-video--make-bar-images (width)
+  "Return the images that a timeline bar of WIDTH pixels is put together from.
+The value is a list (PLAYED HANDLE REST).  PLAYED and REST have the full
+width, and the bar shows a slice of each."
+  (let* ((height gpu-video--bar-height)
+         (y (- (/ height 2) 2))
+         (half (/ gpu-video--handle-width 2))
+         (blue '(:fill "#4ea1ff"))
+         (gray '(:fill "#808080" :fill-opacity 0.4))
+         (track (lambda (color)
+                  (let ((svg (svg-create width height)))
+                    (apply #'svg-rectangle svg 0 y width 4 :rx 2 color)
+                    svg)))
+         (handle (svg-create (* 2 half) height)))
+    (apply #'svg-rectangle handle 0 y half 4 blue)
+    (apply #'svg-rectangle handle half y half 4 gray)
+    (apply #'svg-circle handle half (/ height 2) half blue)
+    (mapcar (lambda (svg) (svg-image svg :scale 1 :ascent 'center))
+            (list (funcall track blue) handle (funcall track gray)))))
 
 (defvar gpu-video--button-map
   (let ((m (make-sparse-keymap)))
     (define-key m [mouse-1] #'gpu-video-toggle-play)
-    (define-key m [follow-link] 'mouse-face)
     m)
   "Keymap on the play/pause button.")
 
@@ -746,73 +774,142 @@ These are `gpu-video-seek-long-forward' and `gpu-video-seek-long-backward'."
     m)
   "Keymap on the timeline bar.")
 
+(defun gpu-video--insert-bar (width played)
+  "Insert a timeline bar of WIDTH pixels whose handle is at PLAYED pixels."
+  (let ((start (point)))
+    (if (not (image-type-available-p 'svg))
+        (let* ((char (default-font-width))
+               (columns (/ width char))
+               (left (min columns (/ played char))))
+          (insert (make-string left ?=) (make-string (- columns left) ?-)))
+      (unless (eq (car gpu-video--bar-images) width)
+        (setq gpu-video--bar-images
+              (cons width (gpu-video--make-bar-images width))))
+      (pcase-let ((`(,_ ,left ,handle ,right) gpu-video--bar-images)
+                  (end (+ played gpu-video--handle-width))
+                  (height gpu-video--bar-height))
+        (when (> played 0)
+          (insert (propertize "=" 'display
+                              `((slice 0 0 ,played ,height) ,left))))
+        (insert (propertize "o" 'display handle))
+        (when (< end width)
+          (insert (propertize "-" 'display
+                              `((slice ,end 0 ,(- width end) ,height)
+                                ,right))))))
+    (add-text-properties start (point)
+                         `(gpu-video-bar t pointer hand
+                           keymap ,gpu-video--bar-map
+                           help-echo "Click or drag to seek"))))
+
+(defun gpu-video--controls-state (frame)
+  "Return what the controls on FRAME are to show, or nil if they are hidden.
+The value is a list (BUTTON LEFT-X LEFT BAR-X WIDTH PLAYED RIGHT): the
+texts of the button and to the left and right of the timeline bar, the
+width of the bar, and the positions of LEFT and of the bar in the line
+and of the handle in the bar, in pixels."
+  (let ((playing (gpu-video-playing-p frame)))
+    (when (or (not gpu-video-controls-inside)
+              (not playing)
+              (< (- (float-time) gpu-video--active) 3))
+      (let* ((measure (lambda (text)
+                        (string-pixel-width text (current-buffer))))
+             (char (default-font-width))
+             (pos (gpu-video-position frame))
+             (dur (gpu-video-duration frame))
+             (button (propertize (if playing " ⏸ " " ▶ ")
+                                 'face 'mode-line-emphasis
+                                 'mouse-face 'highlight
+                                 'pointer 'hand
+                                 'keymap gpu-video--button-map
+                                 'help-echo "Play/pause (SPC)"))
+             (left (gpu-video--format-time pos))
+             (speed (format "%.2f×" gpu-video--speed))
+             (volume (round (* 100 gpu-video--volume)))
+             (right (concat (gpu-video--format-time dur)
+                            (unless (equal speed "1.00×")
+                              (concat "  " speed))
+                            (cond (gpu-video--muted "  muted")
+                                  ((< volume 100)
+                                   (format "  vol %d%%" volume)))))
+             (left-x (max (* 4 char) (funcall measure button)))
+             (bar-x (+ left-x (funcall measure left) char))
+             (width (max (* 5 char)
+                         (- gpu-video--controls-width bar-x char
+                            (funcall measure right))))
+             (played (if (and pos dur (> dur 0))
+                         (max 0.0 (min 1.0 (/ pos dur)))
+                       0)))
+        (list button left-x left bar-x width
+              (round (* played (- width gpu-video--handle-width)))
+              right)))))
+
 (defun gpu-video--draw-controls (buf)
-  "Rebuild the control area (play/pause, time, timeline) of BUF."
+  "Bring the control area (play/pause, times, timeline) of BUF up to date."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (when (and gpu-video--ctrl-start
-                 (marker-position gpu-video--ctrl-start))
-        (let* ((inhibit-read-only t)
-               ;; Redrawing must not ask whether to edit a visited file
-               ;; that changed on disk.
-               (buffer-file-name nil)
-               (frame gpu-video--frame)
-               (pos (and (frame-live-p frame) (gpu-video-position frame)))
-               (dur (and (frame-live-p frame) (gpu-video-duration frame)))
-               (playing (and (frame-live-p frame) (gpu-video-playing-p frame)))
-               (frac (if (and pos dur (> dur 0)) (/ pos dur) 0)))
-          (save-excursion
-            (goto-char gpu-video--ctrl-start)
-            (delete-region gpu-video--ctrl-start (point-max))
-            (insert (propertize (if playing " ⏸ " " ▶ ")
-                                'face 'mode-line-emphasis
-                                'mouse-face 'highlight
-                                'pointer 'hand
-                                'keymap gpu-video--button-map
-                                'help-echo "Play/pause (SPC)"))
-            (insert "   "
-                    (gpu-video--format-time pos) " / "
-                    (gpu-video--format-time dur))
-            (let ((speed (format "%.2f×" gpu-video--speed))
-                  (volume (round (* 100 gpu-video--volume))))
-              (unless (equal speed "1.00×")
-                (insert "   " speed))
-              (cond (gpu-video--muted (insert "   muted"))
-                    ((< volume 100) (insert (format "   vol %d%%" volume)))))
-            (insert "\n")
-            (if (and (display-graphic-p) (image-type-available-p 'svg))
-                (let ((start (point)))
-                  (insert-image (gpu-video--bar-svg gpu-video--width frac) "-")
-                  (put-text-property start (point) 'keymap gpu-video--bar-map)
-                  (put-text-property start (point) 'pointer 'hand)
-                  (put-text-property start (point)
-                                     'help-echo "Click or drag to seek"))
-              ;; Text fallback (no pixel-precise seeking).
-              (let ((cols (max 1 (/ gpu-video--width
-                                    (max 1 (frame-char-width frame))))))
-                (insert (make-string (round (* cols frac)) ?=)
-                        (make-string (- cols (round (* cols frac))) ?-)))))
-          (set-buffer-modified-p nil))))))
+                 (marker-position gpu-video--ctrl-start)
+                 (frame-live-p gpu-video--frame))
+        (let ((state (gpu-video--controls-state gpu-video--frame)))
+          (unless (equal state gpu-video--drawn)
+            (let ((inhibit-read-only t)
+                  ;; Redrawing must not ask whether to edit a visited file
+                  ;; that changed on disk.
+                  (buffer-file-name nil))
+              (save-excursion
+                (goto-char gpu-video--ctrl-start)
+                (delete-region gpu-video--ctrl-start (point-max))
+                (pcase state
+                  (`(,button ,left-x ,left ,bar-x ,width ,played ,right)
+                   (cl-flet ((move (x)
+                               (insert (propertize
+                                        " " 'display
+                                        `(space :align-to (,x))))))
+                     (insert button)
+                     (move left-x)
+                     (insert left)
+                     (move bar-x)
+                     (gpu-video--insert-bar width played)
+                     (move (+ bar-x width (default-font-width)))
+                     (insert right))
+                   (setq gpu-video--bar-width width))))
+              (setq gpu-video--drawn state)
+              (set-buffer-modified-p nil))))))))
 
-(defun gpu-video--seek-posn (posn)
-  "Seek the video to the timeline position described by POSN."
-  (let* ((xy (posn-object-x-y posn))
-         (dur (and (frame-live-p gpu-video--frame)
-                   (gpu-video-duration gpu-video--frame))))
-    (when (and xy dur (> gpu-video--width 0))
-      (let ((frac (max 0.0 (min 1.0 (/ (float (car xy)) gpu-video--width)))))
-        (gpu-video-seek (* frac dur) gpu-video--frame)))))
+(defun gpu-video--bar-left (window)
+  "Return the left edge of the timeline bar in WINDOW, in pixels.
+It is relative to the text area.  Return nil if the bar is not there."
+  (when-let* ((start (text-property-any (point-min) (point-max)
+                                        'gpu-video-bar t))
+              (posn (posn-at-point start window)))
+    (car (posn-x-y posn))))
+
+(defun gpu-video--seek-posn (posn window left)
+  "Seek the video to the timeline position described by POSN.
+LEFT is where the bar starts in WINDOW, as from `gpu-video--bar-left'."
+  (let ((dur (and (frame-live-p gpu-video--frame)
+                  (gpu-video-duration gpu-video--frame)))
+        (range (- gpu-video--bar-width gpu-video--handle-width)))
+    (when (and dur left (> range 0)
+               (eq (posn-window posn) window)
+               (not (posn-area posn)))
+      (let ((x (- (car (posn-x-y posn)) left
+                  (/ gpu-video--handle-width 2))))
+        (gpu-video-seek (* dur (max 0.0 (min 1.0 (/ (float x) range))))
+                        gpu-video--frame)))))
 
 (defun gpu-video--bar-drag (event)
   "Seek on click and follow the pointer while dragging the timeline.
 EVENT is the initiating down-mouse event."
-  (interactive "e")
-  (gpu-video--seek-posn (event-start event))
-  (track-mouse
-    (let (ev)
-      (while (and (setq ev (read-event))
-                  (mouse-movement-p ev))
-        (gpu-video--seek-posn (event-start ev)))))
+  (interactive "@e")
+  (let* ((window (posn-window (event-start event)))
+         (left (gpu-video--bar-left window)))
+    (gpu-video--seek-posn (event-start event) window left)
+    (track-mouse
+      (let (ev)
+        (while (and (setq ev (read-event))
+                    (mouse-movement-p ev))
+          (gpu-video--seek-posn (event-start ev) window left)))))
   (gpu-video--draw-controls (current-buffer)))
 
 (defun gpu-video-toggle-play ()
@@ -942,14 +1039,24 @@ EVENT is the initiating down-mouse event."
 
 (defun gpu-video--fit (buf win frame)
   "Size and position BUF's video rectangle inside WIN on FRAME.
-Fits the window width, reserving room for the controls and keeping the
-video's natural aspect ratio when known."
+Fits the window width, keeping the video's natural aspect ratio when known.
+The placeholder of the video is lower than the video itself if
+`gpu-video-controls-inside' is non-nil, so that the controls are below
+the placeholder in any case.  WIN is the selected window."
   (with-current-buffer buf
     (let* ((edges (window-inside-pixel-edges win))
-           (wpix (- (nth 2 edges) (nth 0 edges)))
+           (wpix (- (nth 2 edges) (nth 0 edges)
+                    (if display-line-numbers (line-number-display-width t) 0)
+                    ;; Without a fringe, a column is for the truncation glyph.
+                    (if (zerop (nth 1 (window-fringes win)))
+                        (default-font-width)
+                      0)))
            (hpix (- (nth 3 edges) (nth 1 edges)))
-           (ch (frame-char-height frame))
-           (avail-h (max 16 (- hpix (* 3 ch))))
+           (ch (default-font-height))
+           ;; A line and some space above and below it.
+           (controls (+ (max ch gpu-video--bar-height) 8))
+           (inside gpu-video-controls-inside)
+           (avail-h (max 16 (if inside hpix (- hpix controls))))
            (natural (gpu-video-size frame))
            (aspect (if (and natural (> (cdr natural) 0))
                        (/ (float (car natural)) (cdr natural))
@@ -959,19 +1066,29 @@ video's natural aspect ratio when known."
       (when (> th avail-h)
         (setq th avail-h
               tw (max 1 (round (* th aspect)))))
-      (unless (and (= tw gpu-video--width) (= th gpu-video--height))
-        (setq gpu-video--width tw
-              gpu-video--height th)
-        (let ((p (marker-position gpu-video--vid-marker)))
-          (when p
-            (with-silent-modifications
-              (put-text-property p (1+ p) 'display
-                                 `(space :width (,tw) :height (,th)))))))
+      (setq gpu-video--width tw
+            gpu-video--height th
+            ;; A narrow video has wider controls, if the window has room.
+            gpu-video--controls-width
+            (max tw (min wpix (* 45 (default-font-width)))))
+      (when-let* ((p (marker-position gpu-video--vid-marker))
+                  (space `(space :width (,tw)
+                                 :height (,(max 1 (if inside
+                                                      (- th controls)
+                                                    th)))))
+                  ((not (equal space (get-text-property p 'display)))))
+        (with-silent-modifications
+          (put-text-property p (1+ p) 'display space)))
       (let ((vis (pos-visible-in-window-p gpu-video--vid-marker win t)))
         (unless (if (and vis (listp vis))
-                    (gpu-video-move (+ (nth 0 edges) (nth 0 vis))
-                                    (+ (nth 1 edges) (nth 1 vis))
-                                    tw th edges frame)
+                    (let ((y (+ (nth 1 edges) (nth 1 vis))))
+                      (when (and inside gpu-video--drawn)
+                        (setf (nth 3 edges)
+                              ;; An empty rectangle would mean no clipping.
+                              (max (1+ (nth 1 edges))
+                                   (min (nth 3 edges) (+ y (- th controls))))))
+                      (gpu-video-move (+ (nth 0 edges) (nth 0 vis)) y
+                                      tw th edges frame))
                   (gpu-video-move 0 -32768 tw th nil frame))
           ;; The frame has lost its video, as after a reset of the GPU.
           ;; Have `gpu-video--sync' open it again.
@@ -1011,6 +1128,22 @@ If the video cannot be opened, stop BUF's playback and say so."
       (setq gpu-video--ctrl-start nil)
       (set-buffer-modified-p nil))))
 
+(defun gpu-video--note-command ()
+  "Show the controls inside the video for a while."
+  (setq gpu-video--active (float-time)))
+
+(defun gpu-video--note-mouse (win)
+  "Show the controls inside the video for a while if the mouse moved in WIN."
+  (let ((mouse (mouse-pixel-position)))
+    (unless (equal mouse gpu-video--mouse)
+      (pcase-let ((`(,left ,top ,right ,bottom) (window-pixel-edges win))
+                  (`(,frame ,x . ,y) mouse))
+        (when (and gpu-video--mouse x y
+                   (eq frame (window-frame win))
+                   (<= left x right) (<= top y bottom))
+          (gpu-video--note-command)))
+      (setq gpu-video--mouse mouse))))
+
 (defun gpu-video--sync (buf)
   "Drive playback for BUF: claim, position and redraw as needed.
 Runs on the per-buffer timer.  There is one video player per frame: with
@@ -1036,11 +1169,15 @@ several video buffers visible, the one selected last plays."
             (gpu-video--claim buf frame))
           (if-let* ((reason (gpu-video-error frame)))
               (gpu-video--show-error buf reason)
-            (gpu-video--fit buf win frame)
-            (let ((now (float-time)))
-              (when (> (- now gpu-video--last-draw) 0.2)
-                (setq gpu-video--last-draw now)
-                (gpu-video--draw-controls buf)))))
+            ;; What measures text uses the selected window.
+            (with-selected-window win
+              (gpu-video--fit buf win frame)
+              (let ((now (float-time)))
+                (when (> (- now gpu-video--last-draw) 0.2)
+                  (setq gpu-video--last-draw now)
+                  (when gpu-video-controls-inside
+                    (gpu-video--note-mouse win))
+                  (gpu-video--draw-controls buf))))))
          ((eq (frame-parameter frame 'gpu-video-owner) buf)
           ;; We own the player but are not visible: park it off-screen.
           (gpu-video-move 0 -32768
@@ -1076,8 +1213,10 @@ several video buffers visible, the one selected last plays."
                         'display '(space :width (16) :height (16))
                         'gpu-video t))
     (setq gpu-video--vid-marker (copy-marker (1- (point))))
-    (insert "\n\n")
-    (setq gpu-video--ctrl-start (copy-marker (point) nil))
+    (insert (propertize "\n" 'line-spacing 4))
+    (setq gpu-video--ctrl-start (copy-marker (point) nil)
+          gpu-video--drawn nil)
+    (gpu-video--note-command)
     (gpu-video--draw-controls (current-buffer))
     ;; If point were below the video, a window that gets smaller would
     ;; scroll the video out of view.
@@ -1164,6 +1303,7 @@ The video autoplays and loops, with play/pause and a clickable timeline.
   (auto-save-mode -1)
   ;; This stays when the major mode changes.
   (add-hook 'write-file-functions #'gpu-video--refuse-save nil t)
+  (add-hook 'post-command-hook #'gpu-video--note-command nil t)
   (add-hook 'kill-buffer-hook
             (lambda () (gpu-video--teardown (current-buffer))) nil t)
   (add-hook 'change-major-mode-hook
