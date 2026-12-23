@@ -2510,6 +2510,12 @@ background.
 Only available on macOS, if non-@code{nil}, set the titlebar and
 toolbar to be transparent.  This effectively sets the background color
 of both to match the Emacs background color.
+
+@vindex undecorated-round@r{, a frame parameter}
+@item undecorated-round
+Only available on macOS, if non-@code{nil}, remove the title bar and the
+tool bar of this frame's window-system window.  Unlike the window of an
+@code{undecorated} frame, the window keeps its round corners.
 @end table
 
 
