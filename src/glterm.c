@@ -36,7 +36,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
    from the color atlas, and an image from its own texture.  Cairo
    rasterizes the glyphs and the images, with the fonts and patterns
    that Emacs draws with elsewhere, so that they look the same.  All
-   colors have premultiplied alpha.  */
+   colors have premultiplied alpha.
+
+   The compositor thread draws the overlays of gfxcomp.h on top of the
+   copy in the window, as triangles whose edges can lie anywhere.  */
 
 #include <config.h>
 
@@ -82,6 +85,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 # include <wayland-egl.h>
 #endif
 
+#include "gfxcomp.h"
 #include "gfxdrv.h"
 #include "glterm.h"
 
@@ -182,6 +186,10 @@ struct gl_frame
   GLuint texture, fbo;
   int width, height;
 
+  /* A copy of an earlier content that fades out, or 0.  It has the size
+     of the render target.  */
+  GLuint snapshot;
+
   /* Device pixels per pixel of the frame.  */
   int scale;
 
@@ -208,21 +216,17 @@ struct gl_frame
   xcb_present_event_t present_event;
 #endif
 
-  /* The rest is guarded by gl_comp_mutex.  While a cycle is open, the
-     render target and its size belong to the thread that draws, and
-     nothing presents them.  */
+  /* The overlays, and whether there is something to present.  */
+  struct gfx_comp comp;
+
+  /* The rest is guarded by gfx_comp_mutex.  While a cycle is open, the
+     render target, its size and the snapshot belong to the thread that
+     draws, and nothing presents them.  */
 
   bool in_cycle;
 
   /* EGL_NO_SURFACE while the frame has no window to show it in.  */
   EGLSurface surface;
-
-  /* Whether the compositor thread is to show the render target.  */
-  bool dirty;
-
-  /* When the last cycle ended if it left the render target in a state
-     that is not to be shown yet, else 0.  */
-  double held;
 
   /* When the last present was made, and whether the window system has
      yet to report that it takes the next one.  */
@@ -230,7 +234,8 @@ struct gl_frame
   bool pending;
 
   /* Whether the compositor thread could have presented the frame but for
-     an open cycle or the state above, and has not done so since.  */
+     an open cycle or drawing that is held back, and has not done so
+     since.  */
   bool awaited;
 
   /* What the GPU signals when it has finished the last cycle, and the
@@ -255,7 +260,7 @@ struct gl_frame
 #endif
 };
 
-/* The compositor thread reads this list with gl_comp_mutex locked.  */
+/* The compositor thread reads this list with gfx_comp_mutex locked.  */
 static struct gl_frame *gl_frames;
 
 /* The frame of the innermost open cycle.  Input that arrives while one
@@ -1035,10 +1040,9 @@ gl_image_texture (struct image *img, int scale)
    The other threads create and destroy the surfaces of the windows, the
    latter when the frame is not being presented.  */
 
-/* Guards the last members of struct gl_frame, gl_frames, and what
-   follows here.  Take it for a short time only.  gl_frame_done is called
-   with it held.  */
-static pthread_mutex_t gl_comp_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* gfx_comp_mutex guards the last members of struct gl_frame, gl_frames,
+   and what follows here.  Take it for a short time only.  gl_frame_done
+   is called with it held.  */
 
 /* Signaled when the thread is done with the render target of
    gl_comp_frame, and when it is done with that frame.  */
@@ -1075,9 +1079,8 @@ static const double GL_REFRESH = 1.0 / 60;
 static bool gl_unreported;
 #endif
 
-/* A cycle that left the render target in a state not to be shown yet
-   stops holding back an earlier present after this many seconds.  */
-static const double GL_HOLD_TIMEOUT = 0.25;
+/* How long to wait after a present that failed.  */
+static const double GL_RETRY_TIME = 0.1;
 
 static double
 gl_now (void)
@@ -1085,18 +1088,6 @@ gl_now (void)
   struct timespec ts;
   clock_gettime (CLOCK_MONOTONIC, &ts);
   return ts.tv_sec + ts.tv_nsec / 1e9;
-}
-
-static void
-gl_comp_lock (void)
-{
-  pthread_mutex_lock (&gl_comp_mutex);
-}
-
-static void
-gl_comp_unlock (void)
-{
-  pthread_mutex_unlock (&gl_comp_mutex);
 }
 
 /* Have the thread look at its frames now.  Call this with the lock
@@ -1117,7 +1108,7 @@ static bool
 gl_comp_wait_until (double end)
 {
   struct timespec ts = { .tv_sec = end, .tv_nsec = (end - floor (end)) * 1e9 };
-  return pthread_cond_timedwait (&gl_comp_cond, &gl_comp_mutex, &ts) == 0;
+  return pthread_cond_timedwait (&gl_comp_cond, &gfx_comp_mutex, &ts) == 0;
 }
 
 /* Wait up to SECS seconds until the compositor thread has shown what it
@@ -1126,10 +1117,10 @@ static void
 gl_wait_presented (struct gl_frame *g, double secs)
 {
   double end = gl_now () + secs;
-  gl_comp_lock ();
-  while ((g->dirty || gl_comp_frame == g) && gl_comp_wait_until (end))
+  gfx_comp_lock ();
+  while ((g->comp.dirty || gl_comp_frame == g) && gl_comp_wait_until (end))
     ;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
 }
 
 /* What follows runs in the compositor thread.  */
@@ -1139,31 +1130,26 @@ gl_wait_presented (struct gl_frame *g, double secs)
 static double
 gl_comp_due (struct gl_frame *g, double now)
 {
-  if (!g->dirty || g->surface == EGL_NO_SURFACE)
+  if (!gfx_comp_changed_p (&g->comp) || g->surface == EGL_NO_SURFACE)
     return INFINITY;
+#ifndef HAVE_PGTK
+  if (g->destroyed)
+    return INFINITY;
+#endif
   if (g->pending)
     {
       double timeout = GL_REPORT_TIMEOUT;
 #ifndef HAVE_PGTK
-      if (g->destroyed)
-	return INFINITY;
       if (gl_unreported)
 	timeout = GL_REFRESH;
 #endif
       if (now < g->presented + timeout)
 	return g->presented + timeout;
     }
-  if (g->in_cycle)
-    {
-      g->awaited = true;
-      return INFINITY;
-    }
-  if (g->held && now < g->held + GL_HOLD_TIMEOUT)
-    {
-      g->awaited = true;
-      return g->held + GL_HOLD_TIMEOUT;
-    }
-  return now;
+  double due = g->in_cycle ? INFINITY : gfx_comp_due (&g->comp);
+  if (due > now && (g->in_cycle || g->comp.held > 0))
+    g->awaited = true;
+  return due;
 }
 
 #ifdef HAVE_PGTK
@@ -1191,9 +1177,9 @@ static gboolean
 gl_shown_changed (gpointer data)
 {
   struct gl_frame *g = data;
-  gl_comp_lock ();
+  gfx_comp_lock ();
   g->shown_source = 0;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
   gtk_widget_queue_draw (FRAME_GTK_WIDGET (g->f));
 
   /* The picture that cairo drew is as large, and not needed.  */
@@ -1236,7 +1222,7 @@ gl_comp_handle_events (void)
 	if (g->surface == EGL_NO_SURFACE)
 	  continue;
 	else if (g->window == exposed)
-	  g->dirty = true;
+	  g->comp.dirty = true;
 	else if (g->window == destroyed)
 	  g->destroyed = true;
 	else if (g->window == presented)
@@ -1260,7 +1246,7 @@ gl_comp_sleep (double secs)
      this thread is needed, or it would wake up for all input.  */
   bool read_p = false;
   for (struct gl_frame *g = gl_frames; g; g = g->next)
-    read_p |= g->dirty && g->pending;
+    read_p |= gfx_comp_changed_p (&g->comp) && g->pending;
   if (read_p && wl_display_get_error (gl_wl_display) == 0)
     {
       if (wl_display_prepare_read_queue (gl_wl_display, gl_queue) != 0)
@@ -1276,7 +1262,7 @@ gl_comp_sleep (double secs)
 #endif
 
   gl_comp_asleep = true;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
   int ready = poll (fds, n, timeout);
 
 #ifdef HAVE_PGTK
@@ -1294,7 +1280,7 @@ gl_comp_sleep (double secs)
     }
 #endif
 
-  gl_comp_lock ();
+  gfx_comp_lock ();
   gl_comp_asleep = false;
   eventfd_t count;
   if (ready > 0 && fds[0].revents)
@@ -1310,8 +1296,131 @@ gl_comp_lost (gpointer data)
   return G_SOURCE_REMOVE;
 }
 
+/* A corner of a triangle of an overlay, in device pixels from the top left
+   corner of the window.  */
+struct gl_overlay_vertex
+{
+  GLfloat x, y;
+  GLfloat color[4];
+  GLuint kind;			/* enum gfx_quad_kind */
+};
+
+/* The overlays of the present that is being made.  */
+enum { GL_MAX_OVERLAY_VERTICES = 6 * 4096 };
+static struct gl_overlay_vertex gl_overlays[GL_MAX_OVERLAY_VERTICES];
+static int gl_overlay_count;
+
+/* The callback of gfx_comp_draw for the frame DATA.  */
+static void
+gl_add_overlay (void *data, const struct gfx_quad *quad)
+{
+  static const int corners[6] = { 0, 1, 2, 0, 2, 3 };
+  struct gl_frame *g = data;
+  if (gl_overlay_count + 6 > GL_MAX_OVERLAY_VERTICES)
+    return;
+  for (int i = 0; i < 6; i++)
+    gl_overlays[gl_overlay_count++] = (struct gl_overlay_vertex)
+      {
+	.x = quad->x[corners[i]] * g->scale,
+	.y = quad->y[corners[i]] * g->scale,
+	.color = { quad->r * quad->a, quad->g * quad->a, quad->b * quad->a,
+		   quad->a },
+	.kind = quad->kind,
+      };
+}
+
+static const char gl_overlay_vertex_shader[] = "#version 300 es\n\
+layout (location = 0) in vec2 position;\n\
+layout (location = 1) in vec4 color;\n\
+layout (location = 2) in uint kind;\n\
+uniform highp vec2 window_size;\n\
+flat out mediump vec4 quad_color;\n\
+flat out lowp uint quad_kind;\n\
+void main ()\n\
+{\n\
+  quad_color = color;\n\
+  quad_kind = kind;\n\
+  vec2 pos = position / window_size * 2.0 - 1.0;\n\
+  gl_Position = vec4 (pos.x, - pos.y, 0.0, 1.0);\n\
+}\n";
+
+/* The textures cover the window from its top left corner on.  */
+static const char gl_overlay_fragment_shader[] = "#version 300 es\n\
+flat in mediump vec4 quad_color;\n\
+flat in lowp uint quad_kind;\n\
+uniform highp vec2 window_size;\n\
+uniform mediump sampler2D snapshot;\n\
+uniform mediump sampler2D target;\n\
+layout (location = 0) out mediump vec4 result;\n\
+void main ()\n\
+{\n\
+  highp ivec2 texel = ivec2 (gl_FragCoord.x, window_size.y - gl_FragCoord.y);\n\
+  if (quad_kind == 0u)\n\
+    result = quad_color;\n\
+  else if (quad_kind == 1u)\n\
+    result = quad_color.a * texelFetch (snapshot, texel, 0);\n\
+  else\n\
+    result = quad_color.a * texelFetch (target, texel, 0);\n\
+}\n";
+
+/* Only the compositor thread uses this program.  */
+static GLuint gl_overlay_program;
+static GLint gl_window_size;
+
+/* Set up the context of the compositor thread to draw the overlays.  */
+static void
+gl_prepare_overlays (void)
+{
+  glUseProgram (gl_overlay_program);
+  gl_window_size = glGetUniformLocation (gl_overlay_program, "window_size");
+  glUniform1i (glGetUniformLocation (gl_overlay_program, "snapshot"), 0);
+  glUniform1i (glGetUniformLocation (gl_overlay_program, "target"), 1);
+
+  GLuint vertex_array, vertex_buffer;
+  glGenVertexArrays (1, &vertex_array);
+  glBindVertexArray (vertex_array);
+  glGenBuffers (1, &vertex_buffer);
+  glBindBuffer (GL_ARRAY_BUFFER, vertex_buffer);
+  int stride = sizeof (struct gl_overlay_vertex);
+  glVertexAttribPointer (0, 2, GL_FLOAT, GL_FALSE, stride,
+			 (void *) offsetof (struct gl_overlay_vertex, x));
+  glVertexAttribPointer (1, 4, GL_FLOAT, GL_FALSE, stride,
+			 (void *) offsetof (struct gl_overlay_vertex, color));
+  glVertexAttribIPointer (2, 1, GL_UNSIGNED_INT, stride,
+			  (void *) offsetof (struct gl_overlay_vertex, kind));
+  for (int i = 0; i < 3; i++)
+    glEnableVertexAttribArray (i);
+
+  glEnable (GL_BLEND);
+  glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+/* Draw the overlays of G to its surface, which is WIDTH x HEIGHT
+   pixels.  */
+static void
+gl_draw_overlays (struct gl_frame *g, int width, int height)
+{
+  glViewport (0, 0, width, height);
+  glUniform2f (gl_window_size, width, height);
+  /* Binding the textures is what makes the drawing of the other context
+     visible in this one.  */
+  glActiveTexture (GL_TEXTURE0);
+  glBindTexture (GL_TEXTURE_2D, g->snapshot);
+  glActiveTexture (GL_TEXTURE1);
+  glBindTexture (GL_TEXTURE_2D, g->texture);
+  glBufferData (GL_ARRAY_BUFFER, gl_overlay_count * sizeof *gl_overlays,
+		gl_overlays, GL_STREAM_DRAW);
+  glDrawArrays (GL_TRIANGLES, 0, gl_overlay_count);
+  /* A texture that the other context deletes stays as long as it is
+     bound here.  */
+  glBindTexture (GL_TEXTURE_2D, 0);
+  glActiveTexture (GL_TEXTURE0);
+  glBindTexture (GL_TEXTURE_2D, 0);
+}
+
 /* Copy the render target of G to its surface, which is current, with the
-   framebuffer object FBO, and clear the rest with BACKGROUND.  */
+   framebuffer object FBO, clear the rest with BACKGROUND, and draw the
+   overlays.  */
 static void
 gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
 {
@@ -1342,10 +1451,12 @@ gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
 		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
   glFramebufferTexture2D (GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 			  GL_TEXTURE_2D, 0, 0);
+  if (gl_overlay_count > 0)
+    gl_draw_overlays (g, window_width, window_height);
 }
 
-/* Show the render target of G in its window.  The lock is held, but not
-   all the time.  */
+/* Advance the effects of G, and show its render target with the overlays
+   in its window.  The lock is held, but not all the time.  */
 static void
 gl_comp_present (struct gl_frame *g, GLuint fbo)
 {
@@ -1357,10 +1468,22 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
     gl_unreported = true;
 #endif
   g->drawn = NULL;
-  g->dirty = g->awaited = false;
+  g->awaited = false;
+
+  double now = gl_now ();
+  unsigned reasons = gfx_comp_step (&g->comp, now);
+  gl_overlay_count = 0;
+  gfx_comp_draw (&g->comp, now, gl_add_overlay, g);
+  if (gfx_latency_on_p ())
+    gfx_latency_record (&(struct gfx_latency_sample)
+			{ .input = g->comp.scene.latency_input,
+			  .draw = g->comp.scene.latency_draw,
+			  .queued = now, .reasons = reasons });
+  gfx_comp_presented (&g->comp, now);
+
   gl_comp_frame = g;
   gl_comp_copying = true;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
 
 #ifdef HAVE_PGTK
   int width = g->width, height = g->height, scale = g->scale;
@@ -1378,12 +1501,12 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
     }
   glDeleteSync (drawn);
 
-  gl_comp_lock ();
+  gfx_comp_lock ();
   glDeleteSync (g->copied);
   g->copied = copied;
   gl_comp_copying = false;
   pthread_cond_broadcast (&gl_comp_cond);
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
 
 #ifdef HAVE_PGTK
   struct wl_callback *callback = NULL;
@@ -1416,9 +1539,14 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
   xcb_flush (gl_connection);
 #endif
 
-  gl_comp_lock ();
+  gfx_comp_lock ();
   g->presented = gl_now ();
   g->pending = shown;
+  if (!shown)
+    {
+      g->comp.dirty = true;
+      g->comp.wake = g->presented + GL_RETRY_TIME;
+    }
 #ifdef HAVE_PGTK
   if (g->callback)
     wl_callback_destroy (g->callback);
@@ -1446,8 +1574,9 @@ gl_comp_run (void *arg)
 		  gl_comp_context);
   GLuint fbo;
   glGenFramebuffers (1, &fbo);
+  gl_prepare_overlays ();
 
-  gl_comp_lock ();
+  gfx_comp_lock ();
   while (!gl_comp_quit)
     {
       gl_comp_handle_events ();
@@ -1465,7 +1594,7 @@ gl_comp_run (void *arg)
       else
 	gl_comp_sleep (next - now);
     }
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
 
   eglMakeCurrent (gl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   eglReleaseThread ();
@@ -1481,10 +1610,10 @@ gl_comp_stop (double secs)
 {
   if (!gl_comp_running)
     return true;
-  gl_comp_lock ();
+  gfx_comp_lock ();
   gl_comp_quit = true;
   gl_comp_wake ();
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
   if (secs < INFINITY)
     {
       struct timespec end = timespec_add (current_timespec (),
@@ -1540,20 +1669,20 @@ gl_comp_start (const EGLint *attributes)
 static void
 gl_destroy_surface (struct gl_frame *g)
 {
-  gl_comp_lock ();
+  gfx_comp_lock ();
   while (gl_comp_frame == g)
-    pthread_cond_wait (&gl_comp_cond, &gl_comp_mutex);
+    pthread_cond_wait (&gl_comp_cond, &gfx_comp_mutex);
   EGLSurface surface = g->surface;
   g->surface = EGL_NO_SURFACE;
-  g->needs_present |= g->dirty;
-  g->dirty = g->pending = g->awaited = false;
+  g->needs_present |= g->comp.dirty;
+  g->comp.dirty = g->comp.fading = g->pending = g->awaited = false;
 #ifdef HAVE_PGTK
   if (g->callback)
     wl_callback_destroy (g->callback);
   g->callback = NULL;
   g->shown_width = g->shown_height = 0;
 #endif
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
 
   if (surface != EGL_NO_SURFACE)
     eglDestroySurface (gl_display, surface);
@@ -1577,9 +1706,9 @@ gl_destroy_surface (struct gl_frame *g)
       xcb_change_window_attributes (gl_events, g->window, XCB_CW_EVENT_MASK,
 				    &no_events);
       xcb_flush (gl_events);
-      gl_comp_lock ();
+      gfx_comp_lock ();
       gl_comp_wake ();
-      gl_comp_unlock ();
+      gfx_comp_unlock ();
     }
 #endif
 }
@@ -1589,13 +1718,13 @@ gl_destroy_surface (struct gl_frame *g)
 static bool
 gl_set_surface (struct gl_frame *g, EGLSurface surface)
 {
-  gl_comp_lock ();
+  gfx_comp_lock ();
   g->surface = surface;
 #ifndef HAVE_PGTK
   g->destroyed = false;
 #endif
   gl_comp_wake ();
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
   return surface != EGL_NO_SURFACE;
 }
 
@@ -1684,9 +1813,9 @@ gl_paint_widget (struct frame *f, cairo_t *cr)
       /* Otherwise the desktop would shine through for a moment.  */
       gl_wait_presented (g, 0.1);
     }
-  gl_comp_lock ();
+  gfx_comp_lock ();
   int shown_width = g->shown_width, shown_height = g->shown_height;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
 
   GLubyte bg[4];
   gl_unpack_color (FRAME_BACKGROUND_PIXEL (f), bg);
@@ -1769,22 +1898,43 @@ gl_prepare_surface (struct gl_frame *g)
 
 #endif /* !HAVE_PGTK */
 
-/* Have the compositor thread show the render target of G.  */
+/* Prepare the window of G for a present.  Return false if G has nothing
+   to show or no window.  */
+static bool
+gl_prepare_present (struct gl_frame *g)
+{
+  return g->texture && gl_prepare_surface (g);
+}
+
+/* Have the compositor thread show the render target of G and its
+   overlays as they are now.  The lock is held, and gl_prepare_present
+   has returned true.  */
+static void
+gl_publish (struct gl_frame *g)
+{
+  g->comp.next.width = FRAME_PIXEL_WIDTH (g->f);
+  g->comp.next.height = FRAME_PIXEL_HEIGHT (g->f);
+  gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), g->background);
+  /* If this is false, the thread is waiting until it can present.  */
+  if (!gfx_comp_changed_p (&g->comp) || !g->pending || g->awaited)
+    gl_comp_wake ();
+  g->comp.requested |= !g->needs_present;
+  gfx_comp_publish (&g->comp, g->f);
+  g->needs_present = false;
+}
+
+/* Show the render target of G and its overlays as they are now.  */
 static void
 gl_present (struct gl_frame *g)
 {
-  g->needs_present = true;
-  if (!g->texture || !gl_prepare_surface (g))
-    return;
-  gl_comp_lock ();
-  gl_unpack_color (FRAME_BACKGROUND_PIXEL (g->f), g->background);
-  g->held = 0;
-  /* If this is false, the thread is waiting until it can present.  */
-  if (!g->dirty || !g->pending || g->awaited)
-    gl_comp_wake ();
-  g->dirty = true;
-  gl_comp_unlock ();
-  g->needs_present = false;
+  if (!gl_prepare_present (g))
+    {
+      g->needs_present = true;
+      return;
+    }
+  gfx_comp_lock ();
+  gl_publish (g);
+  gfx_comp_unlock ();
 }
 
 
@@ -1799,21 +1949,33 @@ gl_compile_shader (GLenum type, const char *source)
   return shader;
 }
 
+/* Return a new program of the shaders with the source VERTEX and
+   FRAGMENT, or 0 if they do not work.  */
+static GLuint
+gl_link_program (const char *vertex, const char *fragment)
+{
+  GLuint shaders[2] = { gl_compile_shader (GL_VERTEX_SHADER, vertex),
+			gl_compile_shader (GL_FRAGMENT_SHADER, fragment) };
+  GLuint program = glCreateProgram ();
+  for (int i = 0; i < 2; i++)
+    {
+      glAttachShader (program, shaders[i]);
+      glDeleteShader (shaders[i]);
+    }
+  glLinkProgram (program);
+  GLint linked = 0;
+  glGetProgramiv (program, GL_LINK_STATUS, &linked);
+  return linked ? program : 0;
+}
+
 /* Create the objects that all frames share.  */
 static bool
 gl_create_objects (void)
 {
-  GLuint vertex = gl_compile_shader (GL_VERTEX_SHADER, gl_vertex_shader);
-  GLuint fragment = gl_compile_shader (GL_FRAGMENT_SHADER, gl_fragment_shader);
-  gl_program = glCreateProgram ();
-  glAttachShader (gl_program, vertex);
-  glAttachShader (gl_program, fragment);
-  glLinkProgram (gl_program);
-  glDeleteShader (vertex);
-  glDeleteShader (fragment);
-  GLint linked = 0;
-  glGetProgramiv (gl_program, GL_LINK_STATUS, &linked);
-  if (!linked)
+  gl_program = gl_link_program (gl_vertex_shader, gl_fragment_shader);
+  gl_overlay_program = gl_link_program (gl_overlay_vertex_shader,
+					gl_overlay_fragment_shader);
+  if (!gl_program || !gl_overlay_program)
     return false;
   glUseProgram (gl_program);
   gl_target_size = glGetUniformLocation (gl_program, "target_size");
@@ -1855,6 +2017,8 @@ gl_create_objects (void)
   gl_color.texture = gl_new_argb_texture (gl_color.size, gl_color.size);
   gl_color_texture = gl_color.texture;
   gl_reset_atlases ();
+  /* The compositor thread uses one of the programs.  */
+  glFinish ();
   return glGetError () == GL_NO_ERROR;
 }
 
@@ -2123,6 +2287,19 @@ gl_scale_changed (GtkWidget *widget, GParamSpec *property, gpointer data)
 }
 #endif
 
+/* Free the snapshot of G, and end the fade if it is still running.  A
+   cycle is open.  */
+static void
+gl_free_snapshot (struct gl_frame *g)
+{
+  glDeleteTextures (1, &g->snapshot);
+  g->snapshot = 0;
+  g->comp.next.fade_duration = 0;
+  gfx_comp_lock ();
+  g->comp.scene.fade_duration = 0;
+  gfx_comp_unlock ();
+}
+
 /* Make the render target of G as large as its frame, in device pixels.  */
 static void
 gl_resize_target (struct gl_frame *g)
@@ -2138,6 +2315,8 @@ gl_resize_target (struct gl_frame *g)
   if (g->texture && g->width == width && g->height == height)
     return;
 
+  if (g->snapshot)
+    gl_free_snapshot (g);
   if (g->texture)
     glDeleteTextures (1, &g->texture);
   else
@@ -2172,30 +2351,63 @@ gl_limit_lag (void)
     }
 }
 
-/* Close the cycle of G, if one is open, and return to the one around
-   it.  */
+/* Have the compositor thread leave the textures of G alone.  */
 static void
-gl_close_cycle (struct gl_frame *g)
+gl_claim_target (struct gl_frame *g)
+{
+  gfx_comp_lock ();
+  g->in_cycle = true;
+  while (gl_comp_frame == g && gl_comp_copying)
+    pthread_cond_wait (&gl_comp_cond, &gfx_comp_mutex);
+  GLsync copied = g->copied;
+  g->copied = NULL;
+  gfx_comp_unlock ();
+  if (copied)
+    {
+      glWaitSync (copied, 0, GL_TIMEOUT_IGNORED);
+      glDeleteSync (copied);
+    }
+}
+
+/* Let the compositor thread use the textures of G again when the GPU has
+   finished what was drawn before DRAWN.  The lock is held.  */
+static void
+gl_release_target (struct gl_frame *g, GLsync drawn)
+{
+  glDeleteSync (g->drawn);
+  g->drawn = drawn;
+  g->in_cycle = false;
+}
+
+/* Close the cycle of G, if one is open, and return to the one around
+   it.  PRESENT_P means that the drawing is to be shown now.  */
+static void
+gl_close_cycle (struct gl_frame *g, bool present_p)
 {
   if (!g->in_cycle)
     return;
   if (gl_cycle_frame == g)
     gl_flush ();
-  double now = gl_now ();
   if (!gl_past_cycle)
     {
       gl_past_cycle = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-      gl_past_cycle_end = now;
+      gl_past_cycle_end = gl_now ();
     }
   GLsync drawn = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
   glFlush ();
-
-  gl_comp_lock ();
-  glDeleteSync (g->drawn);
-  g->drawn = drawn;
-  g->in_cycle = false;
-  g->held = now;
-  gl_comp_unlock ();
+  present_p = present_p && gl_prepare_present (g);
+  g->needs_present = true;
+  gfx_comp_lock ();
+  gl_release_target (g, drawn);
+  if (present_p)
+    gl_publish (g);
+  else
+    {
+      gfx_comp_hold (&g->comp);
+      if (g->awaited)
+	gl_comp_wake ();
+    }
+  gfx_comp_unlock ();
 
   if (gl_cycle_frame == g)
     {
@@ -2208,7 +2420,7 @@ gl_close_cycle (struct gl_frame *g)
 static void
 gl_free_frame (struct gl_frame *g)
 {
-  gl_close_cycle (g);
+  gl_close_cycle (g, false);
   if (g->present_source)
     g_source_remove (g->present_source);
   gl_destroy_surface (g);
@@ -2222,18 +2434,19 @@ gl_free_frame (struct gl_frame *g)
     {
       glDeleteFramebuffers (1, &g->fbo);
       glDeleteTextures (1, &g->texture);
+      glDeleteTextures (1, &g->snapshot);
       glDeleteSync (g->drawn);
       glDeleteSync (g->copied);
     }
   gl_leave ();
   gfx_free_frame_state (g->f);
 
-  gl_comp_lock ();
+  gfx_comp_lock ();
   struct gl_frame **p = &gl_frames;
   while (*p != g)
     p = &(*p)->next;
   *p = g->next;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
   xfree (g);
 }
 
@@ -2265,25 +2478,19 @@ gl_drv_begin_frame (struct frame *f)
     gl_lost ();
   gl_limit_lag ();
 
-  gl_comp_lock ();
+  gfx_comp_lock ();
   /* When one cycle follows the other, the compositor thread would hardly
      get the render target otherwise.  */
-  if (g->awaited && !g->held)
+  if (g->awaited && !g->comp.held)
     for (double end = gl_now () + 0.005;
 	 g->awaited && gl_comp_wait_until (end); )
       ;
-  g->in_cycle = true;
-  while (gl_comp_frame == g && gl_comp_copying)
-    pthread_cond_wait (&gl_comp_cond, &gl_comp_mutex);
-  GLsync copied = g->copied;
-  g->copied = NULL;
-  gl_comp_unlock ();
-  if (copied)
-    {
-      glWaitSync (copied, 0, GL_TIMEOUT_IGNORED);
-      glDeleteSync (copied);
-    }
+  gfx_comp_unlock ();
+  gl_claim_target (g);
 
+  /* No scene has the fade any more.  */
+  if (g->snapshot && g->comp.next.fade_duration == 0)
+    gl_free_snapshot (g);
   gl_resize_target (g);
   gl_reset_clip (g);
   gl_cycle_frame = g;
@@ -2293,17 +2500,8 @@ static void
 gl_drv_end_frame (struct frame *f, bool present_p)
 {
   struct gl_frame *g = gl_frame (f);
-  gl_close_cycle (g);
-  if (present_p)
-    gl_present (g);
-  else
-    {
-      g->needs_present = true;
-      gl_comp_lock ();
-      if (g->awaited)
-	gl_comp_wake ();
-      gl_comp_unlock ();
-    }
+  gfx_comp_drawn (&g->comp);
+  gl_close_cycle (g, present_p);
   gl_leave ();
   /* gl_recover does nothing if it runs while a cycle is open.  */
   if (gl_lost_p)
@@ -2313,7 +2511,9 @@ gl_drv_end_frame (struct frame *f, bool present_p)
 static void
 gl_drv_present (struct frame *f)
 {
-  gl_present (gl_frame (f));
+  struct gl_frame *g = gl_frame (f);
+  if (!g->in_cycle)
+    gl_present (g);
   gl_leave ();
 }
 
@@ -2741,6 +2941,43 @@ gl_drv_cursor_color (struct frame *f)
 #endif
 }
 
+static struct gfx_comp *
+gl_drv_comp (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  return g ? &g->comp : NULL;
+}
+
+static struct frame *
+gl_drv_focus_frame (struct frame *f)
+{
+  return FRAME_DISPLAY_INFO (f)->x_focus_frame;
+}
+
+static bool
+gl_drv_take_snapshot (struct frame *f)
+{
+  struct gl_frame *g = gl_frame (f);
+  if (!g->texture || g->in_cycle || !gl_enter ())
+    return false;
+  gl_claim_target (g);
+  if (!g->snapshot)
+    g->snapshot = gl_new_texture (GL_RGBA8, g->width, g->height);
+  glActiveTexture (GL_TEXTURE0 + GL_UNIT_UPLOAD);
+  glBindTexture (GL_TEXTURE_2D, g->snapshot);
+  glBindFramebuffer (GL_READ_FRAMEBUFFER, g->fbo);
+  glCopyTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, 0, 0, g->width, g->height);
+  GLsync drawn = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  glFlush ();
+  gfx_comp_lock ();
+  gl_release_target (g, drawn);
+  if (g->awaited)
+    gl_comp_wake ();
+  gfx_comp_unlock ();
+  gl_leave ();
+  return true;
+}
+
 static struct gfx_driver gl_driver =
 {
   .name = "opengl",
@@ -2771,6 +3008,10 @@ static struct gfx_driver gl_driver =
   .frame_foreground = gl_drv_frame_foreground,
   .frame_background = gl_drv_frame_background,
   .cursor_color = gl_drv_cursor_color,
+  .comp = gl_drv_comp,
+  .now = gl_now,
+  .focus_frame = gl_drv_focus_frame,
+  .take_snapshot = gl_drv_take_snapshot,
 };
 
 
@@ -2898,10 +3139,10 @@ gl_enable_frame (struct frame *f)
   g->f = f;
   g->scale = 1;
   g->surface = EGL_NO_SURFACE;
-  gl_comp_lock ();
+  gfx_comp_lock ();
   g->next = gl_frames;
   gl_frames = g;
-  gl_comp_unlock ();
+  gfx_comp_unlock ();
   gfx_drv = &gl_driver;
   gl_patch_terminal (f);
 #ifdef HAVE_PGTK

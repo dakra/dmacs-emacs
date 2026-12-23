@@ -324,6 +324,12 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
   if (!comp || !gfx_settings.animations)
     return false;
 
+  /* Most overlays would fill a hollow cursor, such as the one of a frame
+     without the focus.  Leave it to redisplay.  */
+  struct window *w = XWINDOW (f->selected_window);
+  bool overlay = gfx_overlay_cursor_p ();
+  bool hollow = overlay && w->phys_cursor_type == HOLLOW_BOX_CURSOR;
+
   struct gfx_cursor *old = &comp->next.cursor, new = *old;
   if (width <= 0 || height <= 0)
     new.hidden = true;
@@ -331,7 +337,7 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
     {
       /* Blinked off, the cursor can still have a rect: the one of the
 	 window's blink-off cursor type.  */
-      new.hidden = XWINDOW (f->selected_window)->cursor_off_p;
+      new.hidden = w->cursor_off_p || hollow;
       /* The top byte marks the color as set, so that black (0) is not
 	 taken for no color.  */
       new.color = color | 0xFF000000;
@@ -354,7 +360,7 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
 	 cursor, nothing else publishes the change.  */
       gfx_drv->present (f);
     }
-  return gfx_overlay_cursor_p ();
+  return overlay && !hollow;
 }
 
 
@@ -857,7 +863,7 @@ gfx_latency_log (bool on)
 {
   if (on == gfx_latency_on_p ())
     return;
-  if (gfx_drv)
+  if (gfx_drv && gfx_drv->watch_input)
     gfx_drv->watch_input (on);
   latency_input = 0;
   pthread_mutex_lock (&latency_mutex);

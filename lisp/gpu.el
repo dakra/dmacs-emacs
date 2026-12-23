@@ -21,8 +21,9 @@
 ;; backend (emacs-gpu).
 ;;
 ;; The backend draws frames with Metal on macOS, and with OpenGL in a
-;; GTK build on GNU/Linux.  Cursor animations, window
-;; borders and dimming, translucent backgrounds and video need Metal.
+;; GTK build on GNU/Linux.  Translucent backgrounds, video
+;; and the fade of child frames need Metal, and so do the times of input
+;; and of the screen in the latency log.
 ;;
 ;; Usage:
 ;;

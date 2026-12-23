@@ -3958,6 +3958,32 @@ pgtk_flash (struct frame *f)
       cairo_fill (cr);
     }
 
+#ifdef HAVE_GFX_GL
+  if (gpu)
+    {
+      /* Clear the rest, so that the subsurface with the overlays stays
+	 visible there.  */
+      int border = FRAME_INTERNAL_BORDER_WIDTH (f);
+      cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
+      cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
+      cairo_rectangle (cr, 0, 0, FRAME_CR_SURFACE_DESIRED_WIDTH (f),
+		       FRAME_CR_SURFACE_DESIRED_HEIGHT (f));
+      if (height > 3 * FRAME_LINE_HEIGHT (f))
+	{
+	  cairo_rectangle (cr, flash_left,
+			   border + FRAME_TOP_MARGIN_HEIGHT (f),
+			   width, flash_height);
+	  cairo_rectangle (cr, flash_left,
+			   (height - flash_height - border
+			    - FRAME_BOTTOM_MARGIN_HEIGHT (f)),
+			   width, flash_height);
+	}
+      else
+	cairo_rectangle (cr, flash_left, border, width, height - 2 * border);
+      cairo_fill (cr);
+    }
+#endif
+
   /* This surface may be leaked if XTflash is invoked again after a
      visible bell but before the atimer has had an opportunity to undo
      the first invocation.  (bug#77128) */
@@ -5190,8 +5216,8 @@ pgtk_handle_draw (GtkWidget *widget, cairo_t *cr, gpointer *data)
       cairo_surface_t *src = NULL;
       f = pgtk_any_window_to_frame (win);
 #ifdef HAVE_GFX_GL
-      if (f != NULL && FRAME_X_OUTPUT (f)->cr_surface_visible_bell == NULL
-	  && gl_paint_widget (f, cr))
+      if (f != NULL && gl_paint_widget (f, cr)
+	  && FRAME_X_OUTPUT (f)->cr_surface_visible_bell == NULL)
 	return FALSE;
 #endif
       if (f != NULL)

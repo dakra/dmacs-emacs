@@ -351,8 +351,9 @@ shows, or nil for a present that shows no new drawing.
 QUEUED is when the present was started, before its commands went to
 the graphics processor.
 PRESENTED is when it reached the screen, or nil if the system did not
-report that.  It does not for a window that is not visible, nor for the
-first present after about a second without one.
+report that.  On macOS it does not for a window that is not visible, nor
+for the first present after about a second without one.  With OpenGL
+PRESENTED is always nil, and INPUT is only set by `gpu-latency-mark'.
 
 REASONS is a list of what, besides that drawing, made the present due:
 `request': something other than drawing changed, such as the
