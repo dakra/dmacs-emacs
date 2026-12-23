@@ -431,8 +431,8 @@ In order, oldest first:
 - **Add an OpenGL driver for the GPU display backend**:
   with the configure option `--with-gpu`, a GTK 3 or PGTK build draws its
   frames with OpenGL ES 3.  It draws text, images and the other elements
-  of a frame; the animations, borders, dimming, translucent backgrounds
-  and video of the Metal driver are missing.
+  of a frame; the translucent backgrounds, the video and the fade of
+  child frames of the Metal driver are missing.
 - **OpenGL: present the frames in a thread**: a thread of its own copies
   what Emacs has drawn to the window, at most once per refresh of the
   display.  Emacs does not wait for the window system, and a key costs
@@ -441,6 +441,9 @@ In order, oldest first:
   the cursor effects, the border, dimming and flash of the selected
   window, the cross-fade and the latency log are in files of their own,
   without calls to Metal, so that the OpenGL driver can get them.
+- **OpenGL: draw the effects**: the cursor effects, the border, dimming
+  and flash of the selected window and the cross-fade look and move on
+  GNU/Linux like on macOS, also while Lisp is running.
 
 ## Building on macOS
 
@@ -531,9 +534,10 @@ The backend is enabled at startup.  Set the environment variable
 `EMACS_GPU_DISABLE=1` to start with the stock renderer; on macOS,
 translucent backgrounds are only available with the GPU backend.
 
-`M-x gpu-status` shows the current state.  The options, which apart from
-`gpu-builtin-box-drawing` only have an effect with Metal, are described
-below and in `M-x customize-group RET gpu`.  For example:
+`M-x gpu-status` shows the current state.  The options are described
+below and in `M-x customize-group RET gpu`.  Those for child frames,
+translucent backgrounds and video only have an effect with Metal.  For
+example:
 
 ```elisp
 (with-eval-after-load 'gpu
@@ -552,7 +556,8 @@ below and in `M-x customize-group RET gpu`.  For example:
 
 `M-x gpu-latency-report` starts recording how long presents take to
 reach the screen; call it again to see the numbers since the last
-report and a count of the presents by cause.
+report and a count of the presents by cause.  With OpenGL there is only
+the count.
 
 ### Options
 
