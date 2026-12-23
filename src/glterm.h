@@ -23,6 +23,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <cairo.h>
 #include "dispextern.h"
+#include "termhooks.h"
 
 /* The state of the glyph atlases, for gpu-draw-stats.  */
 struct gl_atlas_stats
@@ -47,6 +48,7 @@ extern struct gl_atlas_stats gl_get_atlas_stats (void);
 extern void gl_clear_area (struct frame *, int, int, int, int);
 extern void gl_invert_area (struct frame *, int, int, int, int);
 extern void gl_expose_frame (struct frame *);
+extern void gl_note_input (struct input_event *);
 #ifdef HAVE_PGTK
 extern bool gl_paint_widget (struct frame *, cairo_t *);
 #endif

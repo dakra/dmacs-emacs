@@ -88,6 +88,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include TERM_HEADER
 #endif /* HAVE_WINDOW_SYSTEM */
 
+#ifdef HAVE_GFX_GL
+#include "glterm.h"
+#endif
+
 #ifdef WINDOWSNT
 char const DEV_TTY[] = "CONOUT$";
 #else
@@ -3791,6 +3795,10 @@ kbd_buffer_store_buffered_event (union buffered_input_event *event,
 
   if (hold_quit && hold_quit->kind != NO_EVENT)
     return;
+
+#ifdef HAVE_GFX_GL
+  gl_note_input (&event->ie);
+#endif
 
   if (event->kind == ASCII_KEYSTROKE_EVENT)
     {
