@@ -344,6 +344,12 @@ struct gl_frame
      Likewise.  */
   struct gfx_picture *picture;
 
+  /* Whether gl_shader_program draws in that present, what it is told, and
+     where in the frame.  Likewise.  */
+  bool shaded;
+  struct gfx_shader_uniforms shader;
+  struct gfx_rect shader_area;
+
 #ifdef HAVE_PGTK
   struct wl_callback *callback;
   struct gl_sample *samples;
@@ -1735,6 +1741,21 @@ void main ()\n\
 /* Only the compositor thread uses this program.  */
 static GLuint gl_overlay_program;
 static GLint gl_window_size, gl_origin;
+static GLuint gl_overlay_vertex_array;
+
+/* The triangle covers the window.  */
+static const char gl_shader_vertex_shader[] = "#version 300 es\n\
+void main ()\n\
+{\n\
+  gl_Position = vec4 (gl_VertexID == 1 ? 3.0 : -1.0,\n\
+		      gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);\n\
+}\n";
+
+/* The program of GFX_CURSOR_SHADER, or 0.  The thread that draws replaces
+   it with the lock held and while gl_comp_copying is false.  What follows
+   belongs to the compositor thread.  */
+static GLuint gl_shader_program;
+static GLuint gl_shader_vertex_array, gl_shader_buffer, gl_shader_sampler;
 
 /* Set up the context of the compositor thread to draw the overlays.  */
 static void
@@ -1747,9 +1768,20 @@ gl_prepare_overlays (void)
   glUniform1i (glGetUniformLocation (gl_overlay_program, "target"), 1);
   glUniform1i (glGetUniformLocation (gl_overlay_program, "video"), 2);
 
-  GLuint vertex_array, vertex_buffer;
-  glGenVertexArrays (1, &vertex_array);
-  glBindVertexArray (vertex_array);
+  glGenVertexArrays (1, &gl_shader_vertex_array);
+  glGenBuffers (1, &gl_shader_buffer);
+  glBindBufferBase (GL_UNIFORM_BUFFER, 0, gl_shader_buffer);
+  glGenSamplers (1, &gl_shader_sampler);
+  glSamplerParameteri (gl_shader_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glSamplerParameteri (gl_shader_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glSamplerParameteri (gl_shader_sampler, GL_TEXTURE_WRAP_S,
+		       GL_CLAMP_TO_EDGE);
+  glSamplerParameteri (gl_shader_sampler, GL_TEXTURE_WRAP_T,
+		       GL_CLAMP_TO_EDGE);
+
+  GLuint vertex_buffer;
+  glGenVertexArrays (1, &gl_overlay_vertex_array);
+  glBindVertexArray (gl_overlay_vertex_array);
   glGenBuffers (1, &vertex_buffer);
   glBindBuffer (GL_ARRAY_BUFFER, vertex_buffer);
   int stride = sizeof (struct gl_overlay_vertex);
@@ -1773,6 +1805,46 @@ gl_set_scaling (void)
   glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+/* Run gl_shader_program over its part of L, whose render target was
+   copied to the current surface, which is WIDTH x HEIGHT pixels.  */
+static void
+gl_draw_shader (struct gl_frame *l, int width, int height)
+{
+  struct gfx_rect a = l->shader_area;
+  int x0 = l->place.x + a.x, x1 = x0 + a.width;
+  int y0 = l->place.y + a.y, y1 = y0 + a.height;
+  if (l != l->root)
+    {
+      struct gl_box v = l->place.visible;
+      x0 = max (x0, v.x0), x1 = min (x1, v.x1);
+      y0 = max (y0, v.y0), y1 = min (y1, v.y1);
+    }
+  if (x0 >= x1 || y0 >= y1)
+    return;
+
+  l->shader.left = l->place.x;
+  l->shader.flip_height = height - l->place.y;
+  glViewport (0, 0, width, height);
+  glEnable (GL_SCISSOR_TEST);
+  glScissor (x0, height - y1, x1 - x0, y1 - y0);
+  glDisable (GL_BLEND);
+  glUseProgram (gl_shader_program);
+  glBindVertexArray (gl_shader_vertex_array);
+  glBufferData (GL_UNIFORM_BUFFER, sizeof l->shader, &l->shader,
+		GL_STREAM_DRAW);
+  glActiveTexture (GL_TEXTURE0);
+  glBindTexture (GL_TEXTURE_2D, l->texture);
+  glBindSampler (0, gl_shader_sampler);
+  glDrawArrays (GL_TRIANGLES, 0, 3);
+
+  glBindSampler (0, 0);
+  glBindTexture (GL_TEXTURE_2D, 0);
+  glBindVertexArray (gl_overlay_vertex_array);
+  glUseProgram (gl_overlay_program);
+  glEnable (GL_BLEND);
+  glDisable (GL_SCISSOR_TEST);
 }
 
 /* Draw gl_overlays to the surface of G, which is WIDTH x HEIGHT
@@ -1808,8 +1880,20 @@ gl_draw_overlays (struct gl_frame *g, int width, int height)
 	  gl_image_to_texture (GL_TEXTURE_2D, l->picture->image);
 	  gl_set_scaling ();
 	}
-      glDrawArrays (GL_TRIANGLES, l->overlay_start,
-		    l->overlay_end - l->overlay_start);
+      int start = l->overlay_start;
+      if (l != g && l->shaded)
+	{
+	  /* The first quad is the render target.  */
+	  glDrawArrays (GL_TRIANGLES, start, 6);
+	  start += 6;
+	  gl_draw_shader (l, width, height);
+	  struct gl_box v = l->place.visible;
+	  glEnable (GL_SCISSOR_TEST);
+	  glScissor (v.x0, height - v.y1, v.x1 - v.x0, v.y1 - v.y0);
+	  glActiveTexture (GL_TEXTURE0);
+	  glBindTexture (GL_TEXTURE_2D, l->snapshot);
+	}
+      glDrawArrays (GL_TRIANGLES, start, l->overlay_end - start);
       glDeleteTextures (1, &video);
     }
   glDisable (GL_SCISSOR_TEST);
@@ -1854,6 +1938,8 @@ gl_comp_copy (struct gl_frame *g, GLuint fbo, const GLubyte *background)
 		     GL_COLOR_BUFFER_BIT, GL_NEAREST);
   glFramebufferTexture2D (GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 			  GL_TEXTURE_2D, 0, 0);
+  if (g->shaded)
+    gl_draw_shader (g, window_width, window_height);
   if (gl_overlay_count > 0)
     gl_draw_overlays (g, window_width, window_height);
 }
@@ -1921,6 +2007,11 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 	}
       gfx_comp_draw (&l->comp, now, gl_add_overlay, l);
       l->overlay_end = gl_overlay_count;
+      /* A child frame that fades in is not opaque.  */
+      l->shaded = (gl_shader_program && !(l->appears && l->comp.fading)
+		   && gfx_comp_shader (&l->comp, now, l->width, l->height,
+				       &l->shader, &l->shader_area));
+      l->shader.min_alpha = l->background[3] == 0xFF;
       translucent |= l->comp.fading || l->background[3] != 0xFF;
       sample.input = gl_earlier (sample.input, l->comp.scene.latency_input);
       sample.draw = gl_earlier (sample.draw, l->comp.scene.latency_draw);
@@ -2595,21 +2686,31 @@ gl_compile_shader (GLenum type, const char *source)
 }
 
 /* Return a new program of the shaders with the source VERTEX and
-   FRAGMENT, or 0 if they do not work.  */
+   FRAGMENT, or 0 if they do not work.  In that case, and if MESSAGE is not
+   NULL, set *MESSAGE to a string to xfree that says why.  */
 static GLuint
-gl_link_program (const char *vertex, const char *fragment)
+gl_link_program (const char *vertex, const char *fragment, char **message)
 {
   GLuint shaders[2] = { gl_compile_shader (GL_VERTEX_SHADER, vertex),
 			gl_compile_shader (GL_FRAGMENT_SHADER, fragment) };
   GLuint program = glCreateProgram ();
   for (int i = 0; i < 2; i++)
-    {
-      glAttachShader (program, shaders[i]);
-      glDeleteShader (shaders[i]);
-    }
+    glAttachShader (program, shaders[i]);
   glLinkProgram (program);
   GLint linked = 0;
   glGetProgramiv (program, GL_LINK_STATUS, &linked);
+  if (!linked && message)
+    {
+      char log[2000] = "";
+      glGetShaderInfoLog (shaders[1], sizeof log, NULL, log);
+      if (!*log)
+	glGetProgramInfoLog (program, sizeof log, NULL, log);
+      *message = xstrdup (*log ? log : "Unknown error");
+    }
+  for (int i = 0; i < 2; i++)
+    glDeleteShader (shaders[i]);
+  if (!linked)
+    glDeleteProgram (program);
   return linked ? program : 0;
 }
 
@@ -2617,9 +2718,9 @@ gl_link_program (const char *vertex, const char *fragment)
 static bool
 gl_create_objects (void)
 {
-  gl_program = gl_link_program (gl_vertex_shader, gl_fragment_shader);
+  gl_program = gl_link_program (gl_vertex_shader, gl_fragment_shader, NULL);
   gl_overlay_program = gl_link_program (gl_overlay_vertex_shader,
-					gl_overlay_fragment_shader);
+					gl_overlay_fragment_shader, NULL);
   if (!gl_program || !gl_overlay_program)
     return false;
   glUseProgram (gl_program);
@@ -2911,6 +3012,8 @@ gl_shutdown (void)
   gl_context = gl_comp_context = EGL_NO_CONTEXT;
   gl_past_cycle = NULL;
   gl_current_p = false;
+  gl_shader_program = 0;
+  gfx_settings.shader_duration = 0;
   gl_scratch_texture = gl_scratch_fbo = 0;
   gl_scratch_width = gl_scratch_height = 0;
   if (gl_recover_source)
@@ -3724,6 +3827,34 @@ gl_drv_take_snapshot (struct frame *f)
   return true;
 }
 
+static char *
+gl_drv_set_shader (const char *source)
+{
+  if (!gl_enter ())
+    return source ? xstrdup ("OpenGL is not available") : NULL;
+  char *message = NULL;
+  GLuint program = 0;
+  if (source)
+    program = gl_link_program (gl_shader_vertex_shader, source, &message);
+  if (program)
+    {
+      GLuint block = glGetUniformBlockIndex (program, "Globals");
+      if (block != GL_INVALID_INDEX)
+	glUniformBlockBinding (program, block, 0);
+      /* The compositor thread uses the program.  */
+      glFinish ();
+    }
+  gfx_comp_lock ();
+  while (gl_comp_copying)
+    pthread_cond_wait (&gl_comp_cond, &gfx_comp_mutex);
+  GLuint old = gl_shader_program;
+  gl_shader_program = program;
+  gfx_comp_unlock ();
+  glDeleteProgram (old);
+  gl_leave ();
+  return message;
+}
+
 /* Videos.  See struct gfx_video_driver for the threads that call these
    functions.  */
 
@@ -3875,6 +4006,7 @@ static struct gfx_driver gl_driver =
   .now = gl_now,
   .focus_frame = gl_drv_focus_frame,
   .take_snapshot = gl_drv_take_snapshot,
+  .set_shader = gl_drv_set_shader,
   .video = &gl_video_driver,
 };
 

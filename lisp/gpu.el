@@ -42,6 +42,7 @@
 ;;   hollow      Outline box
 ;;   beam        Thin vertical bar
 ;;   smear       Stretches from the old cell into the new one
+;;   shader      The effect of the shader file in `gpu-cursor-shader'
 
 ;;; Code:
 
@@ -54,6 +55,7 @@
 (declare-function gpu-enable-for-frame "mtlfns.m" (frame))
 (declare-function gpu-cursor-mode "gfxfns.c" (mode))
 (declare-function gpu-trail-length "gfxfns.c" (length))
+(declare-function gpu-cursor-shader "gfxfns.c" (source seconds margin))
 (declare-function gpu-animations "gfxfns.c" (&optional enable))
 (declare-function gpu-animation-status "gfxfns.c" ())
 (declare-function gpu-draw-stats "mtlfns.m" ())
@@ -79,6 +81,7 @@
     ('hollow   6)
     ('beam     7)
     ('smear    8)
+    ('shader   9)
     (_ 1)))
 
 ;; Old names (pre-0.2) for the customs defined below.
@@ -102,7 +105,8 @@ Possible values:
   `pixiedust'  Radial particle burst on jump
   `hollow'     Hollow outline box
   `beam'       Thin vertical bar
-  `smear'      Stretches from the old cell into the new one"
+  `smear'      Stretches from the old cell into the new one
+  `shader'     The effect of the shader in `gpu-cursor-shader'"
   :type '(choice (const :tag "Block (static, default)" block)
                  (const :tag "Spring (smooth)" spring)
                  (const :tag "Torpedo (trail)" torpedo)
@@ -111,13 +115,16 @@ Possible values:
                  (const :tag "Pixiedust (particles)" pixiedust)
                  (const :tag "Hollow (outline)" hollow)
                  (const :tag "Beam (bar)" beam)
-                 (const :tag "Smear (stretch)" smear))
+                 (const :tag "Smear (stretch)" smear)
+                 (const :tag "Shader (from a file)" shader))
   :set (lambda (sym val)
          (set-default sym val)
          ;; Propagate to the live driver so the change takes effect at
          ;; runtime, not only on the next `gpu-enable'.
          (when (fboundp 'gpu-cursor-mode)
-           (gpu-cursor-mode (gpu--cursor-mode-number val))))
+           (gpu-cursor-mode (gpu--cursor-mode-number val)))
+         (when (fboundp 'gpu--load-cursor-shader)
+           (gpu--load-cursor-shader)))
   :group 'gpu)
 
 (defcustom gpu-trail-length 20
@@ -136,6 +143,192 @@ moves of 10 pixels or less.  Zero disables the smear."
          (when (fboundp 'gpu-smear-duration)
            (gpu-smear-duration val)))
   :group 'gpu)
+
+;; ---------------------------------------------------------------------------
+;; Cursor shaders
+
+(defun gpu--set-cursor-shader (symbol value)
+  "Set the option SYMBOL to VALUE and load the shader again."
+  (set-default symbol value)
+  (when (fboundp 'gpu--load-cursor-shader)
+    (gpu--load-cursor-shader)))
+
+(defcustom gpu-cursor-shader nil
+  "File with the shader that draws the cursor effect, or nil for none.
+It is used while `gpu-cursor-animation' is `shader'.
+
+The file has the format of the option `custom-shader' of the terminal
+Ghostty: GLSL with a function `mainImage', as on shadertoy.com.  The
+shader can use all variables that Ghostty documents but `iPalette',
+`iSelectionBackgroundColor' and `iSelectionForegroundColor'.  As in
+Ghostty on macOS, the y coordinate grows downwards.
+
+Loading a shader needs the programs `glslang' and `spirv-cross'.
+
+The shader runs for a short time after the cursor has moved, see
+`gpu-cursor-shader-duration'.  It costs nothing the rest of the time.
+While it runs, new text can take one refresh of the display longer to
+show."
+  :type '(choice (const :tag "None" nil) file)
+  :set #'gpu--set-cursor-shader
+  :group 'gpu)
+
+(defcustom gpu-cursor-shader-duration 0.5
+  "Seconds that the shader in `gpu-cursor-shader' runs after a cursor move.
+A number of at most 60.
+What it shows then disappears, so this should not be less than the
+duration of its effect, which is often a constant in the file.  A longer
+time only uses more power."
+  :type 'number
+  :set #'gpu--set-cursor-shader
+  :group 'gpu)
+
+(defcustom gpu-cursor-shader-margin 150
+  "Pixels around the way of the cursor that the cursor shader can change.
+The shader runs in the rectangle that contains the old and the new place
+of the cursor and this margin, which takes much less time than running
+it in the whole frame.  If the value is nil, it runs in the whole frame,
+as in Ghostty.  An effect such as a shaking screen needs that."
+  :type '(choice (const :tag "Whole frame" nil) natnum)
+  :set #'gpu--set-cursor-shader
+  :group 'gpu)
+
+(defconst gpu--shader-prefix "\
+#version 430 core
+layout (binding = 1, std140) uniform Globals
+{
+  vec3 iResolution;
+  float iTime;
+  float iTimeDelta;
+  float iFrameRate;
+  int iFrame;
+  float iSampleRate;
+  float iChannelTime[4];
+  vec3 iChannelResolution[4];
+  vec4 iMouse;
+  vec4 iDate;
+  vec4 iCurrentCursor;
+  vec4 iPreviousCursor;
+  vec4 iCurrentCursorColor;
+  vec4 iPreviousCursorColor;
+  int iCurrentCursorStyle;
+  int iPreviousCursorStyle;
+  int iCursorVisible;
+  float iTimeCursorChange;
+  float iTimeFocus;
+  int iFocus;
+  float gpu_min_alpha;
+  float gpu_flip_height;
+  vec3 iBackgroundColor;
+  float gpu_left;
+  vec3 iForegroundColor;
+  vec3 iCursorColor;
+  vec3 iCursorText;
+};
+#define CURSORSTYLE_BLOCK 0
+#define CURSORSTYLE_BLOCK_HOLLOW 1
+#define CURSORSTYLE_BAR 2
+#define CURSORSTYLE_UNDERLINE 3
+#define CURSORSTYLE_LOCK 4
+#define texture2D texture
+layout (binding = 0) uniform sampler2D iChannel0;
+layout (location = 0) out vec4 gpu_color;
+void mainImage (out vec4 fragColor, in vec2 fragCoord);
+void main ()
+{
+  vec2 pos = gl_FragCoord.xy - vec2 (gpu_left, 0.0);
+  if (gpu_flip_height > 0.0)
+    pos.y = gpu_flip_height - pos.y;
+  mainImage (gpu_color, pos);
+  gpu_color.a = max (gpu_color.a, gpu_min_alpha);
+}
+#line 1
+"
+  "What comes before the text of a shader file.
+The block Globals is struct gfx_shader_uniforms in gfxcomp.h.")
+
+(defun gpu--shader-program (&rest names)
+  "Return the file name of the first of the programs NAMES that exists."
+  (or (seq-some #'executable-find names)
+      (error "Loading a shader needs the program `%s'" (car names))))
+
+(defun gpu--translate-shader (file)
+  "Return the shader in FILE in the shading language of the GPU backend."
+  (let ((glslang (gpu--shader-program "glslang" "glslangValidator"))
+        (spirv-cross (gpu--shader-program "spirv-cross"))
+        (spirv (make-temp-file "emacs-shader" nil ".spv"))
+        (coding-system-for-read 'utf-8)
+        (coding-system-for-write 'utf-8))
+    (unwind-protect
+        (with-temp-buffer
+          (insert-file-contents file)
+          (insert gpu--shader-prefix)
+          (setq default-directory temporary-file-directory)
+          (unless (eq 0 (call-process-region
+                         nil nil glslang t t nil
+                         "--stdin" "-S" "frag" "-V"
+                         "--target-env" "vulkan1.2" "-o" spirv))
+            (goto-char (point-min))
+            (error "Shader %s: %s" (abbreviate-file-name file)
+                   (if (re-search-forward "^ERROR: \\(?:stdin:\\)?\\(.*\\)" nil t)
+                       (match-string 1)
+                     (string-trim (buffer-string)))))
+          (erase-buffer)
+          (unless (eq 0 (apply #'call-process spirv-cross nil t nil
+                               spirv "--output" spirv
+                               (if (featurep 'ns)
+                                   '("--msl" "--msl-decoration-binding")
+                                 '("--es" "--version" "300"))))
+            (error "Shader %s: %s" (abbreviate-file-name file)
+                   (string-trim (buffer-string))))
+          (erase-buffer)
+          (insert-file-contents spirv)
+          (buffer-string))
+      (delete-file spirv))))
+
+(defvar gpu--cursor-shader-loaded nil
+  "The file, its time, the duration and margin that were loaded last.")
+
+(defun gpu--load-cursor-shader ()
+  "Load the shader in `gpu-cursor-shader' if it is used and not loaded.
+Signal an error if that fails.  Do nothing if no frame uses the backend;
+`gpu-enable' loads the shader for the first one."
+  (when (and (fboundp 'gpu-cursor-shader)
+             (eq gpu-cursor-animation 'shader)
+             (seq-some #'gpu-frame-enabled-p (frame-list)))
+    (if (null gpu-cursor-shader)
+        (gpu-cursor-shader nil nil nil)
+      (let* ((file (expand-file-name gpu-cursor-shader))
+             (new (list file
+                        (file-attribute-modification-time
+                         (file-attributes file))
+                        gpu-cursor-shader-duration
+                        gpu-cursor-shader-margin)))
+        (unless (and (equal new gpu--cursor-shader-loaded)
+                     (alist-get 'cursor-shader (gpu-animation-status)))
+          (gpu-cursor-shader nil nil nil)
+          (when (gpu-cursor-shader (gpu--translate-shader file)
+                                   gpu-cursor-shader-duration
+                                   gpu-cursor-shader-margin)
+            (setq gpu--cursor-shader-loaded new)))))))
+
+(defun gpu--load-cursor-shader-later ()
+  "Like `gpu--load-cursor-shader', but show an error as a warning."
+  (condition-case err
+      (gpu--load-cursor-shader)
+    (error (display-warning 'gpu (error-message-string err)))))
+
+;;;###autoload
+(defun gpu-set-cursor-shader (file)
+  "Use the shader in FILE for the cursor effect.
+Set the options `gpu-cursor-animation' and `gpu-cursor-shader' for this
+session."
+  (interactive "fShader file: ")
+  (setopt gpu-cursor-shader file)
+  (setopt gpu-cursor-animation 'shader)
+  (message "GPU cursor shader: %s" (abbreviate-file-name file)))
+
+;; ---------------------------------------------------------------------------
 
 (defcustom gpu-cursor-effects-while-typing nil
   "If non-nil, the cursor effects also fire while typing.
@@ -233,6 +426,9 @@ The window system still handles events, menus, and scroll bars."
       (gpu-trail-length gpu-trail-length)
       (when (fboundp 'gpu-smear-duration)
         (gpu-smear-duration gpu-cursor-smear-duration))
+      (when (eq gpu-cursor-animation 'shader)
+        ;; Translating the shader can take some tenths of a second.
+        (run-with-idle-timer 0.2 nil #'gpu--load-cursor-shader-later))
       (gpu-animations gpu-animations-enabled)
       ;; Distinguish typing from cursor movement for the effects.
       (add-hook 'pre-command-hook #'gpu--cursor-pre-command))
@@ -270,7 +466,7 @@ The window system still handles events, menus, and scroll bars."
                              (if (cdr (assq 'animations status)) "on" "off")
                              (nth (cdr (assq 'cursor-mode status))
                                   '(block spring torpedo sonicboom ripple
-                                    pixiedust hollow beam smear)))
+                                    pixiedust hollow beam smear shader)))
                    "")
                  (round (* 100 (alist-get 'atlas-fill stats)))
                  (alist-get 'atlas-overflows stats)
@@ -285,7 +481,7 @@ The window system still handles events, menus, and scroll bars."
    (list (intern (completing-read "Cursor mode: "
                                   '("block" "spring" "torpedo" "sonicboom"
                                     "ripple" "pixiedust" "hollow" "beam"
-                                    "smear")
+                                    "smear" "shader")
                                   nil t))))
   (setopt gpu-cursor-animation mode)
   (message "GPU cursor mode: %s" mode))

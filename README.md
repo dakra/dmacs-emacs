@@ -468,6 +468,9 @@ In order, oldest first:
 - **Report bugs on GitHub instead of to the GNU project**:
   `M-x report-emacs-bug` opens a new issue in the browser, with a
   description of the build.
+- **Draw cursor effects with Ghostty shaders**: with `shader` as the value
+  of `gpu-cursor-animation`, the file in `gpu-cursor-shader` draws the
+  effect of a cursor move, on macOS and on GNU/Linux.
 
 ## Building on macOS
 
@@ -597,7 +600,10 @@ Cursor:
 | `gpu-cursor-animation` | `block` | Cursor style, see the list below. |
 | `gpu-cursor-smear-duration` | `0.12` | Time the `smear` cursor takes to reach its new cell.  Moves of less than 100 pixels take less, down to half.  0 turns the smear off. |
 | `gpu-trail-length` | `20` | Number of positions in the trail of the `torpedo` cursor, 1 to 40.  A change takes effect after `M-x gpu-enable`. |
-| `gpu-cursor-effects-while-typing` | `nil` | Whether the smear, trail, rings and particles also play after typing and editing commands. |
+| `gpu-cursor-shader` | `nil` | File with the shader that draws the effect of the `shader` cursor, see below. |
+| `gpu-cursor-shader-duration` | `0.5` | Time the shader runs after a cursor move, at most 60. |
+| `gpu-cursor-shader-margin` | `150` | Pixels around the old and the new place of the cursor that the shader can change, nil for the whole frame. |
+| `gpu-cursor-effects-while-typing` | `nil` | Whether the smear, trail, rings, particles and the shader also play after typing and editing commands. |
 | `gpu-cursor-typing-commands` | `self-insert-command`, `newline`, `yank`, ... | The commands that count as typing.  A command whose symbol has a non-nil `gpu-typing-command` property counts too. |
 | `gpu-animations-enabled` | `t` | Whether the cursor is drawn by the animation layer.  If nil, it is a plain cursor without effects.  `M-x gpu-toggle-animations` switches it. |
 
@@ -613,6 +619,32 @@ offers:
 - `sonicboom`: an expanding ring on jumps
 - `ripple`: three expanding rings on jumps
 - `pixiedust`: a burst of particles on jumps
+- `shader`: the effect of the shader in `gpu-cursor-shader`
+
+#### Cursor shaders
+
+`M-x gpu-set-cursor-shader` asks for a shader file and uses it for this
+session.  In the init file:
+
+```elisp
+(with-eval-after-load 'gpu
+  (setopt gpu-cursor-shader "~/shaders/cursor_blaze.glsl"
+          gpu-cursor-animation 'shader))
+```
+
+The files have the format of the option `custom-shader` of the terminal
+[Ghostty](https://ghostty.org/docs/config/reference#custom-shader).
+Collections with cursor effects are
+[ghostty-shader-playground](https://github.com/KroneCorylus/ghostty-shader-playground)
+and
+[ghostty-cursor-shaders](https://github.com/sahaj-b/ghostty-cursor-shaders).
+Loading a shader needs the programs `glslang` and `spirv-cross`, which are
+packages of these names in Homebrew and Arch Linux.
+
+A shader runs only for `gpu-cursor-shader-duration` after a cursor move,
+so shaders that change the whole screen all the time, such as a CRT
+effect, are not useful here.  While one runs, new text can take one
+refresh of the display longer to show.
 
 Windows and frames:
 
