@@ -67,6 +67,7 @@ Font rasterization: CoreText via macfont_get_nsctfont() (macfont.m).
 #include "nsterm.h"
 
 #include "mtlterm.h"
+#include "gfxcanvas.h"
 
 /* -----------------------------------------------------------------------
    Metal shader source (embedded so we don't need a .metallib bundle).
@@ -1399,6 +1400,102 @@ mtl_draw_overlay (void *data, const struct gfx_quad *q)
              vertexStart:0 vertexCount:6];
 }
 
+/* RECT, in the logical pixels of a frame of SIZE, as a scissor rectangle
+   for TARGET, which shows all of the frame.  */
+static MTLScissorRect
+mtl_scissor (NSRect rect, NSSize size, id<MTLTexture> target)
+{
+  long tw = (long) target.width, th = (long) target.height;
+  double sx = size.width  > 0 ? tw / size.width  : 1.0;
+  double sy = size.height > 0 ? th / size.height : 1.0;
+  long x0 = MAX (0, MIN (lround (NSMinX (rect) * sx), tw));
+  long y0 = MAX (0, MIN (lround (NSMinY (rect) * sy), th));
+  long x1 = MAX (x0, MIN (lround (NSMaxX (rect) * sx), tw));
+  long y1 = MAX (y0, MIN (lround (NSMaxY (rect) * sy), th));
+  if (x0 == x1 || y0 == y1)
+    return (MTLScissorRect) { 0, 0, 1, 1 };
+  return (MTLScissorRect) { x0, y0, x1 - x0, y1 - y0 };
+}
+
+/* A texture of PICTURE of S, which reads the memory of the source.  */
+static id<MTLTexture>
+mtl_picture_texture (struct gfx_source *s,
+                     const struct emacs_canvas_picture *picture)
+{
+  if (!s->driver_data)
+    s->driver_data
+      = [g_device newBufferWithBytesNoCopy:s->src->memory
+                                    length:s->src->memory_size
+                                   options:MTLResourceStorageModeShared
+                               deallocator:nil];
+  MTLTextureDescriptor *td = [MTLTextureDescriptor
+    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                 width:picture->width
+                                height:picture->height
+                             mipmapped:NO];
+  td.usage = MTLTextureUsageShaderRead;
+  td.storageMode = MTLStorageModeShared;
+  return [[(id<MTLBuffer>) s->driver_data
+            newTextureWithDescriptor:td
+                              offset:((const char *) picture->pixels
+                                      - (const char *) s->src->memory)
+                         bytesPerRow:picture->stride] autorelease];
+}
+
+/* Draw the newest pictures of the canvases in C with ENC, an encoder of
+   CMD, to TARGET, which shows a frame of SIZE.  The compositor lock is
+   held.  */
+static void
+mtl_draw_canvases (struct gfx_comp *c, id<MTLRenderCommandEncoder> enc,
+                   id<MTLCommandBuffer> cmd, NSSize size,
+                   id<MTLTexture> target, double now)
+{
+  if (c->place_count == 0 || !g_image_pipeline)
+    return;
+
+  [enc setRenderPipelineState:g_image_pipeline];
+  for (int i = 0; i < c->place_count; i++)
+    {
+      struct gfx_canvas_place *place = &c->places[i];
+      struct gfx_canvas_picture *p = gfx_canvas_take (place, now);
+      if (!p)
+        continue;
+      [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          (void) cb;
+          dispatch_async (dispatch_get_global_queue
+                          (QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            gfx_comp_lock ();
+            gfx_canvas_release (p);
+            gfx_comp_unlock ();
+          });
+        }];
+
+      typedef struct { float x, y, u, v, a; } ImgVert;
+      float x0 = place->rect.x, x1 = x0 + place->rect.width;
+      float y0 = place->rect.y, y1 = y0 + place->rect.height;
+      ImgVert verts[6] = {
+        {x0,y0, 0,0,1}, {x1,y0, 1,0,1}, {x0,y1, 0,1,1},
+        {x1,y0, 1,0,1}, {x1,y1, 1,1,1}, {x0,y1, 0,1,1},
+      };
+      /* Pixel by pixel if the sizes are the same.  */
+      double scale = size.width > 0 ? target.width / size.width : 1.0;
+      BOOL same = (fabs (place->rect.width * scale - p->picture.width) < 1
+                   && fabs (place->rect.height * scale
+                            - p->picture.height) < 1);
+      NSRect clip = NSMakeRect (place->clip.x, place->clip.y,
+                                place->clip.width, place->clip.height);
+      [enc setScissorRect:mtl_scissor (clip, size, target)];
+      [enc setVertexBytes:verts length:sizeof verts atIndex:0];
+      [enc setFragmentTexture:mtl_picture_texture (place->source, &p->picture)
+                      atIndex:0];
+      [enc setFragmentSamplerState:same ? g_nearest_sampler : g_sampler
+                           atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle
+              vertexStart:0 vertexCount:6];
+    }
+  [enc setScissorRect:(MTLScissorRect) { 0, 0, target.width, target.height }];
+}
+
 @implementation MtlFrameData
 {
   /* The overlays.  */
@@ -1452,6 +1549,7 @@ mtl_draw_overlay (void *data, const struct gfx_quad *q)
 
   gfx_comp_lock ();
   dead = YES;
+  gfx_forget_canvases (&comp);
   [self.videoPlayer shutdown];
   self.videoPlayer = nil;
   self.metalLayer = nil;
@@ -2054,6 +2152,7 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
 {
   if (dead || !sceneTexture
       || !(gfx_comp_changed_p (&comp)
+           || comp.wake < gfx_canvas_active (&comp)
            || self.videoPlayer.playing
            || comp.wake < self.videoPlayer.settleUntil))
     return INFINITY;
@@ -2064,12 +2163,14 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
 }
 
 /* Return whether a present at NOW would differ from the last one.  If
-   not, look again one animation frame later.  */
+   not, look again one animation frame later, or sooner for a canvas,
+   whose pictures do not come in step with the display.  */
 - (BOOL)changedAt:(double)now
 {
   if (gfx_comp_changed_p (&comp) || [self.videoPlayer hasNewFrame])
     return YES;
-  comp.wake = now + comp.scene.interval;
+  comp.wake = now + (now < gfx_canvas_active (&comp)
+                     ? comp.scene.interval / 8 : comp.scene.interval);
   return NO;
 }
 
@@ -2184,6 +2285,8 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
                                              drawable.texture.height }];
     }
 
+  mtl_draw_canvases (&comp, enc, cmd, sz, drawable.texture, now);
+
   /* Inline video overlay.  Drawn over the static texture so the
      redisplay engine can keep treating the placeholder area as ordinary
      buffer background. */
@@ -2212,24 +2315,7 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
           NSRect cr = vp.clipRect;
           BOOL clipped = !NSIsEmptyRect (cr);
           if (clipped)
-            {
-              long tw = (long) drawable.texture.width;
-              long th = (long) drawable.texture.height;
-              double scx = sz.width  > 0 ? tw / sz.width  : 1.0;
-              double scy = sz.height > 0 ? th / sz.height : 1.0;
-              long cx0 = lround (NSMinX (cr) * scx);
-              long cy0 = lround (NSMinY (cr) * scy);
-              long cx1 = lround (NSMaxX (cr) * scx);
-              long cy1 = lround (NSMaxY (cr) * scy);
-              cx0 = MAX (0, MIN (cx0, tw)); cy0 = MAX (0, MIN (cy0, th));
-              cx1 = MAX (cx0, MIN (cx1, tw)); cy1 = MAX (cy0, MIN (cy1, th));
-              MTLScissorRect sc = { (NSUInteger) cx0, (NSUInteger) cy0,
-                                    (NSUInteger) (cx1 - cx0),
-                                    (NSUInteger) (cy1 - cy0) };
-              if (sc.width == 0 || sc.height == 0)
-                sc = (MTLScissorRect) {0, 0, 1, 1};
-              [enc setScissorRect:sc];
-            }
+            [enc setScissorRect:mtl_scissor (cr, sz, drawable.texture)];
 
           typedef struct { float x, y, u, v, a; } ImgVert;
           NSRect vr = vp.rect;
@@ -3084,6 +3170,30 @@ mtl_drv_focus_frame (struct frame *f)
   return FRAME_DISPLAY_INFO (f)->ns_focus_frame;
 }
 
+/* Draw the canvases of FD over TEXTURE, a copy of its static texture, with
+   CMD.  The compositor lock is held.  */
+static void
+mtl_draw_canvases_over (MtlFrameData *fd, id<MTLCommandBuffer> cmd,
+                        id<MTLTexture> texture)
+{
+  struct gfx_comp *c = [fd comp];
+  if (c->place_count == 0)
+    return;
+  NSSize size = NSMakeSize (c->scene.width, c->scene.height);
+  MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+  rpd.colorAttachments[0].texture     = texture;
+  rpd.colorAttachments[0].loadAction  = MTLLoadActionLoad;
+  rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+  MtlUniforms uniforms = { (float) size.width, (float) size.height };
+  [enc setVertexBytes:&uniforms length:sizeof uniforms atIndex:1];
+  mtl_draw_canvases (c, enc, cmd, size, texture, CACurrentMediaTime ());
+  [enc endEncoding];
+  /* These pictures are not on the screen yet.  */
+  for (int i = 0; i < c->place_count; i++)
+    c->places[i].shown = 0;
+}
+
 /* Copy the static texture into the snapshot of the cross-fade.  Called
    from Lisp just before redisplay paints another buffer
    (pre-redisplay-functions), so it still holds the old content.  */
@@ -3103,7 +3213,7 @@ mtl_drv_take_snapshot (struct frame *f)
                                      width:src.width
                                     height:src.height
                                  mipmapped:NO];
-      td.usage = MTLTextureUsageShaderRead;
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
       td.storageMode = MTLStorageModePrivate;
       snap = [g_device newTextureWithDescriptor:td];
       fd.snapshotTexture = snap;
@@ -3118,7 +3228,10 @@ mtl_drv_take_snapshot (struct frame *f)
               toTexture:snap destinationSlice:0 destinationLevel:0
       destinationOrigin:MTLOriginMake (0, 0, 0)];
   [blit endEncoding];
+  gfx_comp_lock ();
+  mtl_draw_canvases_over (fd, cmd, snap);
   [cmd commit];
+  gfx_comp_unlock ();
 
   return true;
 }
@@ -3166,6 +3279,18 @@ mtl_drv_set_shader (const char *source)
   return message;
 }
 
+static void
+mtl_drv_wake (void)
+{
+  pthread_cond_signal (&mtl_comp_cond);
+}
+
+static void
+mtl_drv_free_source_memory (void *data)
+{
+  [(id<MTLBuffer>) data release];
+}
+
 static struct gfx_driver mtl_gfx_driver =
 {
   .name                 = "metal",
@@ -3203,6 +3328,8 @@ static struct gfx_driver mtl_gfx_driver =
   .set_shader           = mtl_drv_set_shader,
   .watch_input          = mtl_drv_watch_input,
   .background_alpha     = mtl_background_alpha,
+  .wake                 = mtl_drv_wake,
+  .free_source_memory   = mtl_drv_free_source_memory,
 };
 
 /* -----------------------------------------------------------------------

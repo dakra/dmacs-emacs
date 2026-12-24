@@ -21,8 +21,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 struct frame;
+struct gfx_source;
 
 /* A driver's compositor thread shows the render target of a frame with
    overlays on top: the cross-fade, the marks of the selected window and
@@ -224,6 +226,18 @@ struct gfx_animator
   double shader_last, shader_epoch;
 };
 
+/* Where a frame shows a canvas image that has a source, see gfxcanvas.h.  */
+struct gfx_canvas_place
+{
+  struct gfx_source *source;
+  struct gfx_rect rect;		/* of the whole image */
+  struct gfx_rect clip;		/* the part of it to show */
+  uint64_t shown;		/* serial of the picture in the last present */
+};
+
+/* The most of them in a frame.  */
+enum { GFX_PLACES_MAX = 16 };
+
 /* What the driver keeps per frame, zero at first.  */
 struct gfx_comp
 {
@@ -255,6 +269,9 @@ struct gfx_comp
      or its place has changed since the last present.  */
   struct gfx_video *video;
   bool video_changed;
+
+  struct gfx_canvas_place places[GFX_PLACES_MAX];
+  int place_count;
 
   double wake;			/* no present before this time */
 };
@@ -329,6 +346,7 @@ enum
   GFX_DUE_EFFECT = 1 << 1,	/* a running cursor effect */
   GFX_DUE_FADE = 1 << 2,	/* a running cross-fade or flash */
   GFX_DUE_VIDEO = 1 << 3,	/* a new frame of a video */
+  GFX_DUE_CANVAS = 1 << 4,	/* a new picture of a canvas's source */
 };
 
 /* Begin a present of C at the time NOW: advance the cursor effects, and
