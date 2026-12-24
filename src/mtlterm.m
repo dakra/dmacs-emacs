@@ -238,6 +238,8 @@ static id<MTLCommandQueue> g_queue       = nil;
 static id<MTLLibrary>     g_library      = nil;
 static id<MTLRenderPipelineState> g_glyph_pipeline = nil;
 static id<MTLRenderPipelineState> g_rect_pipeline  = nil;
+/* The shader of GFX_CURSOR_SHADER.  Guarded by the compositor lock.  */
+static id<MTLRenderPipelineState> g_shader_pipeline = nil;
 static id<MTLSamplerState>        g_sampler        = nil; /* linear: glyph atlas */
 static id<MTLSamplerState>        g_nearest_sampler = nil; /* nearest: blit */
 static id<MTLSamplerState>        g_repeat_sampler = nil;  /* nearest, tiled: stipples */
@@ -474,6 +476,21 @@ mtl_get_device (void) { return g_device; }
 id<MTLCommandQueue>
 mtl_get_queue (void) { return g_queue; }
 
+/* The input of blit_vertex.  */
+static MTLVertexDescriptor *
+mtl_blit_vertices (void)
+{
+  MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+  vd.attributes[0].format = MTLVertexFormatFloat2; /* position */
+  vd.attributes[0].offset = 0;
+  vd.attributes[0].bufferIndex = 0;
+  vd.attributes[1].format = MTLVertexFormatFloat2; /* texCoord */
+  vd.attributes[1].offset = 8;
+  vd.attributes[1].bufferIndex = 0;
+  vd.layouts[0].stride = 16;
+  return vd;
+}
+
 static BOOL
 mtl_global_setup (void)
 {
@@ -586,16 +603,7 @@ mtl_global_setup (void)
     pd.fragmentFunction = [g_library newFunctionWithName:@"blit_fragment"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     /* No blending: blit replaces destination */
-
-    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-    vd.attributes[0].format = MTLVertexFormatFloat2; /* position */
-    vd.attributes[0].offset = 0;
-    vd.attributes[0].bufferIndex = 0;
-    vd.attributes[1].format = MTLVertexFormatFloat2; /* texCoord */
-    vd.attributes[1].offset = 8;
-    vd.attributes[1].bufferIndex = 0;
-    vd.layouts[0].stride = 16;
-    pd.vertexDescriptor = vd;
+    pd.vertexDescriptor = mtl_blit_vertices ();
 
     g_blit_pipeline = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!g_blit_pipeline) NSLog(@"emacs-mtl: blit pipeline error: %@", err);
@@ -2156,6 +2164,26 @@ mtl_set_texture (id<MTLTexture> *slot, id<MTLTexture> texture)
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   }
 
+  struct gfx_shader_uniforms shader;
+  struct gfx_rect area;
+  if (g_shader_pipeline
+      && gfx_comp_shader (&comp, now, drawable.texture.width,
+                          drawable.texture.height, &shader, &area))
+    {
+      /* The triangles, texture and coordinates of the blit are still
+         set.  */
+      shader.min_alpha = self.metalLayer.opaque;
+      [enc setScissorRect:(MTLScissorRect) { area.x, area.y,
+                                             area.width, area.height }];
+      [enc setRenderPipelineState:g_shader_pipeline];
+      [enc setFragmentBytes:&shader length:sizeof shader atIndex:1];
+      [enc setFragmentSamplerState:g_sampler atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+      [enc setFragmentBytes:&uniforms length:sizeof uniforms atIndex:1];
+      [enc setScissorRect:(MTLScissorRect) { 0, 0, drawable.texture.width,
+                                             drawable.texture.height }];
+    }
+
   /* Inline video overlay.  Drawn over the static texture so the
      redisplay engine can keep treating the placeholder area as ordinary
      buffer background. */
@@ -3095,6 +3123,49 @@ mtl_drv_take_snapshot (struct frame *f)
   return true;
 }
 
+/* Return a pipeline that draws with the fragment shader SOURCE, or nil
+   and the reason in *ERR.  */
+static id<MTLRenderPipelineState>
+mtl_shader_pipeline (const char *source, NSError **err)
+{
+  id<MTLLibrary> library
+    = [[g_device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                              options:nil error:err] autorelease];
+  if (!library)
+    return nil;
+  MTLRenderPipelineDescriptor *pd
+    = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+  pd.vertexFunction
+    = [[g_library newFunctionWithName:@"blit_vertex"] autorelease];
+  /* This is what SPIRV-Cross calls the function main.  */
+  pd.fragmentFunction
+    = [[library newFunctionWithName:@"main0"] autorelease];
+  pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+  pd.vertexDescriptor = mtl_blit_vertices ();
+  return [g_device newRenderPipelineStateWithDescriptor:pd error:err];
+}
+
+static char *
+mtl_drv_set_shader (const char *source)
+{
+  char *message = NULL;
+  @autoreleasepool
+    {
+      NSError *err = nil;
+      id<MTLRenderPipelineState> pipeline
+        = source ? mtl_shader_pipeline (source, &err) : nil;
+      if (source && !pipeline)
+        message = xstrdup (err ? [[err localizedDescription] UTF8String]
+                           : "Unknown error");
+      gfx_comp_lock ();
+      id<MTLRenderPipelineState> old = g_shader_pipeline;
+      g_shader_pipeline = pipeline;
+      gfx_comp_unlock ();
+      [old release];
+    }
+  return message;
+}
+
 static struct gfx_driver mtl_gfx_driver =
 {
   .name                 = "metal",
@@ -3129,6 +3200,7 @@ static struct gfx_driver mtl_gfx_driver =
   .now                  = mtl_drv_now,
   .focus_frame          = mtl_drv_focus_frame,
   .take_snapshot        = mtl_drv_take_snapshot,
+  .set_shader           = mtl_drv_set_shader,
   .watch_input          = mtl_drv_watch_input,
   .background_alpha     = mtl_background_alpha,
 };
