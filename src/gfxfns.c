@@ -41,7 +41,7 @@ gfx_garbage_frames (void)
 
 DEFUN ("gpu-cursor-mode", Fgpu_cursor_mode, Sgpu_cursor_mode, 1, 1, 0,
        doc: /* Set how the cursor looks and moves to MODE.
-MODE is an integer 0-8:
+MODE is an integer 0-9:
   0 = block (static filled rectangle)
   1 = spring (critically-damped spring)
   2 = torpedo (trail of past positions)
@@ -50,12 +50,13 @@ MODE is an integer 0-8:
   5 = pixiedust (radial particle burst)
   6 = hollow (outline box)
   7 = beam (thin vertical bar)
-  8 = smear (stretches from the old cell to the new one)  */)
+  8 = smear (stretches from the old cell to the new one)
+  9 = shader (the shader of `gpu-cursor-shader' draws the effect)  */)
   (Lisp_Object mode)
 {
   CHECK_FIXNAT (mode);
-  if (XFIXNAT (mode) > GFX_CURSOR_SMEAR)
-    error ("gpu-cursor-mode: mode must be 0-8");
+  if (XFIXNAT (mode) > GFX_CURSOR_SHADER)
+    error ("gpu-cursor-mode: mode must be 0-9");
   if (XFIXNAT (mode) == gfx_settings.cursor_mode)
     return mode;
 
@@ -90,6 +91,52 @@ disables the smear.  */)
   gfx_settings.smear_duration = d;
   gfx_comp_unlock ();
   return secs;
+}
+
+DEFUN ("gpu-cursor-shader", Fgpu_cursor_shader, Sgpu_cursor_shader, 3, 3, 0,
+       doc: /* Let the fragment shader SOURCE draw the effect of cursor mode 9.
+SOURCE is a string with a shader in the Metal Shading Language on macOS
+and in GLSL ES 3.00 elsewhere, or nil for no shader.
+`gpu--translate-shader' makes one from a shader file for Ghostty.
+The shader runs for SECONDS after each move of the cursor.  It changes
+no more than MARGIN pixels around the old and the new cell, or the whole
+frame if MARGIN is nil.
+Return t, or nil if no frame uses the GPU backend.  Signal an error if
+SOURCE cannot be compiled.  */)
+  (Lisp_Object source, Lisp_Object seconds, Lisp_Object margin)
+{
+  double duration = 0;
+  int pixels = -1;
+  if (!NILP (source))
+    {
+      CHECK_STRING (source);
+      CHECK_NUMBER (seconds);
+      duration = XFLOATINT (seconds);
+      if (! (duration > 0.0 && duration <= 60.0))
+	error ("gpu-cursor-shader: SECONDS must be above 0 and at most 60");
+      if (!NILP (margin))
+	pixels = check_integer_range (margin, 0, 100000);
+    }
+  if (!gfx_drv || !gfx_drv->set_shader)
+    return Qnil;
+
+  gfx_comp_lock ();
+  gfx_settings.shader_duration = 0;
+  gfx_comp_unlock ();
+  block_input ();
+  char *message = gfx_drv->set_shader (NILP (source) ? NULL : SSDATA (source));
+  unblock_input ();
+  if (message)
+    {
+      Lisp_Object text = build_string (message);
+      xfree (message);
+      xsignal2 (Qerror, build_string ("Cannot compile the shader"), text);
+    }
+  gfx_comp_lock ();
+  gfx_settings.shader_duration = duration;
+  gfx_settings.shader_margin = pixels;
+  gfx_comp_unlock ();
+  return Qt;
 }
 
 DEFUN ("gpu-trail-length", Fgpu_trail_length, Sgpu_trail_length, 1, 1, 0,
@@ -143,12 +190,14 @@ DEFUN ("gpu-animation-status", Fgpu_animation_status, Sgpu_animation_status,
        doc: /* Return an alist with the settings of the cursor effects.  */)
   (void)
 {
-  return list3 (Fcons (intern ("animations"),
+  return list4 (Fcons (intern ("animations"),
 		       gfx_settings.animations ? Qt : Qnil),
 		Fcons (intern ("cursor-mode"),
 		       make_fixnum (gfx_settings.cursor_mode)),
 		Fcons (intern ("trail-length"),
-		       make_fixnum (gfx_settings.trail_length)));
+		       make_fixnum (gfx_settings.trail_length)),
+		Fcons (intern ("cursor-shader"),
+		       gfx_settings.shader_duration > 0 ? Qt : Qnil));
 }
 
 DEFUN ("gpu-selected-window-border", Fgpu_selected_window_border,
@@ -401,6 +450,7 @@ syms_of_gfxfns (void)
 {
   defsubr (&Sgpu_cursor_mode);
   defsubr (&Sgpu_smear_duration);
+  defsubr (&Sgpu_cursor_shader);
   defsubr (&Sgpu_trail_length);
   defsubr (&Sgpu_cursor_suppress_effects);
   defsubr (&Sgpu_animations);

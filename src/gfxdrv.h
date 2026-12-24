@@ -213,6 +213,10 @@ struct gfx_driver
   /* Keep a copy of the current target content for GFX_QUAD_SNAPSHOT.
      Returns false when it cannot, as during a render cycle.  */
   bool (*take_snapshot) (struct frame *f);
+  /* Take SOURCE, in the shading language of the driver, as the shader of
+     GFX_CURSOR_SHADER, or have none if it is NULL.  Return NULL, or a
+     message for the user in a string to xfree if SOURCE does not work.  */
+  char *(*set_shader) (const char *source);
   /* Start or stop calling gfx_latency_note_input for key presses and
      scroll events (optional).  The driver starts by itself if
      gfx_latency_on_p when it sets gfx_drv.  */

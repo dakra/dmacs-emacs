@@ -48,12 +48,13 @@ enum gfx_cursor_mode
   GFX_CURSOR_HOLLOW,		/* drawn as an outline, no effect */
   GFX_CURSOR_BEAM,		/* drawn as a thin bar, no effect */
   GFX_CURSOR_SMEAR,		/* it stretches there from the old cell */
+  GFX_CURSOR_SHADER,		/* a shader draws the effect */
 };
 
 /* The most samples of a trail, and the most particles and rings.  */
 enum { GFX_TRAIL_MAX = 40, GFX_PARTICLES_MAX = 80 };
 
-/* What Lisp can set.  The compositor thread reads the first four
+/* What Lisp can set.  The compositor thread reads the first six
    members; change them only with the compositor lock held.  */
 struct gfx_settings
 {
@@ -63,6 +64,12 @@ struct gfx_settings
   /* Seconds that a smear takes to (nearly) end after a move of 100
      pixels or more.  */
   float smear_duration;
+
+  /* Seconds that the shader of GFX_CURSOR_SHADER runs after a move, 0
+     while the driver has none, and how many pixels around the old and the
+     new cell it can change, or -1 for the whole frame.  */
+  float shader_duration;
+  int shader_margin;
 
   /* Whether there are cursor effects.  If not, redisplay draws the
      cursor in all modes.  */
@@ -100,6 +107,7 @@ struct gfx_cursor
   unsigned serial;		/* incremented when the rect changes */
   int x, y, width, height;
   unsigned long color;
+  int style;			/* one of Ghostty's CURSORSTYLE_* */
   bool hidden;			/* nothing to show, e.g. blinked off */
   bool suppress;		/* the last move starts no effects */
 };
@@ -135,6 +143,12 @@ struct gfx_scene
 
   struct gfx_cursor cursor;
 
+  /* For the shader: the colors of the frame, whether it has the input
+     focus, and since when.  */
+  unsigned long foreground, background;
+  bool focused;
+  double focus_time;
+
   /* See struct gfx_latency_sample.  */
   double latency_input, latency_draw;
 };
@@ -154,6 +168,14 @@ struct gfx_particle
 struct gfx_spring
 {
   float pos, vel;
+};
+
+/* What the shader is told about a cursor.  */
+struct gfx_shader_cursor
+{
+  float x, y, width, height;
+  unsigned long color;
+  int style;
 };
 
 /* The cursor effects of a frame.  */
@@ -184,6 +206,15 @@ struct gfx_animator
 
   struct gfx_particle particles[GFX_PARTICLES_MAX];
   int particle_count;
+
+  /* GFX_CURSOR_SHADER: the cursor before and after its last move, when
+     that was, whether the shader is running, the number of its presents,
+     the time of the last one, and the time that it sees as 0.  */
+  struct gfx_shader_cursor shader_old, shader_new;
+  double shader_start;
+  bool shading;
+  int shader_frame;
+  double shader_last, shader_epoch;
 };
 
 /* What the driver keeps per frame, zero at first.  */
@@ -310,6 +341,44 @@ extern void gfx_comp_draw (struct gfx_comp *c, double now,
 			   void (*draw) (void *data,
 					 const struct gfx_quad *quad),
 			   void *data);
+
+/* The uniform block of the shader in the layout std140.  The other half of
+   it is gpu--shader-prefix in gpu.el.  Lengths are in device pixels with y
+   growing downwards, and colors have no opacity.  */
+struct gfx_shader_uniforms
+{
+  float resolution[3], time;
+  float time_delta, frame_rate;
+  int frame;
+  float sample_rate;
+  float channel_time[4][4];
+  float channel_resolution[4][4];
+  float mouse[4], date[4];
+  /* The left and the bottom edge, width and height.  */
+  float cursor[4], old_cursor[4];
+  float cursor_color[4], old_cursor_color[4];
+  int cursor_style, old_cursor_style, cursor_visible;
+  float cursor_time;
+  float focus_time;
+  int focus;
+
+  /* The driver sets these.  MIN_ALPHA is 1 for an opaque frame.  The
+     position of a fragment in the frame is its x minus LEFT, and
+     FLIP_HEIGHT minus its y, or its y if FLIP_HEIGHT is 0.  */
+  float min_alpha, flip_height;
+  float background[3], left;
+
+  float foreground[4], text_cursor_color[4], cursor_text[4];
+};
+
+/* Return whether the shader runs in the present of C at the time NOW.  If
+   so, set *U, and *AREA to the device pixels that the shader draws, after
+   the render target and below the overlays.  The render target has WIDTH x
+   HEIGHT of them.  Call this after gfx_comp_step.  */
+extern bool gfx_comp_shader (struct gfx_comp *c, double now,
+			     int width, int height,
+			     struct gfx_shader_uniforms *u,
+			     struct gfx_rect *area);
 
 /* The present of C that began at NOW is done, and its latency was
    recorded.  */

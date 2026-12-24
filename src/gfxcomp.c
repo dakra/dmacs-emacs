@@ -36,6 +36,7 @@ struct gfx_settings gfx_settings =
     .cursor_mode = GFX_CURSOR_BLOCK,
     .trail_length = 20,
     .smear_duration = 0.12f,
+    .shader_margin = -1,
     .animations = true,
     .window_dim_color = -1,
   };
@@ -164,10 +165,43 @@ gfx_start_particles (struct gfx_animator *a, const struct gfx_cursor *c)
     }
 }
 
-/* Move the cursor of A to the cell of C and start the effects that go
-   with it.  */
+/* The shader gets the time as a float, which is too coarse for an
+   animation after some hours.  Its clock starts again when it has been
+   running for this many seconds.  */
+static const double SHADER_CLOCK_MAX = 1000;
+
+/* Note a move to the cell of C, and let the shader run from the time NOW
+   on if there is one.  */
 static void
-gfx_place_cursor (struct gfx_animator *a, const struct gfx_cursor *c)
+gfx_start_shader (struct gfx_animator *a, const struct gfx_cursor *c,
+		  double now)
+{
+  struct gfx_shader_cursor new = { c->x, c->y, c->width, c->height,
+				   c->color, c->style };
+  /* The first placement is not a motion.  */
+  bool run = (gfx_settings.cursor_mode == GFX_CURSOR_SHADER
+	      && gfx_settings.shader_duration > 0
+	      && !a->suppress && a->shader_new.width > 0);
+  a->shader_old = run ? a->shader_new : new;
+  a->shader_new = new;
+  a->shader_start = now;
+  if (run && !a->shading)
+    {
+      a->shader_last = now;
+      if (now - a->shader_epoch > SHADER_CLOCK_MAX)
+	{
+	  a->shader_epoch = now;
+	  a->shader_frame = 0;
+	}
+    }
+  a->shading = run;
+}
+
+/* Move the cursor of A to the cell of C at the time NOW and start the
+   effects that go with it.  */
+static void
+gfx_place_cursor (struct gfx_animator *a, const struct gfx_cursor *c,
+		  double now)
 {
   enum gfx_cursor_mode mode = gfx_settings.cursor_mode;
   float x = c->x, y = c->y;
@@ -194,6 +228,8 @@ gfx_place_cursor (struct gfx_animator *a, const struct gfx_cursor *c)
   if (mode == GFX_CURSOR_SMEAR)
     gfx_start_smear (a, x, y, c->width, c->height);
 
+  gfx_start_shader (a, c, now);
+
   if (!a->suppress && mode == GFX_CURSOR_TORPEDO
       && (fabsf (dx) > 1 || fabsf (dy) > 1))
     {
@@ -213,10 +249,10 @@ gfx_place_cursor (struct gfx_animator *a, const struct gfx_cursor *c)
   a->height = c->height;
 }
 
-/* Advance the effects of A by DT seconds.  Return whether any is still
-   running.  */
+/* Advance the effects of A by DT seconds to the time NOW.  Return whether
+   any is still running.  */
 static bool
-gfx_step_animator (struct gfx_animator *a, float dt)
+gfx_step_animator (struct gfx_animator *a, float dt, double now)
 {
   enum gfx_cursor_mode mode = gfx_settings.cursor_mode;
   bool active = false;
@@ -295,6 +331,10 @@ gfx_step_animator (struct gfx_animator *a, float dt)
       active |= alive > 0;
     }
 
+  a->shading = (a->shading && mode == GFX_CURSOR_SHADER
+		&& now < a->shader_start + gfx_settings.shader_duration);
+  active |= a->shading;
+
   return active;
 }
 
@@ -329,6 +369,9 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
   struct window *w = XWINDOW (f->selected_window);
   bool overlay = gfx_overlay_cursor_p ();
   bool hollow = overlay && w->phys_cursor_type == HOLLOW_BOX_CURSOR;
+  int style = (w->phys_cursor_type == HOLLOW_BOX_CURSOR ? 1
+	       : w->phys_cursor_type == BAR_CURSOR ? 2
+	       : w->phys_cursor_type == HBAR_CURSOR ? 3 : 0);
 
   struct gfx_cursor *old = &comp->next.cursor, new = *old;
   if (width <= 0 || height <= 0)
@@ -348,6 +391,7 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
 	  new.y = y;
 	  new.width = width;
 	  new.height = height;
+	  new.style = style;
 	  new.suppress = gfx_settings.suppress_effects;
 	  new.serial++;
 	}
@@ -537,6 +581,15 @@ gfx_comp_publish (struct gfx_comp *c, struct frame *f)
 		  : gfx_drv->frame_background (f));
   if (s->flash_duration > 0)
     s->flash_color = gfx_drv->frame_foreground (f);
+  if (gfx_settings.cursor_mode == GFX_CURSOR_SHADER)
+    {
+      bool focused = gfx_drv->focus_frame (f) == f;
+      if (focused && !s->focused)
+	s->focus_time = gfx_drv->now ();
+      s->focused = focused;
+      s->foreground = gfx_drv->frame_foreground (f);
+      s->background = gfx_drv->frame_background (f);
+    }
 
   double draw = c->scene.latency_draw, input = c->scene.latency_input;
   c->scene = *s;
@@ -590,16 +643,88 @@ gfx_comp_step (struct gfx_comp *c, double now)
 	{
 	  c->cursor_serial = cursor->serial;
 	  a->suppress = cursor->suppress;
-	  gfx_place_cursor (a, cursor);
+	  gfx_place_cursor (a, cursor, now);
 	}
       /* Effects that start with this present show their first step.  */
       c->effects = gfx_step_animator (a, (c->effects
-					  ? min (now - c->stepped, 0.1) : 0));
+					  ? min (now - c->stepped, 0.1) : 0),
+				      now);
     }
   else
     c->effects = false;
   c->stepped = now;
   return why;
+}
+
+static void
+gfx_shader_color (float *rgb, unsigned long color)
+{
+  for (int i = 0; i < 3; i++)
+    rgb[i] = (color >> (16 - 8 * i) & 0xFF) / 255.0f;
+}
+
+/* Tell the shader about the cursor S in pixels of 1 / SCALE device
+   pixels.  */
+static void
+gfx_shader_cursor (float *rect, float *color,
+		   const struct gfx_shader_cursor *s, float scale)
+{
+  rect[0] = s->x * scale;
+  rect[1] = (s->y + s->height) * scale;
+  rect[2] = s->width * scale;
+  rect[3] = s->height * scale;
+  gfx_shader_color (color, s->color);
+  color[3] = 1;
+}
+
+bool
+gfx_comp_shader (struct gfx_comp *c, double now, int width, int height,
+		 struct gfx_shader_uniforms *u, struct gfx_rect *area)
+{
+  struct gfx_animator *a = &c->animator;
+  const struct gfx_scene *s = &c->scene;
+  if (!c->effects || !a->shading || s->width <= 0)
+    return false;
+
+  float scale = width / s->width;
+  *u = (struct gfx_shader_uniforms)
+    {
+      .resolution = { width, height, 1 },
+      .time = now - a->shader_epoch,
+      .time_delta = now - a->shader_last,
+      .frame_rate = s->interval > 0 ? 1 / s->interval : 60,
+      .frame = a->shader_frame++,
+      .channel_resolution = { { width, height, 1 } },
+      .cursor_style = a->shader_new.style,
+      .old_cursor_style = a->shader_old.style,
+      .cursor_visible = !a->hidden,
+      .cursor_time = a->shader_start - a->shader_epoch,
+      .focus_time = max (s->focus_time - a->shader_epoch, 0),
+      .focus = s->focused,
+    };
+  a->shader_last = now;
+  gfx_shader_cursor (u->cursor, u->cursor_color, &a->shader_new, scale);
+  gfx_shader_cursor (u->old_cursor, u->old_cursor_color, &a->shader_old,
+		     scale);
+  gfx_shader_color (u->background, s->background);
+  gfx_shader_color (u->foreground, s->foreground);
+  gfx_shader_color (u->text_cursor_color, a->color);
+  gfx_shader_color (u->cursor_text, s->background);
+
+  *area = (struct gfx_rect) { 0, 0, width, height };
+  if (gfx_settings.shader_margin >= 0)
+    {
+      const struct gfx_shader_cursor *p = &a->shader_old, *q = &a->shader_new;
+      float margin = gfx_settings.shader_margin;
+      float x0 = min (p->x, q->x) - margin, y0 = min (p->y, q->y) - margin;
+      float x1 = max (p->x + p->width, q->x + q->width) + margin;
+      float y1 = max (p->y + p->height, q->y + q->height) + margin;
+      area->x = clip_to_bounds (0, x0 * scale, width);
+      area->y = clip_to_bounds (0, y0 * scale, height);
+      area->width = clip_to_bounds (0, x1 * scale, width) - area->x;
+      area->height = clip_to_bounds (0, y1 * scale, height) - area->y;
+    }
+  return area->width > 0 && area->height > 0;
 }
 
 void
