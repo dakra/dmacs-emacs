@@ -382,25 +382,38 @@ that receives a list of the groups 0 to N of matching URL-REGEXP against
 the VCS URL and returns the value to be set as
 `bug-reference-url-format'.")
 
+(defun bug-reference--vc-url (file-or-dir)
+  "Return the URL of the repository of FILE-OR-DIR, or nil."
+  (when-let* ((backend (vc-responsible-backend file-or-dir t)))
+    (seq-some (lambda (remote)
+                (ignore-errors
+                  (vc-call-backend backend 'repository-url
+                                   file-or-dir remote)))
+              ;; Try likely names for the remote which
+              ;; probably hosts the bug tracker.  The nil
+              ;; value refers to the default remote name
+              ;; of the concrete VCS which is "origin"
+              ;; for Git or "default" for mercurial.
+              '("upstream" "origin" nil))))
+
 (defun bug-reference-try-setup-from-vc ()
   "Try setting up `bug-reference-mode' based on VC information.
 Test each configuration in `bug-reference-setup-from-vc-alist'
 and `bug-reference--setup-from-vc-alist' and apply it if
-applicable."
+applicable.
+A URL that was found is used for all files of the directory, until one
+of them is reverted."
   (when-let* ((file-or-dir (or buffer-file-name
                                ;; Catches modes such as vc-dir and Magit.
                                default-directory))
-              (backend (vc-responsible-backend file-or-dir t))
-              (url (seq-some (lambda (remote)
-                               (ignore-errors
-                                 (vc-call-backend backend 'repository-url
-                                                  file-or-dir remote)))
-                             ;; Try likely names for the remote which
-                             ;; probably hosts the bug tracker.  The nil
-                             ;; value refers to the default remote name
-                             ;; of the concrete VCS which is "origin"
-                             ;; for Git or "default" for mercurial.
-                             '("upstream" "origin" nil))))
+              (dir (if buffer-file-name
+                       (file-name-directory (expand-file-name buffer-file-name))
+                     default-directory))
+              (url (or (and (not revert-buffer-in-progress)
+                            (vc-file-getprop dir 'bug-reference-url))
+                       (vc-file-setprop
+                        dir 'bug-reference-url
+                        (bug-reference--vc-url file-or-dir)))))
     (seq-some (lambda (config)
                 (apply #'bug-reference-maybe-setup-from-vc url config))
               (append bug-reference-setup-from-vc-alist
