@@ -3691,6 +3691,7 @@ mtl_patch_terminal_rif (struct frame *f)
          Everything else (frame_parm_handlers, produce_glyphs, etc.)
          stays as the NS implementation — frame management must work. */
       mtl_ns_rif_copy->write_glyphs                  = gfx_write_glyphs;
+      mtl_ns_rif_copy->clear_end_of_line             = gfx_clear_end_of_line;
       mtl_ns_rif_copy->scroll_run_hook               = gfx_scroll_run;
       mtl_ns_rif_copy->after_update_window_line_hook  = gfx_after_update_window_line;
       mtl_ns_rif_copy->flush_display                 = gfx_flush_display;

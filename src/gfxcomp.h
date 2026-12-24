@@ -109,6 +109,7 @@ struct gfx_cursor
   unsigned long color;
   int style;			/* one of Ghostty's CURSORSTYLE_* */
   bool hidden;			/* nothing to show, e.g. blinked off */
+  bool absent;			/* nothing to show when blinked on either */
   bool suppress;		/* the last move starts no effects */
 };
 
@@ -118,9 +119,12 @@ struct gfx_scene
   float width, height;		/* of the frame */
   double interval;		/* least time between two presents */
 
-  /* The snapshot of an earlier content fades out over the frame.  The
-     duration is 0 if there is none.  */
+  /* The snapshot of an earlier content fades out over the frame, or, if
+     FADE_CURSOR, over the cell of the cursor only.  The duration is 0 if
+     there is none.  FADE_SHOWN tells whether an overlay drew the cursor
+     when the snapshot was taken.  */
   double fade_start, fade_duration;
+  bool fade_cursor, fade_shown;
 
   /* The border around the selected window.  The width is 0 for no
      border; the rect is empty while the frame marks no window.  */
@@ -185,6 +189,9 @@ struct gfx_animator
   float x, y, width, height;
   unsigned long color;
   bool hidden;
+
+  /* The opacity of the cursor if an overlay draws it.  */
+  float opacity;
 
   /* Whether the next placement starts no effects.  */
   bool suppress;
@@ -283,6 +290,17 @@ extern void gfx_update_window_marks (struct frame *f, bool force);
 extern bool gfx_start_fade (struct frame *f, float secs);
 extern bool gfx_fade_active_p (struct frame *f);
 
+/* Let what the cell of F's cursor shows now fade out over SECS seconds on
+   top of what it shows next, unless the cursor moves.  Return false if
+   that is not possible.  */
+extern bool gfx_start_cursor_fade (struct frame *f, float secs);
+extern void gfx_end_cursor_fade (struct frame *f);
+
+/* Likewise, if that cell overlaps the rect at X, Y, in which the text is
+   about to change.  */
+extern void gfx_end_cursor_fade_in (struct frame *f, int x, int y, int width,
+				    int height);
+
 /* For the driver.  */
 
 /* A render cycle of C's frame has ended.  */
@@ -320,8 +338,8 @@ extern unsigned gfx_comp_step (struct gfx_comp *c, double now);
 enum gfx_quad_kind
 {
   GFX_QUAD_COLOR,		/* one color, blended with its opacity */
-  GFX_QUAD_SNAPSHOT,		/* the snapshot of gfx_start_fade, likewise;
-				   covers the frame */
+  GFX_QUAD_SNAPSHOT,		/* the snapshot of gfx_start_fade there,
+				   likewise */
   GFX_QUAD_TARGET,		/* the render target there, which replaces
 				   what is below */
 };

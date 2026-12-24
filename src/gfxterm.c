@@ -1396,6 +1396,24 @@ gfx_draw_glyph_string (struct glyph_string *s)
     }
 }
 
+/* Redisplay is about to change the text of UPDATED_ROW in W.  Don't let
+   what the cell of the cursor showed before fade out over it.  */
+static void
+gfx_note_row_change (struct window *w, struct glyph_row *updated_row)
+{
+  gfx_end_cursor_fade_in (WINDOW_XFRAME (w), WINDOW_LEFT_EDGE_X (w),
+                          WINDOW_TO_FRAME_PIXEL_Y (w, w->output_cursor.y),
+                          WINDOW_PIXEL_WIDTH (w), updated_row->height);
+}
+
+void
+gfx_clear_end_of_line (struct window *w, struct glyph_row *updated_row,
+                       enum glyph_row_area updated_area, int to_x)
+{
+  gfx_note_row_change (w, updated_row);
+  gui_clear_end_of_line (w, updated_row, updated_area, to_x);
+}
+
 /* Write LEN glyphs of UPDATED_ROW's UPDATED_AREA from START, like
    gui_write_glyphs.  A glyph and its `min-width' padding are written
    together: each of the two shows a part of the glyph's sprite, which
@@ -1416,6 +1434,7 @@ gfx_write_glyphs (struct window *w, struct glyph_row *updated_row,
   int hpos = w->output_cursor.hpos + len;
   int x = w->output_cursor.x;
 
+  gfx_note_row_change (w, updated_row);
   if (before)
     w->output_cursor.x -= start[-1].pixel_width;
   gui_write_glyphs (w, updated_row, start - before, updated_area,
@@ -1731,6 +1750,8 @@ gfx_scroll_run (struct window *w, struct run *run)
   /* The cursor is part of the rendered pixels; erase it so the copy does
      not carry it along.  It is drawn again when the window update ends.  */
   gui_clear_cursor (w);
+  gfx_end_cursor_fade_in (f, x, min (from_y, to_y), width,
+                          height + eabs (to_y - from_y));
 
   gfx_drv->copy_region (f, x, from_y, width, height, x, to_y);
 }
