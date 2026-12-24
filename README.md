@@ -473,6 +473,11 @@ In order, oldest first:
   effect of a cursor move, on macOS and on GNU/Linux.
 - **Let the blinking cursor fade**: with `gpu-cursor-blink-fade`, the
   cursor of `blink-cursor-mode` appears and disappears gradually.
+- **Show canvas images from a source outside of Lisp**: a dynamic
+  module can give a canvas image a source (`gpu-canvas-set-source`,
+  `src/canvas-source.h`), from whose memory the compositor thread draws
+  the newest picture.  The video of a web page, for example, goes on while
+  Lisp is busy, and takes no time of redisplay.
 
 ## Building on macOS
 

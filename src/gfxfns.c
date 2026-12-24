@@ -20,12 +20,15 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #if defined HAVE_MTL || defined HAVE_GFX_GL
 
+#include <unistd.h>
+
 #include "lisp.h"
 #include "dispextern.h"
 #include "frame.h"
 #include "blockinput.h"
 #include "termhooks.h"
 
+#include "gfxcanvas.h"
 #include "gfxcomp.h"
 #include "gfxdrv.h"
 
@@ -377,6 +380,51 @@ for a quiescent frame before capturing the screen.  */)
   return gfx_fade_active_p (XFRAME (frame)) ? Qt : Qnil;
 }
 
+DEFUN ("gpu-canvas-set-source", Fgpu_canvas_set_source,
+       Sgpu_canvas_set_source, 2, 2, 0,
+       doc: /* Show the pictures of SOURCE in place of the pixels of CANVAS.
+CANVAS is a canvas image specification.  SOURCE is a user pointer from a
+dynamic module to a struct emacs_canvas_source, see canvas-source.h in the
+sources of Emacs, or nil for CANVAS to show its own pixels again.
+
+The thread that puts frames on the screen takes the pictures from SOURCE,
+without redisplay and also while Lisp runs.  It stops looking for new ones
+when none came for a moment; `canvas-refresh' makes it look again.  The
+pictures are scaled like the pixels of CANVAS, but `:rotation' and `:flip'
+do not apply to them.
+
+Only frames for which `gpu-frame-enabled-p' returns t show the pictures;
+others show the pixels of CANVAS.  Return t, or nil if the GPU has not
+drawn any frame yet.  */)
+  (Lisp_Object canvas, Lisp_Object source)
+{
+#ifdef HAVE_MODULES
+  struct gfx_source *s = NULL;
+  if (!gfx_drv)
+    return Qnil;
+  if (!NILP (source))
+    {
+      CHECK_TYPE (USER_PTRP (source), Quser_ptrp, source);
+      struct emacs_canvas_source *src = XUSER_PTR (source)->p;
+      if (!src || src->magic != EMACS_CANVAS_SOURCE_MAGIC
+	  || src->size < sizeof *src || !src->memory
+	  || (uintptr_t) src->memory % getpagesize () != 0
+	  || src->memory_size % getpagesize () != 0)
+	error ("Not a canvas source");
+      s = gfx_source_new (src);
+    }
+  if (!canvas_set_source (canvas, s))
+    {
+      if (s)
+	gfx_source_free (s);
+      error ("Not a canvas");
+    }
+  return Qt;
+#else
+  return Qnil;
+#endif
+}
+
 DEFUN ("gpu-latency-log", Fgpu_latency_log, Sgpu_latency_log, 1, 1, 0,
        doc: /* Start recording present latencies if ENABLE is non-nil, else stop.
 Starting or stopping clears the log; `gpu-latency-samples' reads it.
@@ -425,6 +473,7 @@ selected-window border or a video.
 `effect': a cursor effect was running.
 `fade': the cross-fade or a window flash was running.
 `video': a video had a new frame.
+`canvas': the source of a canvas had a new picture.
 
 GPU-START and GPU-END are when the graphics processor began and
 finished the commands of the present, or nil if that is not known, as
@@ -437,7 +486,7 @@ The log keeps the last 4096 presents.  */)
   int n = gfx_latency_take_samples (&v);
   Lisp_Object result = Qnil;
   static const char *const reason_names[]
-    = { "request", "effect", "fade", "video" };
+    = { "request", "effect", "fade", "video", "canvas" };
   while (n-- > 0)
     {
       Lisp_Object reasons = Qnil;
@@ -478,6 +527,7 @@ syms_of_gfxfns (void)
   defsubr (&Sgpu_transition_start);
   defsubr (&Sgpu_fade_cursor);
   defsubr (&Sgpu_transition_active_p);
+  defsubr (&Sgpu_canvas_set_source);
   defsubr (&Sgpu_latency_log);
   defsubr (&Sgpu_latency_mark);
   defsubr (&Sgpu_latency_samples);

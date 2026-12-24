@@ -90,6 +90,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
 # include <wayland-egl.h>
 #endif
 
+#include "gfxcanvas.h"
 #include "gfxcomp.h"
 #include "gfxdrv.h"
 #include "gfxvideo.h"
@@ -343,6 +344,11 @@ struct gl_frame
   /* The picture of a video that the present being made shows, or NULL.
      Likewise.  */
   struct gfx_picture *picture;
+
+  /* The pictures of canvases in that present, in the order of their
+     overlays.  Likewise.  */
+  struct gfx_canvas_picture *canvases[GFX_PLACES_MAX];
+  int canvas_count;
 
   /* Whether gl_shader_program draws in that present, what it is told, and
      where in the frame.  Likewise.  */
@@ -1253,6 +1259,9 @@ static bool gl_unreported;
 /* How long to wait after a present that failed.  */
 static const double GL_RETRY_TIME = 0.1;
 
+/* How long to wait before looking for a new picture of a canvas again.  */
+static const double GL_CANVAS_TIME = 0.004;
+
 static double
 gl_now (void)
 {
@@ -1315,6 +1324,17 @@ gl_comp_changed_p (struct gl_frame *g)
   return false;
 }
 
+/* Return whether a canvas in G or in a child frame that it shows may have a
+   new picture soon.  */
+static bool
+gl_comp_active_p (struct gl_frame *g)
+{
+  for (; g; g = g->place.above)
+    if (g->comp.wake < gfx_canvas_active (&g->comp))
+      return true;
+  return false;
+}
+
 /* Return whether G or a child frame that it shows has new drawing that is
    yet to be presented.  */
 static bool
@@ -1342,7 +1362,8 @@ gl_comp_blocked_p (struct gl_frame *g)
 static double
 gl_comp_due (struct gl_frame *g, double now)
 {
-  if (g->surface == EGL_NO_SURFACE || !gl_comp_changed_p (g))
+  if (g->surface == EGL_NO_SURFACE
+      || !(gl_comp_changed_p (g) || gl_comp_active_p (g)))
     return INFINITY;
 #ifndef HAVE_PGTK
   if (g->destroyed || g->hidden)
@@ -1581,7 +1602,9 @@ gl_comp_sleep (double secs)
      this thread is needed, or it would wake up for all input.  */
   bool read_p = false;
   for (struct gl_frame *g = gl_frames; g; g = g->next)
-    read_p |= g->samples || (g->pending && gl_comp_changed_p (g));
+    read_p |= (g->samples
+	       || (g->pending
+		   && (gl_comp_changed_p (g) || gl_comp_active_p (g))));
   if (read_p && wl_display_get_error (gl_wl_display) == 0)
     {
       if (wl_display_prepare_read_queue (gl_wl_display, gl_queue) != 0)
@@ -1648,10 +1671,13 @@ enum
     GL_QUAD_VIDEO = GFX_QUAD_TARGET + 1,
     /* The render target of a child frame.  */
     GL_QUAD_FRAME,
+    /* A picture of a canvas, like that of a video.  */
+    GL_QUAD_CANVAS,
   };
 
 /* The overlays of the present that is being made, one frame after the
-   other.  Those of a child frame begin with its GL_QUAD_FRAME.  */
+   other.  Those of a child frame begin with its GL_QUAD_FRAME.  The
+   canvases of a frame come next.  */
 enum { GL_MAX_OVERLAY_VERTICES = 6 * 4096 };
 static struct gl_overlay_vertex gl_overlays[GL_MAX_OVERLAY_VERTICES];
 static int gl_overlay_count;
@@ -1670,7 +1696,7 @@ gl_add_overlay (void *data, const struct gfx_quad *quad)
     }
   if (gl_overlay_count + 6 > GL_MAX_OVERLAY_VERTICES)
     return;
-  if (quad->kind == GL_QUAD_VIDEO)
+  if (quad->kind == GL_QUAD_VIDEO || quad->kind == GL_QUAD_CANVAS)
     {
       for (int i = 0; i < 6; i++)
 	gl_overlays[gl_overlay_count++] = (struct gl_overlay_vertex)
@@ -1692,6 +1718,21 @@ gl_add_overlay (void *data, const struct gfx_quad *quad)
 		   quad->a },
 	.kind = quad->kind,
       };
+}
+
+/* Add the overlay KIND of G, which shows the part VISIBLE of a picture that
+   takes the place WHOLE.  */
+static void
+gl_add_picture (struct gl_frame *g, int kind, const struct gfx_rect *whole,
+		const struct gfx_rect *visible)
+{
+  float x0 = visible->x, x1 = x0 + visible->width;
+  float y0 = visible->y, y1 = y0 + visible->height;
+  gl_add_overlay (g, &(struct gfx_quad)
+		  { .kind = kind,
+		    .x = { x0, x1, x1, x0 }, .y = { y0, y0, y1, y1 },
+		    .r = whole->x, .g = whole->y, .b = whole->width,
+		    .a = whole->height });
 }
 
 static const char gl_overlay_vertex_shader[] = "#version 300 es\n\
@@ -1733,6 +1774,9 @@ void main ()\n\
   else if (quad_kind == 3u)\n\
     result = vec4 (texture (video, (vec2 (texel) + 0.5 - quad_color.xy)\n\
 				   * quad_color.zw).rgb, 1.0);\n\
+  else if (quad_kind == 5u)\n\
+    result = texture (video, (vec2 (texel) + 0.5 - quad_color.xy)\n\
+			     * quad_color.zw);\n\
   else\n\
     result = quad_color.a * texelFetch (target, texel, 0);\n\
   cover = quad_kind >= 3u ? result.aaaa : quad_color.aaaa;\n\
@@ -1847,6 +1891,78 @@ gl_draw_shader (struct gl_frame *l, int width, int height)
   glDisable (GL_SCISSOR_TEST);
 }
 
+/* What the compositor thread makes of the source of a canvas: a texture
+   with the picture SERIAL.  */
+struct gl_canvas
+{
+  struct gl_canvas *next;	/* in gl_unused_canvases */
+  unsigned generation;
+  GLuint texture;
+  int width, height;
+  uint64_t serial;
+};
+
+/* Those that no canvas has any more, whose textures the compositor thread
+   deletes.  Guarded by gfx_comp_mutex.  */
+static struct gl_canvas *gl_unused_canvases;
+
+static void
+gl_drv_free_source_memory (void *data)
+{
+  struct gl_canvas *s = data;
+  s->next = gl_unused_canvases;
+  gl_unused_canvases = s;
+}
+
+/* The lock is held.  */
+static void
+gl_delete_unused_canvases (void)
+{
+  while (gl_unused_canvases)
+    {
+      struct gl_canvas *s = gl_unused_canvases;
+      gl_unused_canvases = s->next;
+      if (s->generation == gl_generation)
+	glDeleteTextures (1, &s->texture);
+      free (s);
+    }
+}
+
+/* Bind the texture of P's source to GL_TEXTURE2, after giving it the pixels
+   of P if it has others.  Return false if there is no texture for P.  */
+static bool
+gl_bind_canvas (struct gfx_canvas_picture *p)
+{
+  const struct emacs_canvas_picture *picture = &p->picture;
+  struct gl_canvas *s = p->source->driver_data;
+  glActiveTexture (GL_TEXTURE2);
+  if (max (picture->width, picture->height) > gl_max_texture_size
+      || (!s && !(p->source->driver_data = s = calloc (1, sizeof *s))))
+    return false;
+  if (s->generation != gl_generation || s->width != picture->width
+      || s->height != picture->height)
+    {
+      if (s->generation == gl_generation)
+	glDeleteTextures (1, &s->texture);
+      s->texture = gl_new_argb_texture (picture->width, picture->height);
+      glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      s->generation = gl_generation;
+      s->width = picture->width;
+      s->height = picture->height;
+      s->serial = 0;
+    }
+  glBindTexture (GL_TEXTURE_2D, s->texture);
+  if (s->serial != picture->serial)
+    {
+      glPixelStorei (GL_UNPACK_ROW_LENGTH, picture->stride / 4);
+      glTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, s->width, s->height, GL_RGBA,
+		       GL_UNSIGNED_BYTE, picture->pixels);
+      s->serial = picture->serial;
+    }
+  return true;
+}
+
 /* Draw gl_overlays to the surface of G, which is WIDTH x HEIGHT
    pixels.  */
 static void
@@ -1871,6 +1987,28 @@ gl_draw_overlays (struct gl_frame *g, int width, int height)
       glBindTexture (GL_TEXTURE_2D, l->snapshot);
       glActiveTexture (GL_TEXTURE1);
       glBindTexture (GL_TEXTURE_2D, l->texture);
+      int start = l->overlay_start;
+      if (l != g && (l->shaded || l->canvas_count > 0))
+	{
+	  /* The first quad is the render target.  */
+	  glDrawArrays (GL_TRIANGLES, start, 6);
+	  start += 6;
+	}
+      if (l != g && l->shaded)
+	{
+	  gl_draw_shader (l, width, height);
+	  struct gl_box v = l->place.visible;
+	  glEnable (GL_SCISSOR_TEST);
+	  glScissor (v.x0, height - v.y1, v.x1 - v.x0, v.y1 - v.y0);
+	  glActiveTexture (GL_TEXTURE0);
+	  glBindTexture (GL_TEXTURE_2D, l->snapshot);
+	}
+      for (int i = 0; i < l->canvas_count; i++)
+	{
+	  if (gl_bind_canvas (l->canvases[i]))
+	    glDrawArrays (GL_TRIANGLES, start, 6);
+	  start += 6;
+	}
       GLuint video = 0;
       if (l->picture)
 	{
@@ -1879,19 +2017,6 @@ gl_draw_overlays (struct gl_frame *g, int width, int height)
 	  glBindTexture (GL_TEXTURE_2D, video);
 	  gl_image_to_texture (GL_TEXTURE_2D, l->picture->image);
 	  gl_set_scaling ();
-	}
-      int start = l->overlay_start;
-      if (l != g && l->shaded)
-	{
-	  /* The first quad is the render target.  */
-	  glDrawArrays (GL_TRIANGLES, start, 6);
-	  start += 6;
-	  gl_draw_shader (l, width, height);
-	  struct gl_box v = l->place.visible;
-	  glEnable (GL_SCISSOR_TEST);
-	  glScissor (v.x0, height - v.y1, v.x1 - v.x0, v.y1 - v.y0);
-	  glActiveTexture (GL_TEXTURE0);
-	  glBindTexture (GL_TEXTURE_2D, l->snapshot);
 	}
       glDrawArrays (GL_TRIANGLES, start, l->overlay_end - start);
       glDeleteTextures (1, &video);
@@ -1993,18 +2118,21 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 			    .x = { 0, width, width, 0 },
 			    .y = { 0, 0, height, height } });
 	}
+      l->canvas_count = 0;
+      for (int i = 0; i < l->comp.place_count; i++)
+	{
+	  struct gfx_canvas_place *place = &l->comp.places[i];
+	  struct gfx_canvas_picture *p = gfx_canvas_take (place, now);
+	  if (p)
+	    {
+	      l->canvases[l->canvas_count++] = p;
+	      gl_add_picture (l, GL_QUAD_CANVAS, &place->rect, &place->clip);
+	    }
+	}
       l->picture = gfx_video_take (&l->comp, l->scale);
       struct gfx_rect video, visible;
       if (gfx_video_place (&l->comp, &video, &visible))
-	{
-	  float x0 = visible.x, x1 = x0 + visible.width;
-	  float y0 = visible.y, y1 = y0 + visible.height;
-	  gl_add_overlay (l, &(struct gfx_quad)
-			  { .kind = GL_QUAD_VIDEO,
-			    .x = { x0, x1, x1, x0 }, .y = { y0, y0, y1, y1 },
-			    .r = video.x, .g = video.y, .b = video.width,
-			    .a = video.height });
-	}
+	gl_add_picture (l, GL_QUAD_VIDEO, &video, &visible);
       gfx_comp_draw (&l->comp, now, gl_add_overlay, l);
       l->overlay_end = gl_overlay_count;
       /* A child frame that fades in is not opaque.  */
@@ -2053,11 +2181,14 @@ gl_comp_present (struct gl_frame *g, GLuint fbo)
 
   gfx_comp_lock ();
   for (struct gl_frame *l = g; l; l = l->place.above)
-    if (l->picture)
-      {
+    {
+      if (l->picture)
 	gfx_video_release (l->picture);
-	l->picture = NULL;
-      }
+      l->picture = NULL;
+      /* OpenGL has copied the pixels.  */
+      while (l->canvas_count > 0)
+	gfx_canvas_release (l->canvases[--l->canvas_count]);
+    }
   gl_comp_copying = false;
   pthread_cond_broadcast (&gl_comp_cond);
   gfx_comp_unlock ();
@@ -2155,6 +2286,7 @@ gl_comp_run (void *arg)
   gfx_comp_lock ();
   while (!gl_comp_quit)
     {
+      gl_delete_unused_canvases ();
       gl_comp_handle_events ();
       double now = gl_now (), next = INFINITY;
       struct gl_frame *g;
@@ -2165,10 +2297,15 @@ gl_comp_run (void *arg)
 	    break;
 	  next = fmin (next, due);
 	}
-      if (g)
+      if (!g)
+	gl_comp_sleep (next - now);
+      else if (gl_comp_changed_p (g))
 	gl_comp_present (g, fbo);
       else
-	gl_comp_sleep (next - now);
+	/* Look for a picture of a canvas again soon: they do not come in
+	   step with the display.  */
+	for (; g; g = g->place.above)
+	  g->comp.wake = now + GL_CANVAS_TIME;
     }
   gfx_comp_unlock ();
 
@@ -2644,6 +2781,9 @@ gl_publish (struct gl_frame *g)
 #ifdef HAVE_PGTK
   wake |= g->root->animated;
 #endif
+  /* A new picture of a canvas is a change that did not wake the thread.  */
+  for (struct gl_frame *l = g->root; l; l = l->place.above)
+    wake |= l->comp.place_count > 0;
   if (wake)
     gl_comp_wake ();
   g->comp.requested |= !g->needs_present;
@@ -3175,6 +3315,9 @@ gl_release_target (struct gl_frame *g, GLsync drawn)
   g->in_cycle = false;
 }
 
+static void gl_snapshot_canvases (struct gl_frame *, struct gl_frame *, int,
+				  int);
+
 /* Let the child frame of G, of which a cycle is open, fade in.  On
    X11, where the parent frame is not visible through a translucent child
    frame, a snapshot of it fades out.  */
@@ -3204,6 +3347,7 @@ gl_start_fade_in (struct gl_frame *g)
   glBindFramebuffer (GL_READ_FRAMEBUFFER, p->fbo);
   glCopyTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, f->left_pos * g->scale,
 		       f->top_pos * g->scale, g->width, g->height);
+  gl_snapshot_canvases (g, p, f->left_pos, f->top_pos);
 #endif
   g->comp.next.fade_start = gl_now ();
   g->comp.next.fade_duration = gfx_settings.child_fade;
@@ -3283,6 +3427,7 @@ gl_free_frame (struct gl_frame *g)
   gfx_free_frame_state (g->f);
 
   gfx_comp_lock ();
+  gfx_forget_canvases (&g->comp);
   struct gl_frame **p = &gl_frames;
   while (*p != g)
     p = &(*p)->next;
@@ -3803,6 +3948,51 @@ gl_drv_focus_frame (struct frame *f)
   return FRAME_DISPLAY_INFO (f)->x_focus_frame;
 }
 
+/* Draw what the frame of P shows of canvases with a source into the snapshot
+   of G, whose top left corner is at LEFT and TOP in that frame.  The calling
+   thread has claimed the render target of G.  */
+static void
+gl_snapshot_canvases (struct gl_frame *g, struct gl_frame *p, int left,
+		      int top)
+{
+  static const GLubyte opaque[4] = { 255, 255, 255, 255 };
+  if (p->comp.place_count == 0)
+    return;
+  gl_flush ();
+  struct gl_frame *cycle_frame = gl_cycle_frame;
+  gl_cycle_frame = g;
+  glBindFramebuffer (GL_FRAMEBUFFER, g->fbo);
+  glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			  GL_TEXTURE_2D, g->snapshot, 0);
+  gfx_comp_lock ();
+  while (gl_comp_copying)
+    pthread_cond_wait (&gl_comp_cond, &gfx_comp_mutex);
+  /* The GPU may still be filling the textures for a present.  */
+  for (struct gl_frame *l = gl_frames; l; l = l->next)
+    if (l->copied)
+      glWaitSync (l->copied, 0, GL_TIMEOUT_IGNORED);
+  for (int i = 0; i < p->comp.place_count; i++)
+    {
+      struct gfx_canvas_place *place = &p->comp.places[i];
+      struct gl_canvas *s = place->source->driver_data;
+      if (!s || s->generation != gl_generation)
+	continue;
+      struct gfx_rect r = place->rect, c = place->clip;
+      g->clip = gl_scaled_box (g, c.x - left, c.y - top, c.width, c.height);
+      gl_use_color_texture (s->texture);
+      gl_add_quad (g, gl_scaled_box (g, r.x - left, r.y - top, r.width,
+				     r.height),
+		   GL_SOURCE_COLOR, 0, 0, s->width, s->height, opaque);
+    }
+  /* The compositor thread can delete the textures from now on.  */
+  gl_use_color_texture (gl_color.texture);
+  gfx_comp_unlock ();
+  glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			  GL_TEXTURE_2D, g->texture, 0);
+  gl_reset_clip (g);
+  gl_cycle_frame = cycle_frame;
+}
+
 static bool
 gl_drv_take_snapshot (struct frame *f)
 {
@@ -3817,6 +4007,7 @@ gl_drv_take_snapshot (struct frame *f)
   glBindTexture (GL_TEXTURE_2D, g->snapshot);
   glBindFramebuffer (GL_READ_FRAMEBUFFER, g->fbo);
   glCopyTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, 0, 0, g->width, g->height);
+  gl_snapshot_canvases (g, g, 0, 0);
   GLsync drawn = glFenceSync (GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
   glFlush ();
   gfx_comp_lock ();
@@ -4007,6 +4198,8 @@ static struct gfx_driver gl_driver =
   .now = gl_now,
   .focus_frame = gl_drv_focus_frame,
   .take_snapshot = gl_drv_take_snapshot,
+  .wake = gl_comp_wake,
+  .free_source_memory = gl_drv_free_source_memory,
   .set_shader = gl_drv_set_shader,
   .video = &gl_video_driver,
 };

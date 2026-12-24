@@ -224,6 +224,13 @@ struct gfx_driver
   /* What it takes to show the videos of gfxvideo.c (optional).  */
   const struct gfx_video_driver *video;
 
+  /* --- Canvases with a source (see gfxcanvas.h) --- */
+  /* Have the compositor thread look at its frames.  The compositor lock
+     is held, also for the other op.  */
+  void (*wake) (void);
+  /* Free the driver_data of a source.  Can run on any thread.  */
+  void (*free_source_memory) (void *data);
+
   /* --- Translucency (optional) --- */
   /* Opacity in [0, 1] for background fills of KIND on F.  */
   float (*background_alpha) (struct frame *f, enum gfx_bg_kind kind);
