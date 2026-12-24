@@ -28,6 +28,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "window.h"
 #include "buffer.h"
 
+#include "gfxcanvas.h"
 #include "gfxcomp.h"
 #include "gfxdrv.h"
 
@@ -652,6 +653,8 @@ gfx_comp_publish (struct gfx_comp *c, struct frame *f)
     c->scene.latency_input = input;
   s->latency_draw = s->latency_input = 0;
 
+  gfx_place_canvases (c, f);
+
   c->held = 0;
   c->dirty = true;
   c->wake = 0;
@@ -668,7 +671,7 @@ bool
 gfx_comp_changed_p (struct gfx_comp *c)
 {
   return (c->dirty || c->effects || c->fading || c->flashing
-	  || c->video_changed);
+	  || c->video_changed || gfx_canvas_changed_p (c));
 }
 
 double
@@ -683,7 +686,8 @@ gfx_comp_step (struct gfx_comp *c, double now)
   unsigned why = ((c->requested ? GFX_DUE_REQUEST : 0)
 		  | (c->effects ? GFX_DUE_EFFECT : 0)
 		  | (c->fading || c->flashing ? GFX_DUE_FADE : 0)
-		  | (c->video_changed ? GFX_DUE_VIDEO : 0));
+		  | (c->video_changed ? GFX_DUE_VIDEO : 0)
+		  | (gfx_canvas_changed_p (c) ? GFX_DUE_CANVAS : 0));
   c->requested = false;
 
   if (gfx_settings.animations)
@@ -788,7 +792,12 @@ gfx_comp_presented (struct gfx_comp *c, double now)
 {
   c->scene.latency_input = c->scene.latency_draw = 0;
   c->dirty = c->video_changed = false;
-  c->wake = now + c->scene.interval;
+  /* The pictures of a canvas come at a steady pace.  Go on from the time
+     that this present was due: delays would add up to a lost picture.  */
+  double interval = c->scene.interval;
+  double due = c->wake;
+  c->wake = interval + (now < gfx_canvas_active (c) && due > now - interval / 2
+			? due : now);
 }
 
 

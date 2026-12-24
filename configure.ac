@@ -7169,7 +7169,7 @@ if test "$with_gpu" != "no"; then
   fi
 fi
 if test "$HAVE_GPU" = "yes"; then
-  GPU_OBJ="gfxterm.o gfxsprite.o gfxcomp.o gfxfns.o gfxvideo.o glterm.o glfns.o"
+  GPU_OBJ="gfxterm.o gfxsprite.o gfxcomp.o gfxcanvas.o gfxfns.o gfxvideo.o glterm.o glfns.o"
   AC_DEFINE([HAVE_GFX_GL], [1], [Define to 1 to draw with OpenGL.])
   CAIRO_CFLAGS="$CAIRO_CFLAGS $GPU_CFLAGS"
   if test "$window_system" = "pgtk"; then
