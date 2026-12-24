@@ -471,6 +471,8 @@ In order, oldest first:
 - **Draw cursor effects with Ghostty shaders**: with `shader` as the value
   of `gpu-cursor-animation`, the file in `gpu-cursor-shader` draws the
   effect of a cursor move, on macOS and on GNU/Linux.
+- **Let the blinking cursor fade**: with `gpu-cursor-blink-fade`, the
+  cursor of `blink-cursor-mode` appears and disappears gradually.
 
 ## Building on macOS
 
@@ -603,6 +605,7 @@ Cursor:
 | `gpu-cursor-shader` | `nil` | File with the shader that draws the effect of the `shader` cursor, see below. |
 | `gpu-cursor-shader-duration` | `0.5` | Time the shader runs after a cursor move, at most 60. |
 | `gpu-cursor-shader-margin` | `150` | Pixels around the old and the new place of the cursor that the shader can change, nil for the whole frame. |
+| `gpu-cursor-blink-fade` | `0.2` | Time the cursor of `blink-cursor-mode` takes to appear and to disappear, nil for no fade. |
 | `gpu-cursor-effects-while-typing` | `nil` | Whether the smear, trail, rings, particles and the shader also play after typing and editing commands. |
 | `gpu-cursor-typing-commands` | `self-insert-command`, `newline`, `yank`, ... | The commands that count as typing.  A command whose symbol has a non-nil `gpu-typing-command` property counts too. |
 | `gpu-animations-enabled` | `t` | Whether the cursor is drawn by the animation layer.  If nil, it is a plain cursor without effects.  `M-x gpu-toggle-animations` switches it. |

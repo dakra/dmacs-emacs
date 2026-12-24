@@ -56,6 +56,7 @@
 (declare-function gpu-cursor-mode "gfxfns.c" (mode))
 (declare-function gpu-trail-length "gfxfns.c" (length))
 (declare-function gpu-cursor-shader "gfxfns.c" (source seconds margin))
+(declare-function gpu-fade-cursor "gfxfns.c" (seconds))
 (declare-function gpu-animations "gfxfns.c" (&optional enable))
 (declare-function gpu-animation-status "gfxfns.c" ())
 (declare-function gpu-draw-stats "mtlfns.m" ())
@@ -329,6 +330,34 @@ session."
   (message "GPU cursor shader: %s" (abbreviate-file-name file)))
 
 ;; ---------------------------------------------------------------------------
+;; Blinking
+
+(defcustom gpu-cursor-blink-fade 0.2
+  "Seconds that a blinking cursor takes to appear and to disappear.
+If the value is nil, it does so at once.  A fade takes at most
+`blink-cursor-interval'.  This has an effect only in `blink-cursor-mode'
+and if `gpu-animations-enabled' is non-nil."
+  :type '(choice (const :tag "No fade" nil) (number :tag "Seconds"))
+  :initialize #'custom-initialize-default
+  :set (lambda (symbol value)
+         (set-default symbol value)
+         (gpu--update-blink-fade))
+  :group 'gpu)
+
+(defun gpu--update-blink-fade ()
+  "Apply `gpu-cursor-blink-fade'."
+  (dolist (function '(blink-cursor-start blink-cursor-timer-function))
+    (if gpu-cursor-blink-fade
+        (advice-add function :before #'gpu--fade-cursor)
+      (advice-remove function #'gpu--fade-cursor))))
+
+(defun gpu--fade-cursor (&rest _)
+  "Let the cursor fade when `blink-cursor-mode' is about to change it."
+  (when (and gpu-cursor-blink-fade (fboundp 'gpu-fade-cursor)
+             ;; The fade would cover a video that plays over point.
+             (not (get-text-property (window-point) 'gpu-video
+                                     (window-buffer))))
+    (gpu-fade-cursor (min gpu-cursor-blink-fade blink-cursor-interval))))
 
 (defcustom gpu-cursor-effects-while-typing nil
   "If non-nil, the cursor effects also fire while typing.
@@ -420,6 +449,7 @@ The window system still handles events, menus, and scroll bars."
       (gpu--update-window-border))
     (gpu--update-window-flash)
     (gpu--update-child-frame-fade)
+    (gpu--update-blink-fade)
     ;; Cursor effects and the animation layer.
     (when (fboundp 'gpu-cursor-mode)
       (gpu-cursor-mode (gpu--cursor-mode-number gpu-cursor-animation))

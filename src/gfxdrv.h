@@ -258,6 +258,10 @@ extern void gfx_draw_glyph_string (struct glyph_string *s);
 extern void gfx_write_glyphs (struct window *w, struct glyph_row *updated_row,
                               struct glyph *start,
                               enum glyph_row_area updated_area, int len);
+extern void gfx_clear_end_of_line (struct window *w,
+                                   struct glyph_row *updated_row,
+                                   enum glyph_row_area updated_area,
+                                   int to_x);
 extern void gfx_clear_frame (struct frame *f);
 extern void gfx_clear_frame_area (struct frame *f, int x, int y,
                                   int width, int height);

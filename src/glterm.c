@@ -3207,6 +3207,7 @@ gl_start_fade_in (struct gl_frame *g)
 #endif
   g->comp.next.fade_start = gl_now ();
   g->comp.next.fade_duration = gfx_settings.child_fade;
+  g->comp.next.fade_cursor = false;
 }
 
 /* Close the cycle of G, if one is open, and return to the one around
@@ -4114,6 +4115,7 @@ gl_patch_terminal (struct frame *f)
       rif = xmalloc (sizeof *rif);
       *rif = *t->rif;
       rif->write_glyphs = gfx_write_glyphs;
+      rif->clear_end_of_line = gfx_clear_end_of_line;
       rif->scroll_run_hook = gfx_scroll_run;
       rif->after_update_window_line_hook = gfx_after_update_window_line;
       rif->flush_display = gl_flush_display;

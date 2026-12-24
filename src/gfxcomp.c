@@ -373,8 +373,13 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
 	       : w->phys_cursor_type == BAR_CURSOR ? 2
 	       : w->phys_cursor_type == HBAR_CURSOR ? 3 : 0);
 
-  struct gfx_cursor *old = &comp->next.cursor, new = *old;
-  if (width <= 0 || height <= 0)
+  struct gfx_cursor *old = &comp->next.cursor;
+  bool empty = width <= 0 || height <= 0;
+  if (!empty || !w->cursor_off_p)
+    old->absent = empty;
+
+  struct gfx_cursor new = *old;
+  if (empty)
     new.hidden = true;
   else
     {
@@ -394,6 +399,7 @@ gfx_note_cursor (struct frame *f, int x, int y, int width, int height,
 	  new.style = style;
 	  new.suppress = gfx_settings.suppress_effects;
 	  new.serial++;
+	  gfx_end_cursor_fade (f);
 	}
     }
   if (new.serial != old->serial || new.hidden != old->hidden
@@ -543,7 +549,54 @@ gfx_start_fade (struct frame *f, float secs)
     return false;
   c->next.fade_start = gfx_drv->now ();
   c->next.fade_duration = secs;
+  c->next.fade_cursor = false;
   return true;
+}
+
+bool
+gfx_start_cursor_fade (struct frame *f, float secs)
+{
+  struct gfx_comp *c = gfx_frame_comp (f);
+  if (!c || !gfx_settings.animations || c->next.cursor.absent
+      || (!c->next.fade_cursor && gfx_fade_active_p (f))
+      || !gfx_start_fade (f, secs))
+    return false;
+  c->next.fade_cursor = true;
+  c->next.fade_shown = !c->next.cursor.hidden;
+  return true;
+}
+
+void
+gfx_end_cursor_fade (struct frame *f)
+{
+  struct gfx_comp *c = gfx_frame_comp (f);
+  if (c && c->next.fade_cursor)
+    c->next.fade_duration = 0;
+}
+
+void
+gfx_end_cursor_fade_in (struct frame *f, int x, int y, int width, int height)
+{
+  struct gfx_comp *c = gfx_frame_comp (f);
+  if (!c || !c->next.fade_cursor)
+    return;
+  const struct gfx_cursor *cursor = &c->next.cursor;
+  if (x < cursor->x + cursor->width && cursor->x < x + width
+      && y < cursor->y + cursor->height && cursor->y < y + height)
+    c->next.fade_duration = 0;
+}
+
+/* Return the opacity of the snapshot of S at the time NOW, or 0 if there is
+   none.  */
+static float
+gfx_fade_opacity (const struct gfx_scene *s, double now)
+{
+  float t = (s->fade_duration > 0
+	     ? (now - s->fade_start) / s->fade_duration : 1);
+  if (t >= 1)
+    return 0;
+  float a = 1 - max (t, 0);
+  return a * a * (3 - 2 * a);
 }
 
 /* Return whether the cross-fade of F is running or its last present has
@@ -653,6 +706,9 @@ gfx_comp_step (struct gfx_comp *c, double now)
   else
     c->effects = false;
   c->stepped = now;
+  float old = c->scene.fade_cursor ? gfx_fade_opacity (&c->scene, now) : 0;
+  c->animator.opacity = ((c->scene.fade_shown ? old : 0)
+			 + (c->animator.hidden ? 0 : 1 - old));
   return why;
 }
 
@@ -775,13 +831,14 @@ gfx_paint_rect (struct gfx_painter *p, enum gfx_quad_kind kind,
 /* Paint the inner T pixels along the edges of the rect.  */
 static void
 gfx_paint_outline (struct gfx_painter *p, float x, float y,
-		   float width, float height, float t, unsigned long color)
+		   float width, float height, float t, unsigned long color,
+		   float a)
 {
-  gfx_paint_rect (p, GFX_QUAD_COLOR, x, y, width, t, color, 1);
-  gfx_paint_rect (p, GFX_QUAD_COLOR, x, y + height - t, width, t, color, 1);
-  gfx_paint_rect (p, GFX_QUAD_COLOR, x, y + t, t, height - 2 * t, color, 1);
+  gfx_paint_rect (p, GFX_QUAD_COLOR, x, y, width, t, color, a);
+  gfx_paint_rect (p, GFX_QUAD_COLOR, x, y + height - t, width, t, color, a);
+  gfx_paint_rect (p, GFX_QUAD_COLOR, x, y + t, t, height - 2 * t, color, a);
   gfx_paint_rect (p, GFX_QUAD_COLOR, x + width - t, y + t, t, height - 2 * t,
-		  color, 1);
+		  color, a);
 }
 
 /* Paint a ring around X, Y between the radii INNER and OUTER.  */
@@ -847,14 +904,15 @@ gfx_paint_cursor (struct gfx_painter *p, struct gfx_animator *a)
 {
   enum gfx_cursor_mode mode = gfx_settings.cursor_mode;
 
-  if (!a->hidden)
-    {
-      if (mode == GFX_CURSOR_TORPEDO)
-	gfx_paint_trail (p, a);
+  if (!a->hidden && mode == GFX_CURSOR_TORPEDO)
+    gfx_paint_trail (p, a);
 
+  if (a->opacity > 0 && gfx_overlay_cursor_p ())
+    {
       if (mode == GFX_CURSOR_HOLLOW && a->width > 2 && a->height > 2)
-	gfx_paint_outline (p, a->x, a->y, a->width, a->height, 1, a->color);
-      else if (gfx_overlay_cursor_p ())
+	gfx_paint_outline (p, a->x, a->y, a->width, a->height, 1, a->color,
+			   a->opacity);
+      else
 	{
 	  bool spring = mode == GFX_CURSOR_SPRING;
 	  gfx_paint_rect (p, GFX_QUAD_COLOR,
@@ -862,13 +920,13 @@ gfx_paint_cursor (struct gfx_painter *p, struct gfx_animator *a)
 			  spring ? a->spring_y.pos : a->y,
 			  (mode == GFX_CURSOR_BEAM
 			   ? min (a->width, 2) : a->width),
-			  a->height, a->color, 1);
+			  a->height, a->color, a->opacity);
 	}
-
-      if (mode == GFX_CURSOR_SMEAR && a->smearing
-	  && a->width > 0 && a->height > 0)
-	gfx_paint_smear (p, a);
     }
+
+  if (!a->hidden && mode == GFX_CURSOR_SMEAR && a->smearing
+      && a->width > 0 && a->height > 0)
+    gfx_paint_smear (p, a);
 
   for (int i = 0; i < a->particle_count; i++)
     {
@@ -894,18 +952,13 @@ gfx_comp_draw (struct gfx_comp *c, double now,
   struct gfx_scene *s = &c->scene;
   struct gfx_painter painter = { draw, data }, *p = &painter;
 
-  c->fading = false;
-  if (s->fade_duration > 0)
-    {
-      float t = (now - s->fade_start) / s->fade_duration;
-      if (t < 1)
-	{
-	  c->fading = true;
-	  float a = 1 - t;
-	  gfx_paint_rect (p, GFX_QUAD_SNAPSHOT, 0, 0, s->width, s->height, 0,
-			  a * a * (3 - 2 * a));
-	}
-    }
+  float old = gfx_fade_opacity (s, now);
+  c->fading = old > 0;
+  if (old > 0 && s->fade_cursor)
+    gfx_paint_rect (p, GFX_QUAD_SNAPSHOT, s->cursor.x, s->cursor.y,
+		    s->cursor.width, s->cursor.height, 0, old);
+  else if (old > 0)
+    gfx_paint_rect (p, GFX_QUAD_SNAPSHOT, 0, 0, s->width, s->height, 0, old);
 
   if (s->dim > 0 && !gfx_rect_empty_p (s->lit)
       && !gfx_rect_empty_p (s->dimmed))
@@ -949,7 +1002,7 @@ gfx_comp_draw (struct gfx_comp *c, double now,
       struct gfx_rect b = s->border;
       gfx_paint_outline (p, b.x, b.y, b.width, b.height,
 			 min (s->border_width, min (b.width, b.height) / 2.0f),
-			 s->border_color);
+			 s->border_color, 1);
     }
 
   if (gfx_settings.animations)
