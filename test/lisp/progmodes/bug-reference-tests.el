@@ -126,6 +126,29 @@
     (test--get-gitea-entry "https://gitea.com/magit/magit/")
     "magit/magit")))
 
+(ert-deftest test-setup-from-vc ()
+  "Test that a URL is looked up once for each directory and when reverting."
+  (require 'vc-git)
+  (let ((vc-file-prop-obarray (obarray-make))
+        (calls nil))
+    (cl-letf (((symbol-function 'vc-responsible-backend)
+               (lambda (&rest _) 'Git))
+              ((symbol-function 'vc-git-repository-url)
+               (lambda (file &optional _remote)
+                 (push file calls)
+                 "https://github.com/a/b.git")))
+      (dolist (file '("/foo/one.el" "/foo/two.el" "/bar/one.el"))
+        (with-temp-buffer
+          (setq buffer-file-name file)
+          (bug-reference-try-setup-from-vc)
+          (should bug-reference-url-format)))
+      (should (equal calls '("/bar/one.el" "/foo/one.el")))
+      (with-temp-buffer
+        (setq buffer-file-name "/foo/two.el")
+        (let ((revert-buffer-in-progress t))
+          (bug-reference-try-setup-from-vc)))
+      (should (equal (car calls) "/foo/two.el")))))
+
 (ert-deftest test-thing-at-point ()
   "Ensure that (thing-at-point 'url) returns the bug URL."
   (ert-with-test-buffer (:name "thingatpt")
