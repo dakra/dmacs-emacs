@@ -6078,6 +6078,13 @@ ns_term_init (Lisp_Object display_name)
         @"NSApplicationUpdateCycleEnabled" : @"NO"}];
 #endif
 
+#ifdef NS_IMPL_COCOA
+  /* Keep App Nap from slowing Emacs and delaying its timers while it is
+     in the background.  A value that the user has set takes precedence.  */
+  [NSUserDefaults.standardUserDefaults
+      registerDefaults:@{@"NSAppSleepDisabled" : @"YES"}];
+#endif
+
   /* Start app and create the main menu, window, view.
      Needs to be here because ns_initialize_display_info () uses AppKit classes.
      The view will then ask the NSApp to stop and return to Emacs.  */
