@@ -51,6 +51,9 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "coding.h"
 #include "termhooks.h"
 #include "font.h"
+#if defined HAVE_MTL || defined HAVE_GFX_GL
+#include "gfxcanvas.h"
+#endif
 
 #ifdef HAVE_SYS_STAT_H
 #include <sys/stat.h>
@@ -121,6 +124,10 @@ struct canvas
   uint32_t refresh;
   /* Dimension of the canvas.  */
   int width, height;
+#if defined HAVE_MTL || defined HAVE_GFX_GL
+  /* Where its pictures come from, or NULL.  */
+  struct gfx_source *source;
+#endif
 };
 
 static void canvas_prepare_for_display (struct frame *f, struct image *img);
@@ -5590,6 +5597,10 @@ canvas_free_unused (void)
       else
 	{
 	  *p = c->next;
+#if defined HAVE_MTL || defined HAVE_GFX_GL
+	  if (c->source)
+	    gfx_source_free (c->source);
+#endif
 	  xfree (c->data);
 	  xfree (c);
         }
@@ -5747,6 +5758,42 @@ canvas_get (Lisp_Object image, struct image_keyword *fmt)
 
   return c;
 }
+
+#if defined HAVE_MTL || defined HAVE_GFX_GL
+/* Return the source of IMG if it is a canvas that has one, else NULL.  */
+struct gfx_source *
+canvas_image_source (struct image *img)
+{
+  /* Only canvases have a refresh counter.  */
+  return (img->refresh > 0
+	  ? ((struct canvas *) XFIXNUMPTR (img->lisp_data))->source : NULL);
+}
+
+/* Make S the source of the canvas image specification SPEC, which has none
+   with S NULL.  Return false if SPEC is not a canvas.  */
+bool
+canvas_set_source (Lisp_Object spec, struct gfx_source *s)
+{
+  struct image_keyword fmt[CANVAS_LAST];
+  struct canvas *c = canvas_get (spec, fmt);
+  if (!c)
+    return false;
+  struct gfx_source *old = c->source;
+  if (!s && !old)
+    return true;
+  c->source = s;
+  if (old)
+    gfx_source_free (old);
+  /* The pixels can have changed while there was a source.  */
+  if (++c->refresh == 0)
+    c->refresh = 1;
+  /* Drawing the canvas makes the compositor look for its places.  */
+  block_input ();
+  redraw_image_glyphs (spec);
+  unblock_input ();
+  return true;
+}
+#endif
 
 /* Create canvas IMG in frame F.  Value is true if successful.  */
 
@@ -5921,6 +5968,16 @@ examples.  */)
   /* Reload :data or :file from the image specification.  */
   if (!NILP (reload_data))
     canvas_apply_data (c, fmt);
+
+#if defined HAVE_MTL || defined HAVE_GFX_GL
+  /* The compositor thread draws the pictures of a source.  */
+  if (c->source)
+    {
+      gfx_source_wake (c->source);
+      if (gfx_all_frames_p ())
+	return Qnil;
+    }
+#endif
 
   /* Increment refresh counter; reset to one on overflow, since the
      refresh counter must always be greater than zero.  */

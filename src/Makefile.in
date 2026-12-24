@@ -314,7 +314,7 @@ NS_OBJ=@NS_OBJ@
 NS_OBJC_OBJ=@NS_OBJC_OBJ@
 ## Metal GPU backend: built into every Cocoa build (macfont.o is Cocoa-only).
 ifneq ($(findstring macfont.o,$(NS_OBJC_OBJ)),)
-MTL_OBJ = gfxterm.o gfxsprite.o gfxcomp.o gfxfns.o
+MTL_OBJ = gfxterm.o gfxsprite.o gfxcomp.o gfxcanvas.o gfxfns.o
 MTL_OBJC_OBJ = mtlterm.o mtlfns.o
 MTL_CFLAGS = -DHAVE_MTL=1
 MTL_LIBS = -framework Metal -framework QuartzCore -framework CoreText \
@@ -487,7 +487,8 @@ SOME_MACHINE_OBJECTS = dosfns.o msdos.o \
   xterm.o xfns.o xmenu.o xselect.o xrdb.o xsmfns.o fringe.o image.o \
   fontset.o dbusbind.o cygw32.o \
   nsterm.o nsfns.o nsmenu.o nsselect.o nsimage.o nsfont.o macfont.o \
-  nsxwidget.o mtlterm.o mtlfns.o gfxterm.o gfxsprite.o gfxcomp.o gfxfns.o \
+  nsxwidget.o mtlterm.o mtlfns.o gfxterm.o gfxsprite.o gfxcomp.o gfxcanvas.o \
+  gfxfns.o \
   w32.o w32console.o w32cygwinx.o w32fns.o w32heap.o w32inevt.o w32notify.o \
   w32menu.o w32proc.o w32reg.o w32select.o w32term.o w32xfns.o \
   w16select.o widget.o xfont.o ftfont.o xftfont.o gtkutil.o \

@@ -7142,7 +7142,7 @@ fi
 
 ### The OpenGL display backend, for GTK 3 on X11 and for PGTK.
 if test "$with_gpu" = "yes"; then
-  GPU_OBJ="gfxterm.o gfxsprite.o gfxcomp.o gfxfns.o gfxvideo.o glterm.o glfns.o"
+  GPU_OBJ="gfxterm.o gfxsprite.o gfxcomp.o gfxcanvas.o gfxfns.o gfxvideo.o glterm.o glfns.o"
   GPU_MODULES="egl >= 1.5 glesv2"
   if test "$window_system" = "pgtk"; then
     GPU_MODULES="$GPU_MODULES wayland-egl wayland-client"
