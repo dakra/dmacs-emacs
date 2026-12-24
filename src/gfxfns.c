@@ -161,6 +161,8 @@ smear.  Set from `pre-command-hook', this lets the cursor move without
 them while typing.  */)
   (Lisp_Object suppress)
 {
+  /* What the command does shows at once.  */
+  gfx_end_cursor_fade (SELECTED_FRAME ());
   gfx_settings.suppress_effects = !NILP (suppress);
   return suppress;
 }
@@ -348,9 +350,23 @@ defaults to the selected frame.  Returns t if the snapshot was taken.  */)
   return ok ? Qt : Qnil;
 }
 
+DEFUN ("gpu-fade-cursor", Fgpu_fade_cursor, Sgpu_fade_cursor, 1, 1, 0,
+       doc: /* Let the cursor of the selected frame fade to its next look.
+What its place shows now fades out over SECONDS while the next redisplay
+draws the cursor there or removes it.  The fade ends when the cursor
+moves or a command runs.  Return t if it was started.  */)
+  (Lisp_Object seconds)
+{
+  CHECK_NUMBER (seconds);
+  block_input ();
+  bool ok = gfx_start_cursor_fade (SELECTED_FRAME (), XFLOATINT (seconds));
+  unblock_input ();
+  return ok ? Qt : Qnil;
+}
+
 DEFUN ("gpu-transition-active-p", Fgpu_transition_active_p,
        Sgpu_transition_active_p, 0, 1, 0,
-       doc: /* Return t while a buffer-switch cross-fade is running on FRAME.
+       doc: /* Return t while a cross-fade of FRAME or its cursor is running.
 FRAME defaults to the selected frame.  Test harnesses use it to wait
 for a quiescent frame before capturing the screen.  */)
   (Lisp_Object frame)
@@ -460,6 +476,7 @@ syms_of_gfxfns (void)
   defsubr (&Sgpu_window_flash);
   defsubr (&Sgpu_child_frame_fade);
   defsubr (&Sgpu_transition_start);
+  defsubr (&Sgpu_fade_cursor);
   defsubr (&Sgpu_transition_active_p);
   defsubr (&Sgpu_latency_log);
   defsubr (&Sgpu_latency_mark);
