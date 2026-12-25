@@ -23265,10 +23265,14 @@ try_window_id (struct window *w)
   if (!TEXT_POS_EQUAL_P (start, row->minpos))
     GIVE_UP (16);
 
-  /* Give up if the window ends in strings.  Overlay strings
-     at the end are difficult to handle, so don't try.  */
+  /* Give up if the window ends in strings, or if its last row follows
+     a newline from a string: the row's start position does not tell
+     that the string is already displayed.  Overlay strings at the end
+     are difficult to handle, so don't try.  */
   row = MATRIX_ROW (current_matrix, w->window_end_vpos);
-  if (MATRIX_ROW_START_CHARPOS (row) == MATRIX_ROW_END_CHARPOS (row))
+  if (MATRIX_ROW_START_CHARPOS (row) == MATRIX_ROW_END_CHARPOS (row)
+      || (row > MATRIX_FIRST_TEXT_ROW (current_matrix)
+	  && row[-1].ends_in_newline_from_string_p))
     GIVE_UP (20);
 
   /* Can't let scroll_run_hook below run on w32 GUI frames when
@@ -23666,9 +23670,13 @@ try_window_id (struct window *w)
       eassert (MATRIX_ROW_DISPLAYS_TEXT_P (last_row));
 
       /* If window end line was partially visible before, begin
-	 displaying at that line.  Otherwise begin displaying with the
-	 line following it.  */
-      if (MATRIX_ROW_BOTTOM_Y (last_row) - dy >= it.last_visible_y)
+	 displaying at that line, and likewise if it may show overlay
+	 strings at the end of the text: its end position does not tell
+	 which ones.  Otherwise begin displaying with the line
+	 following it.  */
+      if (MATRIX_ROW_BOTTOM_Y (last_row) - dy >= it.last_visible_y
+	  || last_row->ends_at_zv_p
+	  || last_row->ends_in_newline_from_string_p)
 	{
 	  init_to_row_start (&it, w, last_row);
 	  it.vpos = last_vpos;
