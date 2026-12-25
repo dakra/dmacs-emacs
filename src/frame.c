@@ -1132,6 +1132,9 @@ adjust_frame_size (struct frame *f, int new_text_width, int new_text_height,
      only shifting the root window's position (paranoia?).  */
   f->resized_p = true;
 
+  /* Windows of another size can need another hscroll.  */
+  f->already_hscrolled_p = false;
+
 /**   /\* A frame was "resized" if its native size changed, even if its X **/
 /**      window wasn't resized at all.  *\/ **/
 /**   f->resized_p = (new_native_width != old_native_width **/
