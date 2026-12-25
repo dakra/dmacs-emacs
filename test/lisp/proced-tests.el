@@ -150,6 +150,24 @@ CPU is as in `proced--assert-process-valid-cpu-refinement'."
        (should (proced--assert-process-valid-cpu-refinement cpu))
        (forward-line)))))
 
+(ert-deftest proced-update-missing-field-test ()
+  "Update when the process at point no longer has the field at point."
+  (dolist (new-args '(nil ""))
+    (let ((args "foo"))
+      (cl-letf (((symbol-function 'proced-process-attributes)
+                 (lambda (&rest _)
+                   `((1 (pid . 1) (args . ,args))
+                     (2 (pid . 2) (args . "bar"))))))
+        (proced--within-buffer
+         '(pid args)
+         'all
+         (goto-char (point-min))
+         (search-forward "foo")
+         (goto-char (match-beginning 0))
+         (setq args new-args)
+         (proced-update t)
+         (should (= (proced-pid-at-point) 1)))))))
+
 (ert-deftest proced-update-preserves-pid-at-point-test ()
   ;; FIXME: Occasionally the cursor inexplicably changes to the first line which
   ;; causes the test to fail when the line isn't the Emacs process.
