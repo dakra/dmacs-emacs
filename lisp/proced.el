@@ -770,9 +770,7 @@ of the process.  A value of nil indicates that there are no active refinements."
   "Move to `goal-column' if non-nil.  Return position of point."
   (beginning-of-line)
   (unless (eobp)
-    (if goal-column
-        (forward-char goal-column)
-      (forward-char 2)))
+    (goto-char (min (+ (point) (or goal-column 2)) (line-end-position))))
   (point))
 
 (defun proced-header-line ()
@@ -835,6 +833,7 @@ the position of point of column COLUMN on the current line."
       (if key
           (let ((limit (line-end-position)) pos)
             (while (and (not new-pos)
+                        (< (point) limit)
                         (setq pos (next-property-change (point) nil limit)))
               (goto-char pos)
               (when (eq key (get-text-property (point) 'proced-key))
