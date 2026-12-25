@@ -132,6 +132,39 @@ renderer; `M-x gpu-enable` makes the selected one use the backend again.
 Playing videos needs `libmpv.so.2`, at run time only.  Some systems have
 it in the package of mpv, others in one of its own, such as `libmpv2`.
 
+### Nix
+
+The repository is a flake for GNU/Linux.  To try it:
+
+```sh
+nix run github:dakra/emacs-dmacs
+```
+
+To install it on NixOS, add it to the inputs of your flake:
+
+```nix
+dmacs = {
+  url = "github:dakra/emacs-dmacs";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+and the package to `environment.systemPackages`:
+
+```nix
+inputs.dmacs.packages.${pkgs.stdenv.hostPlatform.system}.default
+```
+
+The default package is for Wayland, `emacs-gtk3` is for X11.  With
+`default.pkgs.withPackages (epkgs: [ epkgs.magit ])` Emacs comes with
+packages from nixpkgs.  Nix builds Emacs on your machine.
+
+To stay on a release, add its tag to the address:
+`github:dakra/emacs-dmacs/TAG`.
+
+On other distributions, programs from Nix do not find the driver of the GPU,
+and Emacs uses the stock renderer.  [Home Manager](https://nix-community.github.io/home-manager/usage/gpu-non-nixos.html) can set that up.
+
 ## Good to know
 
 - emacs-dmacs follows the development version of GNU Emacs, currently 32.

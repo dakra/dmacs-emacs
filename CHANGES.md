@@ -153,6 +153,8 @@ branch `dmacs`.
   there in more formats, such as Matroska and WebM.  The library of the
   player mpv is optional: Emacs looks for it when the first video is
   opened.  On macOS the player says why it cannot play a file.
+- **Add a Nix flake**: `nix run github:dakra/emacs-dmacs` builds and starts
+  Emacs, and NixOS can install it, see [README.md](README.md#nix).
 
 ## Speed
 

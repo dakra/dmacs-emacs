@@ -1,0 +1,31 @@
+name: Nix
+
+on:
+  push:
+    branches: [dmacs]
+    paths-ignore: ['*.md']
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [emacs-pgtk, emacs-gtk3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # Flakes that use this one often build it with a newer nixpkgs.
+      - if: github.event_name == 'schedule'
+        run: nix flake update
+      - run: nix build --print-build-logs .#${{ matrix.package }}
