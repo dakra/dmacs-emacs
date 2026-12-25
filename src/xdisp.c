@@ -10901,6 +10901,11 @@ move_it_in_display_line_to (struct it *it,
 #ifdef GLYPH_DEBUG
       this_line_subject_to_line_prefix = atpos_flag;
 #endif /* GLYPH_DEBUG */
+      /* The callers move across the newline that MOVE_NEWLINE_OR_CR
+	 reports, but ATPOS_IT is before it.  */
+      if (result == MOVE_NEWLINE_OR_CR
+	  && (IT_CHARPOS (*it) > to_charpos || IT_CHARPOS (*it) == ZV))
+	result = MOVE_POS_MATCH_OR_ZV;
       RESTORE_IT (it, &atpos_it, atpos_data);
     }
   else if (atx_it.sp >= 0)
