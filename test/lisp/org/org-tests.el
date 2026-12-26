@@ -75,4 +75,29 @@ This must not signal an error, which would remove all functions from
             (should (equal (org-map-entries #'point nil 'region) '(8 15)))))
       (kill-buffer buffer))))
 
+(ert-deftest org-tests-type-after-moving-paragraph ()
+  "Insert text at the end of the buffer after moving a paragraph.
+The parsed elements must end where the buffer does."
+  (with-temp-buffer
+    (insert "a\n\nlonger text\n- i\n")
+    (org-mode)
+    (goto-char (point-max))
+    (org-element-at-point)
+    (goto-char (point-min))
+    (org-metadown)
+    (goto-char (point-max))
+    (insert "x")
+    (let ((cache-put (symbol-function 'org-element--cache-put))
+          (calls 0))
+      (cl-letf (((symbol-function 'org-element--cache-put)
+                 (lambda (&rest args)
+                   (when (> (incf calls) 1000)
+                     (error "Endless loop"))
+                   (apply cache-put args))))
+        (let ((element (org-element-at-point)))
+          (should (eq (org-element-type element) 'paragraph))
+          (while element
+            (should (= (org-element-end element) (point-max)))
+            (setq element (org-element-parent element))))))))
+
 ;;; org-tests.el ends here

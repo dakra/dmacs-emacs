@@ -6753,7 +6753,7 @@ completing the request."
                  (setf (org-element--request-parent request) nil)
                  (setf (org-element--request-phase request) 2))
 	        (t
-                 (when (and future-change (not org-element--cache-disable-future-change-optimization))
+                 (when future-change
                    ;; Changes happened, but not yet registered after
                    ;; this element.  However, we a not yet safe to look
                    ;; at the buffer and parse elements in the cache gap.
@@ -6771,7 +6771,7 @@ completing the request."
                  ;; request.  We are safe to look at the actual Org
                  ;; buffer and calculate the new parent.
 	         (let ((parent (org-element--parse-to (1- limit) nil time-limit)))
-                   (when (and future-change (not org-element--cache-disable-future-change-optimization))
+                   (when future-change
                      ;; Check all the newly added parents to not
                      ;; intersect with future change.
                      (let ((up parent))
@@ -6780,6 +6780,13 @@ completing the request."
                                        (> (org-element-begin up)
                                           (org-element-begin cached-before))))
                          (when (> (org-element-end up) future-change)
+                           ;; The :structure of a list is not shifted
+                           ;; below.  Parse the list again after the
+                           ;; change.
+                           (when (and org-element--cache-disable-future-change-optimization
+                                      (org-element-type-p up '(plain-list item)))
+                             (org-element-cache-reset)
+                             (throw 'org-element--cache-quit t))
                            ;; Offset future cache request.
                            (org-element--cache-shift-positions
                             up (- offset)
