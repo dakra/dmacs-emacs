@@ -10183,6 +10183,8 @@ move_it_in_display_line_to (struct it *it,
   int this_line_subject_to_line_prefix = 0;
   bool moved_to_next = false;
   bool saved_start_of_box_run = it->start_of_box_run_p;
+  /* True if atpos_it is at a wrap point.  */
+  bool atpos_wraps = false;
 
 #ifdef GLYPH_DEBUG
   /* atx_flag, atpos_flag and wrap_flag are assigned but never used;
@@ -10237,6 +10239,13 @@ move_it_in_display_line_to (struct it *it,
        || (it->method == GET_FROM_DISPLAY_VECTOR		\
 	   && it->dpvec + it->current.dpvec_index + 1 >= it->dpend)))
 
+/* True if atpos_it is at TO_CHARPOS after a string and there is no wrap
+   point, so that TO_CHARPOS is on this line if the first thing that IT
+   produces there fits.  */
+#define ATPOS_FITS_P()						\
+  (atpos_it.sp >= 0						\
+   && (it->line_wrap != WORD_WRAP || wrap_it.sp < 0))
+
   if (it->hpos == 0)
     {
       /* If line numbers are being displayed, produce a line number.
@@ -10269,6 +10278,7 @@ move_it_in_display_line_to (struct it *it,
   while (true)
     {
       int x, i, ascent = 0, descent = 0;
+      bool atpos_saved_now = false;
 
 /* Utility macro to reset an iterator with x, ascent, and descent.  */
 #define IT_RESET_X_ASCENT_DESCENT(IT)			\
@@ -10298,17 +10308,24 @@ move_it_in_display_line_to (struct it *it,
 		      || (prev_pos > to_charpos
 			  && IT_CHARPOS (*it) <= to_charpos)))))
 	{
-	  if (it->line_wrap != WORD_WRAP || wrap_it.sp < 0)
+	  /* What is at TO_CHARPOS itself, after a string, might not fit on
+	     this line.  */
+	  bool after_string = (it->line_wrap != TRUNCATE
+			       && prev_method == GET_FROM_STRING
+			       && IT_CHARPOS (*it) == to_charpos);
+
+	  if ((it->line_wrap != WORD_WRAP || wrap_it.sp < 0) && !after_string)
 	    {
 	      result = MOVE_POS_MATCH_OR_ZV;
 	      break;
 	    }
-	  else if (it->line_wrap == WORD_WRAP && atpos_it.sp < 0)
+	  else if (atpos_it.sp < 0)
 	    {
 	      /* If wrap_it is valid, the current position might be in
 		 a word that is wrapped.  So, save the iterator in
 		 atpos_it and continue to see if wrapping happens.  */
 	      SAVE_IT (atpos_it, *it, atpos_data);
+	      atpos_saved_now = after_string;
 #ifdef GLYPH_DEBUG
 	      atpos_flag = this_line_subject_to_line_prefix;
 #endif /* GLYPH_DEBUG */
@@ -10360,12 +10377,13 @@ move_it_in_display_line_to (struct it *it,
 		     wrapping after them.  If this character allows
 		     wrapping before it, save this position as a
 		     wrapping point.  */
-		  if (atpos_it.sp >= 0)
+		  if (atpos_it.sp >= 0 && !atpos_saved_now)
 		    {
 		      RESTORE_IT (it, &atpos_it, atpos_data);
 		      result = MOVE_POS_MATCH_OR_ZV;
 		      goto done;
 		    }
+		  atpos_wraps = atpos_saved_now;
 		  if (atx_it.sp >= 0)
 		    {
 		      RESTORE_IT (it, &atx_it, atx_data);
@@ -10529,7 +10547,7 @@ move_it_in_display_line_to (struct it *it,
 			  /* If this is the destination position,
 			     return a position *before* it in this row,
 			     now that we know it fits in this row.  */
-			  if (BUFFER_POS_REACHED_P ())
+			  if (BUFFER_POS_REACHED_P () || ATPOS_FITS_P ())
 			    {
 			      bool can_wrap = true;
 
@@ -10680,6 +10698,11 @@ move_it_in_display_line_to (struct it *it,
 		  break;
 		}
 
+	      if (ATPOS_FITS_P ())
+		{
+		  result = MOVE_POS_MATCH_OR_ZV;
+		  break;
+		}
 	      if (BUFFER_POS_REACHED_P ())
 		{
 		  if (it->line_wrap != WORD_WRAP || wrap_it.sp < 0)
@@ -10713,6 +10736,11 @@ move_it_in_display_line_to (struct it *it,
 
 	  if (result != MOVE_UNDEFINED)
 	    break;
+	}
+      else if (ATPOS_FITS_P ())
+	{
+	  result = MOVE_POS_MATCH_OR_ZV;
+	  break;
 	}
       else if (BUFFER_POS_REACHED_P ())
 	{
@@ -10879,6 +10907,7 @@ move_it_in_display_line_to (struct it *it,
     }
 
 #undef BUFFER_POS_REACHED_P
+#undef ATPOS_FITS_P
 
   /* If we scanned beyond TO_POS, restore the saved iterator either to
      the wrap point (if found), or to atpos/atx location.  We decide which
@@ -10904,7 +10933,8 @@ move_it_in_display_line_to (struct it *it,
       /* The callers move across the newline that MOVE_NEWLINE_OR_CR
 	 reports, but ATPOS_IT is before it.  */
       if (result == MOVE_NEWLINE_OR_CR
-	  && (IT_CHARPOS (*it) > to_charpos || IT_CHARPOS (*it) == ZV))
+	  && (atpos_wraps
+	      || IT_CHARPOS (*it) > to_charpos || IT_CHARPOS (*it) == ZV))
 	result = MOVE_POS_MATCH_OR_ZV;
       RESTORE_IT (it, &atpos_it, atpos_data);
     }
