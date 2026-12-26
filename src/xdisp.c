@@ -21207,11 +21207,17 @@ redisplay_window (Lisp_Object window, bool just_this_one_p)
 	  if (w->redisplay || XBUFFER (w->contents)->text->redisplay
 	      || ((EQ (Vdisplay_line_numbers, Qrelative)
 		   || EQ (Vdisplay_line_numbers, Qvisual))
-		  && row != MATRIX_FIRST_TEXT_ROW (w->desired_matrix)))
+		  && row != MATRIX_FIRST_TEXT_ROW (w->desired_matrix))
+	      || (!NILP (Vdisplay_line_numbers)
+		  && cursor_row_p (row)
+		  && NILP (Finternal_lisp_face_equal_p (Qline_number,
+							Qline_number_current_line,
+							w->frame, Qt))))
 	    {
 	      /* Either pre-redisplay-function made changes (e.g. move
 		 the region), or we moved point in a window that is
-		 under display-line-numbers = relative mode.  We need
+		 under display-line-numbers = relative mode or shows the
+		 current line number in a distinct face.  We need
 		 another round of redisplay.  */
 	      clear_glyph_matrix (w->desired_matrix);
 	      if (!try_window (window, startp, 0))
