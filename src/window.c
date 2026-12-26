@@ -1896,7 +1896,9 @@ recorded.  */)
 	set_buffer_internal (old_buffer);
     }
   else
-    XSETINT (value, BUF_Z (b) - w->window_end_pos);
+    /* WINDOW_END_POS is negative if the last row shows a part of a
+       string at the end of the buffer.  */
+    XSETINT (value, BUF_Z (b) - max (w->window_end_pos, 0));
 
   return value;
 }
