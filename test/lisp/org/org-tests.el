@@ -75,6 +75,19 @@ This must not signal an error, which would remove all functions from
             (should (equal (org-map-entries #'point nil 'region) '(8 15)))))
       (kill-buffer buffer))))
 
+;; This test does not return when it fails.
+(ert-deftest org-tests-list-struct-limit-past-end ()
+  "Parse a list with a limit after the end of the buffer."
+  (pcase-dolist (`(,text . ,end) '(("- z" . 4) ("- z\n" . 5) ("- z\n\n" . 5)))
+    (ert-info (text :prefix "Text: ")
+      (with-temp-buffer
+        (insert text)
+        (org-mode)
+        (goto-char (point-min))
+        (should (equal (mapcar (lambda (item) (nth 6 item))
+                               (org-element--list-struct 10))
+                       (list end)))))))
+
 (ert-deftest org-tests-type-after-moving-paragraph ()
   "Insert text at the end of the buffer after moving a paragraph.
 The parsed elements must end where the buffer does."
