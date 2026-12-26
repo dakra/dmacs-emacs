@@ -12959,7 +12959,12 @@ a *different* entry, you cannot use these techniques."
 		     (goto-char (region-beginning))
 		     (unless (org-at-heading-p) (outline-next-heading))
 		     (setq start-level (org-current-level))))
-		 (narrow-to-region (region-beginning)
+		 (narrow-to-region (save-excursion
+				     (goto-char (region-beginning))
+				     ;; The rest of a line can look like a
+				     ;; heading that the parser does not see.
+				     (unless (bolp) (forward-line 1))
+				     (point))
 				   (save-excursion
 				     (goto-char (region-end))
 				     (unless (and (bolp) (org-at-heading-p))

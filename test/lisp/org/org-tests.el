@@ -56,4 +56,23 @@ This must not signal an error, which would remove all functions from
         (search-forward "hidden")
         (should-not (org-invisible-p (1- (point))))))))
 
+(ert-deftest org-tests-map-region-from-inside-stars ()
+  "Map over a region that starts inside the stars of a heading."
+  (let ((buffer (generate-new-buffer "org-tests"))
+        (parse-to (symbol-function 'org-element--parse-to))
+        (calls 0))
+    (unwind-protect
+        (with-current-buffer buffer
+          (insert "** One\n** Two\n** Three\n")
+          (org-mode)
+          (transient-mark-mode 1)
+          (push-mark (1+ (point-min)) t t)
+          (cl-letf (((symbol-function 'org-element--parse-to)
+                     (lambda (&rest args)
+                       (when (> (incf calls) 1000)
+                         (error "Endless loop"))
+                       (apply parse-to args))))
+            (should (equal (org-map-entries #'point nil 'region) '(8 15)))))
+      (kill-buffer buffer))))
+
 ;;; org-tests.el ends here
