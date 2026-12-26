@@ -23,11 +23,37 @@
 
 ;;; Code:
 
+(require 'cl-lib)
+(require 'org)
+
 (ert-deftest org-package-version ()
   "Test Version: header is present and correct.
 Ref <https://debbugs.gnu.org/30310>."
   (should (require 'org-version nil t))
   (should (equal (version-to-list (org-release))
                  (cdr (assq 'org package--builtin-versions)))))
+
+(ert-deftest org-tests-fold-at-beginning-of-buffer ()
+  "Delete the visible line of a fold at the beginning of the buffer.
+This must not signal an error, which would remove all functions from
+`after-change-functions'."
+  (dolist (text '("* Heading\nhidden\n* Two\n"
+                  "* Heading\n** Sub\nhidden\n* Two\n"
+                  ":PROPERTIES:\n:ID: hidden\n:END:\ntext\n"
+                  "#+begin_src c\nint hidden;\n#+end_src\ntext\n"))
+    (ert-info (text :prefix "Text: ")
+      (with-temp-buffer
+        (insert text)
+        (org-mode)
+        (goto-char (point-min))
+        (org-cycle)
+        (should (org-invisible-p (line-end-position)))
+        (let ((functions after-change-functions)
+              (this-command 'delete-region))
+          (delete-region (point) (line-end-position))
+          (should (equal after-change-functions functions)))
+        (run-hooks 'post-command-hook)
+        (search-forward "hidden")
+        (should-not (org-invisible-p (1- (point))))))))
 
 ;;; org-tests.el ends here

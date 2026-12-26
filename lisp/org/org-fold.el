@@ -779,7 +779,7 @@ This function is intended to be used as :fragile property of
      (goto-char (car region))
      ;; The line before beginning of the fold should be either a
      ;; headline or a list item.
-     (backward-char)
+     (unless (bobp) (backward-char))
      (forward-line 0)
      ;; Make sure that headline is not partially hidden.
      (unless (org-fold-folded-p nil 'headline)
@@ -798,13 +798,14 @@ This function is intended to be used as :fragile property of
          (org-fold--reveal-headline-at-point-delayed)))
      ;; Check the validity of headline
      (goto-char (car region))
-     (backward-char)
-     (forward-line 0)
-     (unless (let ((case-fold-search t))
-	       (looking-at (rx-to-string
-                            `(or (regex ,(org-item-re))
-			         (regex ,org-outline-regexp-bol)))))
-       t))))
+     (or (bobp)
+         (progn
+           (backward-char)
+           (forward-line 0)
+           (not (let ((case-fold-search t))
+                  (looking-at (rx-to-string
+                               `(or (regex ,(org-item-re))
+                                    (regex ,org-outline-regexp-bol)))))))))))
 
 (defun org-fold--reveal-drawer-or-block-maybe (region spec)
   "Reveal folded drawer/block (according to SPEC) in REGION when needed.
@@ -834,6 +835,7 @@ This function is intended to be used as :fragile property of
 	      (goto-char fold-begin)
 	      ;; The line before beginning of the fold should be the
 	      ;; first line of the drawer/block.
+	      (when (bobp) (throw :exit (setq unfold? t)))
 	      (backward-char)
 	      (forward-line 0)
 	      (unless (let ((case-fold-search t))
